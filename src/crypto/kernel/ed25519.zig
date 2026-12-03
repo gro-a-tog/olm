@@ -18,6 +18,7 @@ const StdEdwards25519 = std.crypto.ecc.Edwards25519;
 const scalar = StdEdwards25519.scalar;
 const edwards = @import("edwards.zig");
 const Edwards25519 = edwards.Edwards25519;
+const Fe = @import("field.zig").Fe;
 
 /// The public key of a clamped scalar, or of one reduced modulo the order.
 pub fn publicKey(secret_scalar: [32]u8) [32]u8 {
@@ -93,21 +94,122 @@ pub fn verifyWithKey(public_key: PublicKey, msg: []const u8, signature: [64]u8) 
     const r = signature[0..32];
     const s = signature[32..64].*;
     scalar.rejectNonCanonical(s) catch return error.SignatureVerificationFailed;
-
-    var h = Sha512.init(.{});
-    h.update(r);
-    h.update(&public_key.bytes);
-    h.update(msg);
-    var hram64: [64]u8 = undefined;
-    h.final(&hram64);
-    const hram = scalar.reduce64(hram64);
-
+    const hram = challenge(r, &public_key.bytes, msg);
     const expected_r = edwards.mulDoubleBaseVartime(hram, public_key.neg_a, s);
     // std decodes R and refuses one whose x is zero; the encoding of a
     // point whose x is zero is such an R.
     if (expected_r.x.isZero()) return error.SignatureVerificationFailed;
-    if (!std.mem.eql(u8, &expected_r.toBytes(), r)) return error.SignatureVerificationFailed;
+    if (!std.mem.eql(u8, &expected_r.toBytesPublic(), r)) return error.SignatureVerificationFailed;
 }
+
+/// k = SHA-512(R ‖ A ‖ M) reduced modulo the group's order.
+fn challenge(r: *const [32]u8, public_key: *const [32]u8, msg: []const u8) [32]u8 {
+    var h = Sha512.init(.{});
+    h.update(r);
+    h.update(public_key);
+    h.update(msg);
+    var hram64: [64]u8 = undefined;
+    h.final(&hram64);
+    return scalar.reduce64(hram64);
+}
+
+/// A public key prepared for checking a batch of signatures: its bytes,
+/// and the comb of −A that `edwards.mulDoubleBaseComb` reads, so that each
+/// signature costs additions and four doublings where `verifyWithKey`
+/// doubles 253 times. The comb costs about as much to build as two
+/// signatures cost to check one by one, so it pays from the third on. Its
+/// layout is fixed, so that a caller can keep it as `batch_key_bytes`.
+pub const BatchKey = extern struct {
+    bytes: [32]u8,
+    neg_a: edwards.Comb,
+
+    pub fn init(public_key: PublicKey) BatchKey {
+        return .{ .bytes = public_key.bytes, .neg_a = .init(public_key.neg_a) };
+    }
+};
+
+/// How many signatures `verifyBatchWithKey` normalizes with one inversion.
+const chunk_length = 64;
+
+/// Checks each signature of a batch under one key *IN VARIABLE TIME*, and
+/// sets `valid[i]` to whether `signatures[i]` over `msgs[i]` holds. It
+/// accepts and refuses exactly what `verifyWithKey` does, one by one: it
+/// computes the same point [s]B − [k]A for each signature, refuses it
+/// where x is zero, and compares its encoding with R. Only the way
+/// differs: the comb, and one inversion for each 64 points by Montgomery's
+/// trick.
+///
+/// std's `Ed25519.verifyBatch` (std/crypto/25519/ed25519.zig) checks one
+/// random combination of all the signatures' equations instead, which
+/// costs less but cannot say which signature failed, and accepts a
+/// signature whose R its signer moved by a point of small order, as the
+/// cofactored equation it checks allows; a strict check, as vodozemac's,
+/// refuses it. This one says which, and agrees with the strict check on
+/// every input.
+pub fn verifyBatchWithKey(key: *const BatchKey, msgs: []const []const u8, signatures: []const *const [64]u8, valid: []bool) void {
+    std.debug.assert(msgs.len == signatures.len and msgs.len == valid.len);
+    var start: usize = 0;
+    while (start < msgs.len) : (start += chunk_length) {
+        const end = @min(msgs.len, start + chunk_length);
+        verifyChunk(key, msgs[start..end], signatures[start..end], valid[start..end]);
+    }
+}
+
+fn verifyChunk(key: *const BatchKey, msgs: []const []const u8, signatures: []const *const [64]u8, valid: []bool) void {
+    var points: [chunk_length]edwards.Projective = undefined;
+    var products: [chunk_length]Fe = undefined;
+    const n = msgs.len;
+    for (msgs, signatures, valid, points[0..n]) |msg, signature, *ok, *point| {
+        const s = signature[32..64].*;
+        if (scalar.rejectNonCanonical(s)) |_| {
+            const hram = challenge(signature[0..32], &key.bytes, msg);
+            point.* = edwards.mulDoubleBaseComb(hram, &key.neg_a, s).toProjective();
+            ok.* = true;
+        } else |_| {
+            point.* = .identityElement;
+            ok.* = false;
+        }
+    }
+    var product = Fe.one;
+    for (points[0..n], products[0..n]) |p, *partial| {
+        partial.* = product;
+        product = product.mul(p.z);
+    }
+    var inverse = product.invertPublic();
+    var k = n;
+    while (k > 0) {
+        k -= 1;
+        const p = points[k];
+        const z_inverse = inverse.mul(products[k]);
+        inverse = inverse.mul(p.z);
+        if (!valid[k]) continue;
+        // As `verifyWithKey`: no R is the encoding of a point whose x is
+        // zero.
+        if (p.x.isZero()) {
+            valid[k] = false;
+            continue;
+        }
+        var encoded = p.y.mul(z_inverse).toBytes();
+        encoded[31] ^= @as(u8, @intFromBool(p.x.mul(z_inverse).isNegative())) << 7;
+        valid[k] = std.mem.eql(u8, &encoded, signatures[k][0..32]);
+    }
+}
+
+/// `BatchKey` as bytes, for callers outside the kernel, as
+/// `hmac.state_bytes` keeps a MAC's state.
+pub const batch_key_bytes = struct {
+    pub const length = @sizeOf(BatchKey);
+    pub const alignment = @alignOf(BatchKey);
+
+    /// Prepares the key that `decode` gave.
+    pub fn init(key: *align(alignment) [length]u8, public_key: *const [PublicKey.decoded_length]u8) void {
+        std.mem.bytesAsValue(BatchKey, key).* = .init(std.mem.bytesToValue(PublicKey, public_key));
+    }
+
+    pub fn verify(key: *align(alignment) const [length]u8, msgs: []const []const u8, signatures: []const *const [64]u8, valid: []bool) void {
+        verifyBatchWithKey(std.mem.bytesAsValue(BatchKey, key), msgs, signatures, valid);
+    }
+};
 
 const testing = std.testing;
 const Ed25519 = std.crypto.sign.Ed25519;
@@ -211,6 +313,86 @@ test "verification refuses what std's refuses: small orders and encodings out of
         var with_r = signature;
         with_r[0..32].* = bytes;
         try expectSameVerdict(kp.public_key.toBytes(), "message", with_r);
+    }
+}
+
+/// The verdicts of `verifyBatchWithKey` on `signatures`, against those of
+/// `verifyWithKey` one by one.
+fn expectBatchAgrees(public_key: [32]u8, msgs: []const []const u8, signatures: []const [64]u8) !void {
+    const key = PublicKey.fromBytes(public_key) catch {
+        // A key that `verify` refuses fails every signature; a batch never
+        // gets one, since its caller decodes the key first.
+        for (msgs, signatures) |msg, signature| try testing.expectError(error.SignatureVerificationFailed, verify(public_key, msg, signature));
+        return;
+    };
+    const batch_key: *BatchKey = try testing.allocator.create(BatchKey);
+    defer testing.allocator.destroy(batch_key);
+    batch_key.* = .init(key);
+    var pointers: [200]*const [64]u8 = undefined;
+    var valid: [200]bool = undefined;
+    for (pointers[0..signatures.len], signatures) |*pointer, *signature| pointer.* = signature;
+    verifyBatchWithKey(batch_key, msgs, pointers[0..signatures.len], valid[0..signatures.len]);
+    for (msgs, signatures, valid[0..signatures.len]) |msg, signature, ok| {
+        const single = if (verifyWithKey(key, msg, signature)) |_| true else |_| false;
+        try testing.expectEqual(single, ok);
+        try testing.expectEqual(stdVerify(public_key, msg, signature), ok);
+    }
+}
+
+test "a batch accepts and refuses each signature as verifyWithKey and std's verifyStrict do" {
+    var prng: std.Random.DefaultPrng = .init(0xba7c4);
+    const random = prng.random();
+    var seed: [32]u8 = undefined;
+    random.bytes(&seed);
+    var expanded: [64]u8 = undefined;
+    Sha512.hash(&seed, &expanded, .{});
+    scalar.clamp(expanded[0..32]);
+    const public_key = publicKey(expanded[0..32].*);
+
+    // 150 messages, so that the batch spans three chunks, each signed, and
+    // then spoiled in one way or another at random.
+    var texts: [150][40]u8 = undefined;
+    var msgs: [150][]const u8 = undefined;
+    var signatures: [150][64]u8 = undefined;
+    for (&texts, &msgs, &signatures, 0..) |*text, *msg, *signature, i| {
+        random.bytes(text);
+        msg.* = text[0 .. i % 41];
+        signature.* = sign(&expanded, public_key, msg.*);
+    }
+    try expectBatchAgrees(public_key, &msgs, &signatures);
+    for (&signatures, 0..) |*signature, i| switch (random.uintLessThan(u8, 6)) {
+        0 => {}, // left as it is
+        1 => { // one bit changed
+            const bit = random.uintLessThan(usize, 512);
+            signature[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
+        },
+        2 => { // s plus the group's order, which is not canonical
+            const s_plus_l = std.mem.readInt(u256, signature[32..64], .little) + scalar.field_order;
+            std.mem.writeInt(u256, signature[32..64], s_plus_l, .little);
+        },
+        3 => signature[0..32].* = @splat(0), // R not on the curve
+        4 => { // R the identity, with s = 0
+            signature[0..32].* = hexToBytes("0100000000000000000000000000000000000000000000000000000000000000");
+            signature[32..64].* = @splat(0);
+        },
+        5 => texts[i][0] ^= 1, // the message changed, or none to change
+        else => unreachable,
+    };
+    try expectBatchAgrees(public_key, &msgs, &signatures);
+}
+
+test "a batch of one, two and none agrees, with each signature spoiled in turn" {
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x33));
+    const public_key = kp.public_key.toBytes();
+    const msgs = [_][]const u8{ "first", "second" };
+    const good = [_][64]u8{ (try kp.sign(msgs[0], null)).toBytes(), (try kp.sign(msgs[1], null)).toBytes() };
+    try expectBatchAgrees(public_key, msgs[0..0], good[0..0]);
+    try expectBatchAgrees(public_key, msgs[0..1], good[0..1]);
+    try expectBatchAgrees(public_key, &msgs, &good);
+    for (0..512) |bit| {
+        var spoiled = good;
+        spoiled[bit % 2][bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
+        try expectBatchAgrees(public_key, &msgs, &spoiled);
     }
 }
 

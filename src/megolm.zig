@@ -8,6 +8,34 @@ pub const OutboundSession = @import("megolm/OutboundSession.zig");
 pub const InboundSession = @import("megolm/InboundSession.zig");
 const ed25519 = @import("crypto/ed25519.zig");
 
+/// A message of a batch across sessions, for `decryptBatch`.
+pub const BatchItem = struct {
+    /// The session the message belongs to.
+    session: *InboundSession,
+    /// The message, before base64.
+    message: []const u8,
+    /// Where its plaintext goes: `InboundSession.maxPlaintextLength(message)`
+    /// bytes.
+    out: []u8,
+    /// What `session.decrypt` would have returned for the message;
+    /// `decryptBatch` sets it.
+    result: InboundSession.DecryptError!InboundSession.Decrypted = undefined,
+};
+
+/// `InboundSession.decryptBatch` for messages of many sessions, as a sync
+/// brings them: each session's signatures are checked as one batch, and
+/// each message is decrypted in the order given, so that every result,
+/// and every session, is what one `decrypt` after another would leave.
+/// The messages of a session need not be next to each other.
+pub fn decryptBatch(items: []BatchItem) void {
+    const Each = struct {
+        pub fn sessionOf(_: @This(), item: *const BatchItem) *InboundSession {
+            return item.session;
+        }
+    };
+    InboundSession.decryptItems(BatchItem, items, Each{});
+}
+
 test {
     _ = Ratchet;
     _ = OutboundSession;
@@ -182,4 +210,176 @@ test "group sessions survive their pickles" {
     try expectReceived(&inbound_restored, &after, 1, "after");
     @memcpy(copy[0..inbound_pickle.len], inbound_pickle);
     try testing.expectError(error.AuthenticationFailed, InboundSession.unpickle("other", copy[0..inbound_pickle.len]));
+}
+
+/// Messages of one or more outbound sessions, and inbound sessions to
+/// decrypt them with, for the tests of batches.
+const BatchCase = struct {
+    outbound: []OutboundSession,
+    /// Two inbound sessions for each outbound one: one that decrypts the
+    /// messages one by one, and one that decrypts them as a batch.
+    singles: []InboundSession,
+    batched: []InboundSession,
+    /// The messages, each in a buffer of its own, and the session of each.
+    buffers: [][300]u8,
+    lengths: []usize,
+    senders: []usize,
+
+    fn init(gpa: std.mem.Allocator, session_count: usize, n: usize, seed: u8) !BatchCase {
+        var case: BatchCase = .{
+            .outbound = try gpa.alloc(OutboundSession, session_count),
+            .singles = try gpa.alloc(InboundSession, session_count),
+            .batched = try gpa.alloc(InboundSession, session_count),
+            .buffers = try gpa.alloc([300]u8, n),
+            .lengths = try gpa.alloc(usize, n),
+            .senders = try gpa.alloc(usize, n),
+        };
+        for (case.outbound, case.singles, case.batched, 0..) |*outbound, *single, *batched, k| {
+            outbound.* = .generateDeterministic(@splat(seed +% @as(u8, @truncate(k))));
+            single.* = try .init(&outbound.sessionKey());
+            batched.* = single.*;
+        }
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        var text: [200]u8 = undefined;
+        for (case.buffers, case.lengths, case.senders, 0..) |*buffer, *length, *sender, i| {
+            sender.* = random.uintLessThan(usize, session_count);
+            random.bytes(&text);
+            length.* = (try case.outbound[sender.*].encrypt(text[0 .. i % 200], buffer)).len;
+        }
+        return case;
+    }
+
+    fn deinit(case: *BatchCase, gpa: std.mem.Allocator) void {
+        gpa.free(case.outbound);
+        gpa.free(case.singles);
+        gpa.free(case.batched);
+        gpa.free(case.buffers);
+        gpa.free(case.lengths);
+        gpa.free(case.senders);
+    }
+
+    fn message(case: *const BatchCase, i: usize) []const u8 {
+        return case.buffers[i][0..case.lengths[i]];
+    }
+
+    /// Changes one bit of message `i`'s signature.
+    fn spoilSignature(case: *BatchCase, i: usize, bit: usize) void {
+        const signature = case.buffers[i][case.lengths[i] - ed25519.signature_length ..][0..ed25519.signature_length];
+        signature[(bit / 8) % 64] ^= @as(u8, 1) << @intCast(bit % 8);
+    }
+
+    /// Decrypts every message one by one with `singles` and as one batch
+    /// with `batched`, and expects the same plaintexts, the same errors
+    /// and the same sessions after.
+    fn expectBatchMatches(case: *BatchCase, gpa: std.mem.Allocator, across_sessions: bool) !void {
+        const n = case.buffers.len;
+        const single_out = try gpa.alloc([300]u8, n);
+        defer gpa.free(single_out);
+        const batch_out = try gpa.alloc([300]u8, n);
+        defer gpa.free(batch_out);
+        const expected = try gpa.alloc(InboundSession.DecryptError!InboundSession.Decrypted, n);
+        defer gpa.free(expected);
+        for (expected, single_out, case.senders, 0..) |*result, *out, sender, i| {
+            result.* = case.singles[sender].decrypt(case.message(i), out);
+        }
+        if (across_sessions) {
+            const items = try gpa.alloc(BatchItem, n);
+            defer gpa.free(items);
+            for (items, batch_out, case.senders, 0..) |*item, *out, sender, i| {
+                item.* = .{ .session = &case.batched[sender], .message = case.message(i), .out = out };
+            }
+            decryptBatch(items);
+            for (items, expected) |item, want| try expectSameResult(want, item.result);
+        } else {
+            for (case.senders) |sender| try testing.expectEqual(0, sender);
+            const items = try gpa.alloc(InboundSession.BatchItem, n);
+            defer gpa.free(items);
+            for (items, batch_out, 0..) |*item, *out, i| item.* = .{ .message = case.message(i), .out = out };
+            case.batched[0].decryptBatch(items);
+            for (items, expected) |item, want| try expectSameResult(want, item.result);
+        }
+        var buffer: [1024]u8 = undefined;
+        var again: [1024]u8 = undefined;
+        for (case.singles, case.batched) |*single, *batched| {
+            try testing.expectEqualStrings(try single.pickle("k", &buffer), try batched.pickle("k", &again));
+            try testing.expectEqual(single.verifying_key != null, batched.verifying_key != null);
+        }
+    }
+};
+
+fn expectSameResult(
+    expected: InboundSession.DecryptError!InboundSession.Decrypted,
+    actual: InboundSession.DecryptError!InboundSession.Decrypted,
+) !void {
+    const want = expected catch |err| return testing.expectError(err, actual);
+    const got = try actual;
+    try testing.expectEqual(want.message_index, got.message_index);
+    try testing.expectEqualStrings(want.plaintext, got.plaintext);
+}
+
+test "a batch of 1, 2, 64 and 1000 messages gives what decrypting each alone gives, with a bad signature at the start, the middle or the end" {
+    const gpa = testing.allocator;
+    for ([_]usize{ 1, 2, 64, 1000 }, 0..) |n, k| {
+        for ([_]?usize{ null, 0, n / 2, n - 1 }, 0..) |bad, j| {
+            var case: BatchCase = try .init(gpa, 1, n, @truncate(k * 16 + j));
+            defer case.deinit(gpa);
+            if (bad) |i| case.spoilSignature(i, 7 * n + j);
+            try case.expectBatchMatches(gpa, false);
+        }
+    }
+}
+
+test "a batch that accepts a message whose signature has one bit changed fails this test" {
+    const gpa = testing.allocator;
+    // Each of the 512 bits of a signature, in a batch of 64 messages of
+    // which the 33rd has it changed.
+    for (0..512) |bit| {
+        var case: BatchCase = try .init(gpa, 1, 64, @truncate(bit));
+        defer case.deinit(gpa);
+        case.spoilSignature(32, bit);
+        try case.expectBatchMatches(gpa, false);
+        var out: [300]u8 = undefined;
+        try testing.expectError(error.SignatureVerificationFailed, case.batched[0].decrypt(case.message(32), &out));
+    }
+}
+
+test "a batch across sessions, their messages mixed, gives what decrypting each alone gives" {
+    const gpa = testing.allocator;
+    for ([_]usize{ 1, 3, 10 }, [_]usize{ 5, 300, 1000 }, 0..) |session_count, n, k| {
+        var case: BatchCase = try .init(gpa, session_count, n, @truncate(0x80 + k));
+        defer case.deinit(gpa);
+        case.spoilSignature(0, 3);
+        case.spoilSignature(n / 3, 100);
+        case.spoilSignature(n - 1, 511);
+        try case.expectBatchMatches(gpa, true);
+    }
+}
+
+test "a batch reports each kind of failure as decrypt does, and moves the ratchets as decrypt does" {
+    const gpa = testing.allocator;
+    var case: BatchCase = try .init(gpa, 2, 40, 0x51);
+    defer case.deinit(gpa);
+    // A bad version, a message cut short, a MAC changed under a valid
+    // signature, an index the session never had, and a buffer too small.
+    case.buffers[3][0] = 4;
+    case.lengths[5] = 80;
+    {
+        const sender = case.senders[7];
+        const signed_length = case.lengths[7] - ed25519.signature_length;
+        case.buffers[7][signed_length - 1] ^= 1;
+        case.buffers[7][signed_length..][0..ed25519.signature_length].* = case.outbound[sender].signing_key.sign(case.buffers[7][0..signed_length]);
+    }
+    // Message 9 from a session key at a later index: the batched and the
+    // single sessions of its sender start after it.
+    const late_sender = case.senders[9];
+    const late_key = case.outbound[late_sender].sessionKey();
+    case.singles[late_sender] = try .init(&late_key);
+    case.batched[late_sender] = case.singles[late_sender];
+    try case.expectBatchMatches(gpa, true);
+    // And a buffer too small, which only the batch's own items can say.
+    var out: [8]u8 = undefined;
+    var items = [_]BatchItem{.{ .session = &case.batched[case.senders[0]], .message = case.message(0), .out = &out }};
+    decryptBatch(&items);
+    try testing.expectError(error.NoSpaceLeft, items[0].result);
 }

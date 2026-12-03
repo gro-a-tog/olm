@@ -183,11 +183,18 @@ pub const decoded_key_length = portable.ed25519.PublicKey.decoded_length;
 pub const hmac_state_length = portable.hmac.state_bytes.length;
 pub const hmac_state_alignment = portable.hmac.state_bytes.alignment;
 
+/// The bytes of a public key prepared for checking a batch of signatures,
+/// the same in each build.
+pub const batch_key_length = portable.ed25519.batch_key_bytes.length;
+pub const batch_key_alignment = portable.ed25519.batch_key_bytes.alignment;
+
 comptime {
     for ([_]type{ x86_64_v3, x86_64_v3_sha }) |kernel| {
         std.debug.assert(kernel.ed25519.PublicKey.decoded_length == decoded_key_length);
         std.debug.assert(kernel.hmac.state_bytes.length == hmac_state_length);
         std.debug.assert(kernel.hmac.state_bytes.alignment == hmac_state_alignment);
+        std.debug.assert(kernel.ed25519.batch_key_bytes.length == batch_key_length);
+        std.debug.assert(kernel.ed25519.batch_key_bytes.alignment == batch_key_alignment);
     }
 }
 
@@ -202,6 +209,26 @@ pub fn ed25519Decode(public_key: [32]u8) VerifyError![decoded_key_length]u8 {
 pub fn ed25519VerifyDecoded(public_key: *const [decoded_key_length]u8, msg: []const u8, signature: [64]u8) VerifyError!void {
     return switch (level()) {
         inline else => |l| Kernel(l).ed25519.verifyDecoded(public_key, msg, signature),
+    };
+}
+
+/// Prepares a key that `ed25519Decode` gave for `ed25519VerifyBatch`.
+pub fn ed25519PrepareBatch(key: *align(batch_key_alignment) [batch_key_length]u8, public_key: *const [decoded_key_length]u8) void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).ed25519.batch_key_bytes.init(key, public_key),
+    };
+}
+
+/// Sets `valid[i]` to whether `signatures[i]` over `msgs[i]` holds under
+/// the key, as `ed25519VerifyDecoded` decides it.
+pub fn ed25519VerifyBatch(
+    key: *align(batch_key_alignment) const [batch_key_length]u8,
+    msgs: []const []const u8,
+    signatures: []const *const [64]u8,
+    valid: []bool,
+) void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).ed25519.batch_key_bytes.verify(key, msgs, signatures, valid),
     };
 }
 

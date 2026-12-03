@@ -88,6 +88,41 @@ pub const VerifyingKey = struct {
     }
 };
 
+/// A public key prepared for checking a batch of signatures: the comb of
+/// its multiples (`kernel/edwards.zig`), 24 KiB, with which each
+/// signature costs 128 additions and 4 doublings where
+/// `VerifyingKey.verify` doubles 253 times, so a little under half as
+/// much. Making it costs about as much as checking two signatures, so a
+/// batch pays from `min_batch` signatures on. It holds nothing secret.
+pub const BatchVerifier = struct {
+    key: [dispatch.batch_key_length]u8 align(dispatch.batch_key_alignment),
+
+    /// The fewest signatures under one key for which a batch costs less
+    /// than checking each.
+    pub const min_batch = 4;
+
+    /// Prepares `key` in place, as std's `Io.File.MultiReader.init`
+    /// fills its reader, since the comb is too big to return.
+    pub fn init(verifier: *BatchVerifier, key: *const VerifyingKey) void {
+        dispatch.ed25519PrepareBatch(&verifier.key, &key.decoded);
+    }
+
+    /// Sets `valid[i]` to whether `signatures[i]` over `msgs[i]` holds.
+    /// Each verdict is the one `VerifyingKey.verify` gives, on every
+    /// input: the batch computes the same point for each signature and
+    /// compares its encoding with R, where std's `Ed25519.verifyBatch`
+    /// checks one random combination of them all, which can neither say
+    /// which failed nor refuse every signature that a strict check does.
+    pub fn verify(
+        verifier: *const BatchVerifier,
+        msgs: []const []const u8,
+        signatures: []const *const [signature_length]u8,
+        valid: []bool,
+    ) void {
+        dispatch.ed25519VerifyBatch(&verifier.key, msgs, signatures, valid);
+    }
+};
+
 const testing = std.testing;
 
 fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
@@ -112,6 +147,32 @@ test "a signature with any one bit changed is refused" {
         changed[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
         try testing.expectError(error.SignatureVerificationFailed, verify(kp.public_key, msg, changed));
         try testing.expectError(error.SignatureVerificationFailed, key.verify(msg, changed));
+    }
+}
+
+test "a batch gives each signature the verdict VerifyingKey.verify gives it" {
+    const kp = KeyPair.generateDeterministic(@splat(0x17));
+    const key: VerifyingKey = try .fromBytes(kp.public_key);
+    var verifier: BatchVerifier = undefined;
+    verifier.init(&key);
+    var texts: [70][3]u8 = undefined;
+    var msgs: [70][]const u8 = undefined;
+    var signatures: [70][signature_length]u8 = undefined;
+    var pointers: [70]*const [signature_length]u8 = undefined;
+    var valid: [70]bool = undefined;
+    for (&texts, &msgs, &signatures, &pointers, 0..) |*text, *msg, *signature, *pointer, i| {
+        text.* = .{ @truncate(i), 'a', 'b' };
+        msg.* = text;
+        signature.* = kp.sign(msg.*);
+        // Every third signature with one bit changed, in a place that
+        // moves through all 512.
+        if (i % 3 == 1) signature[(i * 37) % 64] ^= @as(u8, 1) << @intCast(i % 8);
+        pointer.* = signature;
+    }
+    verifier.verify(&msgs, &pointers, &valid);
+    for (msgs, signatures, valid, 0..) |msg, signature, ok, i| {
+        try testing.expectEqual(i % 3 != 1, ok);
+        try testing.expectEqual(if (key.verify(msg, signature)) |_| true else |_| false, ok);
     }
 }
 

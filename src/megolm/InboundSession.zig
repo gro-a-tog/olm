@@ -132,34 +132,168 @@ pub const Decrypted = struct {
     message_index: u32,
 };
 
+/// What a message holds, read before anything is checked.
+const Parsed = struct {
+    index: u32,
+    ciphertext: []const u8,
+    /// What the signature covers: the message but its signature.
+    signed: []const u8,
+    signature: *const [ed25519.signature_length]u8,
+
+    fn read(bytes: []const u8) DecryptError!Parsed {
+        const m = message.GroupMessage.decode(bytes, cipher.mac_length + ed25519.signature_length);
+        if (m.version != message.version) return error.BadMessageVersion;
+        const index = m.message_index orelse return error.BadMessageFormat;
+        const ciphertext = m.ciphertext orelse return error.BadMessageFormat;
+        const signed = bytes[0 .. bytes.len - ed25519.signature_length];
+        return .{ .index = index, .ciphertext = ciphertext, .signed = signed, .signature = bytes[signed.len..][0..ed25519.signature_length] };
+    }
+};
+
 /// Decrypts `bytes`, a message before base64, into `out`, which holds
 /// `maxPlaintextLength` bytes. The signature is checked, then the MAC.
 /// Remembers the furthest index decrypted, so that decrypting in order
 /// costs one step a message.
 pub fn decrypt(session: *InboundSession, bytes: []const u8, out: []u8) DecryptError!Decrypted {
-    const m = message.GroupMessage.decode(bytes, cipher.mac_length + ed25519.signature_length);
-    if (m.version != message.version) return error.BadMessageVersion;
-    const index = m.message_index orelse return error.BadMessageFormat;
-    const ciphertext = m.ciphertext orelse return error.BadMessageFormat;
+    const parsed = try Parsed.read(bytes);
     // libolm checks the signature after the version, so that a later
     // version with another kind of signature reads as a bad version.
-    const signed = bytes[0 .. bytes.len - ed25519.signature_length];
-    try (try session.verifyingKey()).verify(signed, bytes[signed.len..][0..ed25519.signature_length].*);
-    if (out.len < cipher.maxPlaintextLength(ciphertext.len)) return error.NoSpaceLeft;
+    try (try session.verifyingKey()).verify(parsed.signed, parsed.signature.*);
+    return session.open(parsed, out);
+}
 
-    var ratchet = try session.ratchetAt(index);
+/// The rest of `decrypt`, for a message whose signature holds.
+fn open(session: *InboundSession, parsed: Parsed, out: []u8) DecryptError!Decrypted {
+    if (out.len < cipher.maxPlaintextLength(parsed.ciphertext.len)) return error.NoSpaceLeft;
+
+    var ratchet = try session.ratchetAt(parsed.index);
     defer ratchet.deinit();
     var keys: cipher.Keys = .derive(ratchet.bytes(), cipher.info.megolm);
     defer keys.deinit();
-    const authenticated = signed[0 .. signed.len - cipher.mac_length];
-    if (!keys.isAuthentic(authenticated, signed[authenticated.len..][0..cipher.mac_length])) return error.AuthenticationFailed;
-    const n = keys.decrypt(out, ciphertext) catch return error.AuthenticationFailed;
+    const authenticated = parsed.signed[0 .. parsed.signed.len - cipher.mac_length];
+    if (!keys.isAuthentic(authenticated, parsed.signed[authenticated.len..][0..cipher.mac_length])) return error.AuthenticationFailed;
+    const n = keys.decrypt(out, parsed.ciphertext) catch return error.AuthenticationFailed;
 
     // libolm moves the latest ratchet before the MAC is checked; this moves
     // it once the message has proved genuine.
-    if (index -% session.latest_ratchet.counter < 1 << 31) session.latest_ratchet = ratchet;
+    if (parsed.index -% session.latest_ratchet.counter < 1 << 31) session.latest_ratchet = ratchet;
     session.is_verified = true;
-    return .{ .plaintext = out[0..n], .message_index = index };
+    return .{ .plaintext = out[0..n], .message_index = parsed.index };
+}
+
+/// A message of a batch for `decryptBatch`.
+pub const BatchItem = struct {
+    /// The message, before base64.
+    message: []const u8,
+    /// Where its plaintext goes: `maxPlaintextLength(message)` bytes.
+    out: []u8,
+    /// What `decrypt` would have returned for the message; `decryptBatch`
+    /// sets it.
+    result: DecryptError!Decrypted = undefined,
+};
+
+/// Decrypts every message of `items` and sets each one's `result` to what
+/// `decrypt` would have returned had it been called on each in turn: the
+/// same plaintexts and the same errors, and the session left the same.
+/// The signatures are checked as a batch (`ed25519.BatchVerifier`), at a
+/// little under half the cost of each alone once there are a few of them,
+/// and a bad one fails its own message and no other. It allocates
+/// nothing: the batch's scratch, about 80 KiB, is on the stack.
+pub fn decryptBatch(session: *InboundSession, items: []BatchItem) void {
+    const One = struct {
+        session: *InboundSession,
+
+        pub fn sessionOf(one: @This(), _: *const BatchItem) *InboundSession {
+            return one.session;
+        }
+    };
+    decryptItems(BatchItem, items, One{ .session = session });
+}
+
+/// The work of `decryptBatch` and `megolm.decryptBatch`, for items that
+/// have a `message`, an `out` and a `result`, and whose sessions
+/// `context.sessionOf(item)` gives: each message is read, then the
+/// signatures are checked session by session, each session's key
+/// prepared once, then each message is decrypted in the order given, so
+/// that each session's ratchets move as one call after another would move
+/// them.
+pub fn decryptItems(comptime Item: type, items: []Item, context: anytype) void {
+    // A message that reads keeps an empty plaintext until it is decrypted,
+    // and one whose signature fails becomes that error.
+    for (items) |*item| {
+        const parsed = Parsed.read(item.message) catch |err| {
+            item.result = err;
+            continue;
+        };
+        item.result = .{ .plaintext = item.out[0..0], .message_index = parsed.index };
+    }
+    for (items, 0..) |*item, i| {
+        const session = context.sessionOf(item);
+        // Each session's messages are checked when its first comes.
+        const seen = for (0..i) |back| {
+            if (context.sessionOf(&items[i - 1 - back]) == session) break true;
+        } else false;
+        if (!seen) session.verifyItems(Item, items[i..], context);
+    }
+    for (items) |*item| {
+        _ = item.result catch continue;
+        item.result = context.sessionOf(item).open(Parsed.read(item.message) catch unreachable, item.out);
+    }
+}
+
+/// Checks the signatures of the items of `items` that are this session's
+/// and have read, as a batch when there are enough of them.
+fn verifyItems(session: *InboundSession, comptime Item: type, items: []Item, context: anytype) void {
+    var count: usize = 0;
+    for (items) |*item| {
+        if (context.sessionOf(item) != session) continue;
+        if (item.result) |_| count += 1 else |_| {}
+    }
+    if (count == 0) return;
+    const key = session.verifyingKey() catch {
+        for (items) |*item| {
+            if (context.sessionOf(item) != session) continue;
+            if (item.result) |_| item.result = error.SignatureVerificationFailed else |_| {}
+        }
+        return;
+    };
+    if (count < ed25519.BatchVerifier.min_batch) {
+        for (items) |*item| {
+            if (context.sessionOf(item) != session) continue;
+            _ = item.result catch continue;
+            const parsed = Parsed.read(item.message) catch unreachable;
+            key.verify(parsed.signed, parsed.signature.*) catch {
+                item.result = error.SignatureVerificationFailed;
+            };
+        }
+        return;
+    }
+    var verifier: ed25519.BatchVerifier = undefined;
+    verifier.init(key);
+    const chunk_length = 64;
+    var chunk: [chunk_length]*Item = undefined;
+    var msgs: [chunk_length][]const u8 = undefined;
+    var signatures: [chunk_length]*const [ed25519.signature_length]u8 = undefined;
+    var valid: [chunk_length]bool = undefined;
+    var n: usize = 0;
+    for (items, 0..) |*item, i| {
+        if (context.sessionOf(item) == session) {
+            if (item.result) |_| {
+                const parsed = Parsed.read(item.message) catch unreachable;
+                chunk[n] = item;
+                msgs[n] = parsed.signed;
+                signatures[n] = parsed.signature;
+                n += 1;
+            } else |_| {}
+        }
+        if (n == chunk_length or (n > 0 and i == items.len - 1)) {
+            verifier.verify(msgs[0..n], signatures[0..n], valid[0..n]);
+            for (chunk[0..n], valid[0..n]) |checked, ok| {
+                if (!ok) checked.result = error.SignatureVerificationFailed;
+            }
+            n = 0;
+        }
+    }
 }
 
 /// The key of the session from `index` on, which must not come before
