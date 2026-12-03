@@ -1,0 +1,373 @@
+//! The calls into the kernel (`src/crypto/kernel/`), each to the build of
+//! it that suits the processor.
+//!
+//! The build compiles the kernel for the target, as the module `kernel`,
+//! and on x86-64 twice more, each from a copy of its sources: for
+//! x86-64-v3 with AES-NI, as `kernel_x86_64_v3`, the AVX2, BMI2, FMA,
+//! MOVBE and AES of every Haswell and Zen, which the kernel's vectors,
+//! 64-bit products and AES (`kernel/aes.zig`) use; and for that with the
+//! SHA extensions, as `kernel_x86_64_v3_sha`, which Zen and Intel's cores
+//! from Ice Lake have and the kernel's SHA-256 (`kernel/sha256.zig`) uses.
+//! std's own AES and SHA-256 follow the program's root module, so the
+//! kernel holds copies of them that follow its build. One library then
+//! runs on every x86-64 and takes the fastest code the processor can run.
+//! Which one is decided once, from CPUID, read as std's detection of the
+//! native processor reads it (std/zig/system/x86.zig, whose functions are
+//! private and need an `io` that these calls have not), and kept. A build
+//! that is never faster than the target's is never called: a target with
+//! x86-64-v3, AES and SHA, as `-Dcpu=native` gives on such a processor,
+//! decides nothing at run time. On other architectures the target's build
+//! is all there is.
+//!
+//! The builds offer the same functions over arrays, slices and errors,
+//! which mean the same in each. The state of a MAC is kept as bytes, and
+//! stays with the build that made it, since the choice never changes.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const portable = @import("kernel");
+const is_x86_64 = builtin.cpu.arch == .x86_64;
+const x86_64_v3 = if (is_x86_64) @import("kernel_x86_64_v3") else portable;
+const x86_64_v3_sha = if (is_x86_64) @import("kernel_x86_64_v3_sha") else portable;
+
+/// The builds, each needing more of the processor than the one before.
+const Level = enum(u8) {
+    target = 1,
+    x86_64_v3 = 2,
+    x86_64_v3_sha = 3,
+};
+
+/// The features of x86-64-v3 that code generation may use, beyond those
+/// of x86-64-v2 and the baseline, and AES.
+const v3_features = .{ .aes, .avx, .avx2, .bmi, .bmi2, .cx16, .f16c, .fma, .lzcnt, .movbe, .popcnt, .sahf, .sse3, .sse4_1, .sse4_2, .ssse3, .xsave };
+
+/// The highest level whose features the target has already, so that its
+/// build is at least as fast as that level's. On other architectures it
+/// is the highest, so that no call leaves the target's build.
+const target_level: Level = if (!is_x86_64)
+    .x86_64_v3_sha
+else if (!std.Target.x86.featureSetHasAll(builtin.cpu.features, v3_features))
+    .target
+else if (!std.Target.x86.featureSetHas(builtin.cpu.features, .sha))
+    .x86_64_v3
+else
+    .x86_64_v3_sha;
+
+/// The build that serves `wanted`: the target's for every level the target
+/// has already.
+fn Kernel(comptime wanted: Level) type {
+    if (@backingInt(wanted) <= @backingInt(target_level)) return portable;
+    return switch (wanted) {
+        .target => portable,
+        .x86_64_v3 => x86_64_v3,
+        .x86_64_v3_sha => x86_64_v3_sha,
+    };
+}
+
+/// 0 until the processor has been asked, then its `Level`. Threads that
+/// ask at once write the same answer.
+var detected: std.atomic.Value(u8) = .init(0);
+
+/// The level the calls take. Inline, so that a target with every level
+/// already compiles no detection and calls only its own build.
+inline fn level() Level {
+    if (target_level == .x86_64_v3_sha) return .x86_64_v3_sha;
+    const known = detected.load(.monotonic);
+    if (known != 0) return @fromBackingInt(known);
+    return detect();
+}
+
+fn detect() Level {
+    const found = processorLevel();
+    detected.store(@backingInt(found), .monotonic);
+    return found;
+}
+
+/// The highest level whose features the processor has, and whose vector
+/// registers the operating system saves, by the bits that std's
+/// `detectNativeFeatures` reads for them.
+fn processorLevel() Level {
+    if (cpuid(0, 0).eax < 7) return .target;
+    // SSE3 0, SSSE3 9, FMA 12, CX16 13, SSE4.1 19, SSE4.2 20, MOVBE 22,
+    // POPCNT 23, AES 25, XSAVE 26, OSXSAVE 27, AVX 28 and F16C 29.
+    const leaf1: u32 = mask(&.{ 0, 9, 12, 13, 19, 20, 22, 23, 25, 26, 27, 28, 29 });
+    if (cpuid(1, 0).ecx & leaf1 != leaf1) return .target;
+    // The SSE and AVX state in XCR0, which XGETBV may read now that
+    // OSXSAVE is known.
+    if (getXcr0() & 0b110 != 0b110) return .target;
+    // BMI 3, AVX2 5 and BMI2 8.
+    const leaf7: u32 = mask(&.{ 3, 5, 8 });
+    const leaf7_ebx = cpuid(7, 0).ebx;
+    if (leaf7_ebx & leaf7 != leaf7) return .target;
+    if (cpuid(0x80000000, 0).eax < 0x80000001) return .target;
+    // LAHF/SAHF 0 and LZCNT 5.
+    const extended: u32 = mask(&.{ 0, 5 });
+    if (cpuid(0x80000001, 0).ecx & extended != extended) return .target;
+    // SHA 29.
+    if (leaf7_ebx & mask(&.{29}) == 0) return .x86_64_v3;
+    return .x86_64_v3_sha;
+}
+
+fn mask(comptime bits: []const u5) u32 {
+    var m: u32 = 0;
+    for (bits) |b| m |= @as(u32, 1) << b;
+    return m;
+}
+
+const CpuidLeaf = struct { eax: u32, ebx: u32, ecx: u32, edx: u32 };
+
+/// std's private `cpuid` (std/zig/system/x86.zig).
+fn cpuid(leaf_id: u32, subid: u32) CpuidLeaf {
+    var eax: u32 = undefined;
+    var ebx: u32 = undefined;
+    var ecx: u32 = undefined;
+    var edx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [_] "={eax}" (eax),
+          [_] "={ebx}" (ebx),
+          [_] "={ecx}" (ecx),
+          [_] "={edx}" (edx),
+        : [_] "{eax}" (leaf_id),
+          [_] "{ecx}" (subid),
+    );
+    return .{ .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx };
+}
+
+/// std's private `getXCR0` (std/zig/system/x86.zig).
+fn getXcr0() u32 {
+    return asm volatile (
+        \\ xor %%ecx, %%ecx
+        \\ xgetbv
+        : [_] "={eax}" (-> u32),
+        :
+        : .{ .edx = true, .ecx = true });
+}
+
+/// Which build the calls take, for the benchmark's report and the tests.
+pub fn levelName() []const u8 {
+    const chosen = level();
+    if (@backingInt(chosen) <= @backingInt(target_level)) return "the target's";
+    return @tagName(chosen);
+}
+
+pub const IdentityElementError = std.crypto.errors.IdentityElementError;
+pub const VerifyError = error{SignatureVerificationFailed};
+pub const DecodeError = error{InvalidCharacter};
+
+/// The Ed25519 public key of a clamped or reduced scalar.
+pub fn ed25519PublicKey(secret_scalar: [32]u8) [32]u8 {
+    return switch (level()) {
+        inline else => |l| Kernel(l).ed25519.publicKey(secret_scalar),
+    };
+}
+
+/// An Ed25519 signature with libolm's expanded secret key.
+pub fn ed25519Sign(secret_key: *const [64]u8, public_key: [32]u8, msg: []const u8) [64]u8 {
+    return switch (level()) {
+        inline else => |l| Kernel(l).ed25519.sign(secret_key, public_key, msg),
+    };
+}
+
+/// Strict Ed25519 verification, as std's `verifyStrict`.
+pub fn ed25519Verify(public_key: [32]u8, msg: []const u8, signature: [64]u8) VerifyError!void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).ed25519.verify(public_key, msg, signature),
+    };
+}
+
+/// The bytes of a public key decoded for verification, the same in each
+/// build.
+pub const decoded_key_length = portable.ed25519.PublicKey.decoded_length;
+
+/// The bytes of the state of an HMAC, the same in each build.
+pub const hmac_state_length = portable.hmac.state_bytes.length;
+pub const hmac_state_alignment = portable.hmac.state_bytes.alignment;
+
+comptime {
+    for ([_]type{ x86_64_v3, x86_64_v3_sha }) |kernel| {
+        std.debug.assert(kernel.ed25519.PublicKey.decoded_length == decoded_key_length);
+        std.debug.assert(kernel.hmac.state_bytes.length == hmac_state_length);
+        std.debug.assert(kernel.hmac.state_bytes.alignment == hmac_state_alignment);
+    }
+}
+
+/// Decodes an Ed25519 public key for `ed25519VerifyDecoded`.
+pub fn ed25519Decode(public_key: [32]u8) VerifyError![decoded_key_length]u8 {
+    return switch (level()) {
+        inline else => |l| Kernel(l).ed25519.decode(public_key),
+    };
+}
+
+/// `ed25519Verify` with a key that `ed25519Decode` gave.
+pub fn ed25519VerifyDecoded(public_key: *const [decoded_key_length]u8, msg: []const u8, signature: [64]u8) VerifyError!void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).ed25519.verifyDecoded(public_key, msg, signature),
+    };
+}
+
+/// X25519's shared secret, as std's `X25519.scalarmult`.
+pub fn x25519(secret_key: [32]u8, public_key: [32]u8) IdentityElementError![32]u8 {
+    return switch (level()) {
+        inline else => |l| Kernel(l).x25519.scalarmult(secret_key, public_key),
+    };
+}
+
+/// X25519's public key, as std's `X25519.recoverPublicKey`.
+pub fn x25519PublicKey(secret_key: [32]u8) [32]u8 {
+    return switch (level()) {
+        inline else => |l| Kernel(l).x25519.recoverPublicKey(secret_key),
+    };
+}
+
+/// Unpadded base64 of `src` into `dst`, which holds exactly its encoding.
+pub fn base64Encode(dst: []u8, src: []const u8) void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).base64.encode(dst, src),
+    };
+}
+
+/// Strict unpadded base64 decoding.
+pub fn base64Decode(dst: []u8, src: []const u8) DecodeError!void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).base64.decode(dst, src),
+    };
+}
+
+/// libolm's lax base64 decoding.
+pub fn base64DecodeLax(dst: []u8, src: []const u8) void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).base64.decodeLax(dst, src),
+    };
+}
+
+/// HMAC-SHA-256 of `msg` under `key`.
+pub fn hmacCreate(out: *[32]u8, msg: []const u8, key: []const u8) void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).hmac.HmacSha256.create(out, msg, key),
+    };
+}
+
+/// Sets `state` to an HMAC under `key`, ready for a message.
+pub fn hmacInit(state: *align(hmac_state_alignment) [hmac_state_length]u8, key: []const u8) void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).hmac.state_bytes.init(state, key),
+    };
+}
+
+pub fn hmacUpdate(state: *align(hmac_state_alignment) [hmac_state_length]u8, msg: []const u8) void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).hmac.state_bytes.update(state, msg),
+    };
+}
+
+pub fn hmacFinal(state: *align(hmac_state_alignment) [hmac_state_length]u8, out: *[32]u8) void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).hmac.state_bytes.final(state, out),
+    };
+}
+
+/// The MAC of `msg` under the state's key, which leaves the state as it was.
+pub fn hmacMac(state: *align(hmac_state_alignment) const [hmac_state_length]u8, msg: []const u8) [32]u8 {
+    return switch (level()) {
+        inline else => |l| Kernel(l).hmac.state_bytes.mac(state, msg),
+    };
+}
+
+pub fn hkdfExtract(salt: []const u8, ikm: []const u8) [32]u8 {
+    return switch (level()) {
+        inline else => |l| Kernel(l).hmac.HkdfSha256.extract(salt, ikm),
+    };
+}
+
+pub fn hkdfExpand(out: []u8, ctx: []const u8, prk: [32]u8) void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).hmac.HkdfSha256.expand(out, ctx, prk),
+    };
+}
+
+pub fn hkdfDerive(out: []u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).hmac.HkdfSha256.derive(out, salt, ikm, ctx),
+    };
+}
+
+/// SHA-256 of `input`.
+pub fn sha256(input: []const u8) [32]u8 {
+    return switch (level()) {
+        inline else => |l| Kernel(l).hmac.sha256(input),
+    };
+}
+
+pub const AesCbcDecryptError = error{InvalidPadding};
+
+/// AES-256-CBC with PKCS #7 padding.
+pub fn aes256CbcEncrypt(key: [32]u8, dst: []u8, src: []const u8, iv: [16]u8) void {
+    return switch (level()) {
+        inline else => |l| Kernel(l).aes_cbc.aes256.encrypt(key, dst, src, iv),
+    };
+}
+
+pub fn aes256CbcDecrypt(key: [32]u8, dst: []u8, src: []const u8, iv: [16]u8) AesCbcDecryptError!usize {
+    return switch (level()) {
+        inline else => |l| Kernel(l).aes_cbc.aes256.decrypt(key, dst, src, iv),
+    };
+}
+
+test "each build the processor can run agrees with the target's" {
+    if (target_level == .x86_64_v3_sha) return error.SkipZigTest;
+    const chosen = level();
+    inline for (.{ Level.x86_64_v3, Level.x86_64_v3_sha }) |l| {
+        if (@backingInt(l) > @backingInt(target_level) and @backingInt(l) <= @backingInt(chosen)) {
+            try expectSameAsTarget(Kernel(l));
+        }
+    }
+}
+
+fn expectSameAsTarget(comptime kernel: type) !void {
+    const testing = std.testing;
+    var prng: std.Random.DefaultPrng = .init(0xd15);
+    const random = prng.random();
+    for (0..16) |_| {
+        var secret: [32]u8 = undefined;
+        random.bytes(&secret);
+        var expanded: [64]u8 = undefined;
+        random.bytes(&expanded);
+        std.crypto.ecc.Edwards25519.scalar.clamp(expanded[0..32]);
+        const public_key = portable.ed25519.publicKey(expanded[0..32].*);
+        try testing.expectEqual(public_key, kernel.ed25519.publicKey(expanded[0..32].*));
+        const signature = portable.ed25519.sign(&expanded, public_key, &secret);
+        try testing.expectEqual(signature, kernel.ed25519.sign(&expanded, public_key, &secret));
+        try kernel.ed25519.verify(public_key, &secret, signature);
+        const other = portable.x25519.recoverPublicKey(secret);
+        try testing.expectEqual(other, kernel.x25519.recoverPublicKey(secret));
+        try testing.expectEqual(try portable.x25519.scalarmult(secret, other), try kernel.x25519.scalarmult(secret, other));
+
+        var raw: [100]u8 = undefined;
+        random.bytes(&raw);
+        var a: [portable.base64.encodedLength(100)]u8 = undefined;
+        var b: [portable.base64.encodedLength(100)]u8 = undefined;
+        portable.base64.encode(&a, &raw);
+        kernel.base64.encode(&b, &raw);
+        try testing.expectEqualSlices(u8, &a, &b);
+
+        try testing.expectEqual(portable.hmac.sha256(&raw), kernel.hmac.sha256(&raw));
+        var mac_a: [32]u8 = undefined;
+        var mac_b: [32]u8 = undefined;
+        portable.hmac.HmacSha256.create(&mac_a, &raw, &secret);
+        kernel.hmac.HmacSha256.create(&mac_b, &raw, &secret);
+        try testing.expectEqual(mac_a, mac_b);
+        var okm_a: [80]u8 = undefined;
+        var okm_b: [80]u8 = undefined;
+        portable.hmac.HkdfSha256.derive(&okm_a, "", &secret, "OLM_KEYS");
+        kernel.hmac.HkdfSha256.derive(&okm_b, "", &secret, "OLM_KEYS");
+        try testing.expectEqual(okm_a, okm_b);
+
+        var cipher_a: [portable.aes_cbc.paddedLength(100)]u8 = undefined;
+        var cipher_b: [portable.aes_cbc.paddedLength(100)]u8 = undefined;
+        portable.aes_cbc.aes256.encrypt(secret, &cipher_a, &raw, okm_a[0..16].*);
+        kernel.aes_cbc.aes256.encrypt(secret, &cipher_b, &raw, okm_a[0..16].*);
+        try testing.expectEqualSlices(u8, &cipher_a, &cipher_b);
+        const n = try kernel.aes_cbc.aes256.decrypt(secret, &cipher_b, &cipher_b, okm_a[0..16].*);
+        try testing.expectEqualSlices(u8, &raw, cipher_b[0..n]);
+    }
+}

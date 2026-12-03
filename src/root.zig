@@ -23,6 +23,7 @@ pub const cipher = @import("cipher.zig");
 pub const message = @import("message.zig");
 pub const pickle = @import("pickle.zig");
 pub const ed25519 = @import("crypto/ed25519.zig");
+pub const x25519 = @import("crypto/x25519.zig");
 pub const aes_cbc = @import("crypto/aes_cbc.zig");
 pub const HmacSha256 = @import("crypto/hmac.zig").HmacSha256;
 pub const HkdfSha256 = @import("crypto/hmac.zig").HkdfSha256;
@@ -33,9 +34,14 @@ pub const libolm_version: std.SemanticVersion = .{ .major = 3, .minor = 2, .patc
 
 /// SHA-256 of `input`, as libolm's `olm_sha256` computes before base64.
 pub fn sha256(input: []const u8) [32]u8 {
-    var out: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(input, &out, .{});
-    return out;
+    return @import("crypto/dispatch.zig").sha256(input);
+}
+
+/// Which build of the kernel, the code that costs, this processor runs:
+/// "the target's", or one for a processor with more features than the
+/// target's (`src/crypto/dispatch.zig`), for reports and bug reports.
+pub fn kernelBuildName() []const u8 {
+    return @import("crypto/dispatch.zig").levelName();
 }
 
 /// Checks an Ed25519 signature, as libolm's `olm_ed25519_verify` does.
@@ -51,6 +57,7 @@ test {
     _ = pickle;
     _ = ed25519;
     _ = aes_cbc;
-    _ = @import("crypto/x25519.zig");
+    _ = x25519;
     _ = @import("crypto/hmac.zig");
+    _ = @import("crypto/dispatch.zig");
 }

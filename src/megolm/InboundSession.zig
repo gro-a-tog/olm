@@ -23,6 +23,9 @@ signing_key: [ed25519.public_length]u8,
 /// Whether the session has shown it is genuine: its key was signed, or a
 /// message it decrypted was.
 is_verified: bool,
+/// `signing_key` decoded, once its first signature is checked, so that
+/// each message's check skips the decoding. A pickle leaves it out.
+verifying_key: ?ed25519.VerifyingKey,
 
 /// The version byte of an exported key.
 pub const export_version = 1;
@@ -51,7 +54,7 @@ pub fn init(session_key: *const [session_key_length]u8) InitError!InboundSession
     const signed = session_key[0 .. session_key_length - ed25519.signature_length];
     var session = fromParts(signed[1..]);
     errdefer session.deinit();
-    try ed25519.verify(session.signing_key, signed, session_key[signed.len..].*);
+    try (try session.verifyingKey()).verify(signed, session_key[signed.len..].*);
     session.is_verified = true;
     return session;
 }
@@ -71,7 +74,14 @@ fn fromParts(parts: []const u8) InboundSession {
         .latest_ratchet = ratchet,
         .signing_key = parts[4 + Ratchet.length ..][0..ed25519.public_length].*,
         .is_verified = false,
+        .verifying_key = null,
     };
+}
+
+/// `signing_key` decoded, decoding it the first time.
+fn verifyingKey(session: *InboundSession) error{SignatureVerificationFailed}!*const ed25519.VerifyingKey {
+    if (session.verifying_key == null) session.verifying_key = try .fromBytes(session.signing_key);
+    return &session.verifying_key.?;
 }
 
 /// The session's ID, the sender's public key.
@@ -134,7 +144,7 @@ pub fn decrypt(session: *InboundSession, bytes: []const u8, out: []u8) DecryptEr
     // libolm checks the signature after the version, so that a later
     // version with another kind of signature reads as a bad version.
     const signed = bytes[0 .. bytes.len - ed25519.signature_length];
-    try ed25519.verify(session.signing_key, signed, bytes[signed.len..][0..ed25519.signature_length].*);
+    try (try session.verifyingKey()).verify(signed, bytes[signed.len..][0..ed25519.signature_length].*);
     if (out.len < cipher.maxPlaintextLength(ciphertext.len)) return error.NoSpaceLeft;
 
     var ratchet = try session.ratchetAt(index);

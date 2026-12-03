@@ -4,6 +4,9 @@
 #
 #     bench/run.sh [runs] [measure...]
 #
+# BENCH_FLAGS passes options to the build of this library's programs and
+# libolm's, such as `-Dcpu=baseline` for the build a distribution ships;
+# vodozemac keeps the native processor that bench/vodozemac/.cargo sets.
 # It builds every program first, so the rounds time the source as it is.
 # Each run of a measure is a pair under `perf stat`: one that only builds
 # what the operations need, and one that also runs them, so the difference
@@ -30,7 +33,9 @@ else
 fi
 programs="olm:zig-out/bin/bench-olm olm-c:zig-out/bin/bench-olm-c libolm:zig-out/bin/bench-libolm vodozemac:bench/vodozemac/target/release/bench"
 
-zig build bench-programs
+flags=${BENCH_FLAGS:-}
+# shellcheck disable=SC2086 # the flags are words
+zig build bench-programs $flags
 
 out=.verify/bench/$(date +%Y%m%d-%H%M%S)
 mkdir -p "$out"
@@ -41,6 +46,7 @@ mkdir -p "$out"
     echo "vodozemac 0.12.0, $(rustc --version)"
     echo "cpu $(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1), $(nproc) threads"
     echo "runs $runs"
+    echo "build flags: ${flags:-none, so the native processor}"
     echo "uptime before: $(uptime)"
 } > "$out/context.txt"
 

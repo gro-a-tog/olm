@@ -1,0 +1,225 @@
+//! Ed25519 (RFC 8032) over the 64-byte expanded secret keys that libolm
+//! stores: public keys, signatures and their verification, on
+//! `edwards.zig`.
+//!
+//! Signing takes the steps of std's private `Signer`
+//! (std/crypto/25519/ed25519.zig) with `edwards.mulBase`'s table.
+//! Verification accepts exactly what std's `Signature.verifyStrict`
+//! accepts, and refuses the rest, as vodozemac's `verify_strict` does:
+//! a scalar s that is not canonical, a public key that is not canonical,
+//! not on the curve or of small order, and an R that is not the encoding
+//! of [s]B − [k]A or whose x is zero. Since R is compared with the
+//! encoding of a point that the multiplication computed, which is
+//! canonical and on the curve, it needs no decoding of its own.
+
+const std = @import("std");
+const Sha512 = std.crypto.hash.sha2.Sha512;
+const StdEdwards25519 = std.crypto.ecc.Edwards25519;
+const scalar = StdEdwards25519.scalar;
+const edwards = @import("edwards.zig");
+const Edwards25519 = edwards.Edwards25519;
+
+/// The public key of a clamped scalar, or of one reduced modulo the order.
+pub fn publicKey(secret_scalar: [32]u8) [32]u8 {
+    return edwards.mulBase(secret_scalar).toBytes();
+}
+
+/// Signs `msg` with the expanded `secret_key`, the clamped scalar then the
+/// prefix of each nonce, deterministically, as RFC 8032 and libolm do.
+pub fn sign(secret_key: *const [64]u8, public_key: [32]u8, msg: []const u8) [64]u8 {
+    var h = Sha512.init(.{});
+    h.update(secret_key[32..64]);
+    h.update(msg);
+    var nonce64: [64]u8 = undefined;
+    defer std.crypto.secureZero(u8, &nonce64);
+    h.final(&nonce64);
+    var nonce = scalar.reduce64(nonce64);
+    defer std.crypto.secureZero(u8, &nonce);
+
+    const r = edwards.mulBase(nonce).toBytes();
+
+    h = Sha512.init(.{});
+    h.update(&r);
+    h.update(&public_key);
+    h.update(msg);
+    var hram64: [64]u8 = undefined;
+    h.final(&hram64);
+    const hram = scalar.reduce64(hram64);
+
+    const s = scalar.mulAdd(hram, secret_key[0..32].*, nonce);
+    return r ++ s;
+}
+
+pub const VerifyError = error{SignatureVerificationFailed};
+
+/// A public key decoded for verification: −A, which the verification
+/// adds, after checking that A is canonical, on the curve and not of
+/// small order, as std's `Signature.verifyStrict` checks it. Its layout is
+/// fixed, so that a caller can keep it as `decoded_length` bytes.
+pub const PublicKey = extern struct {
+    bytes: [32]u8,
+    neg_a: Edwards25519,
+
+    pub const decoded_length = @sizeOf(PublicKey);
+
+    pub fn fromBytes(bytes: [32]u8) VerifyError!PublicKey {
+        StdEdwards25519.rejectNonCanonical(bytes) catch return error.SignatureVerificationFailed;
+        const a = Edwards25519.fromBytes(bytes) catch return error.SignatureVerificationFailed;
+        // std refuses a key whose x is zero, then one whose fourfold has an
+        // x of zero, which with it are the eight points of small order.
+        if (a.x.isZero() or a.dbl().dbl().x.isZero()) return error.SignatureVerificationFailed;
+        return .{ .bytes = bytes, .neg_a = a.neg() };
+    }
+};
+
+/// Checks `signature` over `msg` under `public_key` *IN VARIABLE TIME*:
+/// everything it reads is public.
+pub fn verify(public_key: [32]u8, msg: []const u8, signature: [64]u8) VerifyError!void {
+    return verifyWithKey(try .fromBytes(public_key), msg, signature);
+}
+
+/// Decodes `public_key` for `verifyDecoded`.
+pub fn decode(public_key: [32]u8) VerifyError![PublicKey.decoded_length]u8 {
+    return std.mem.toBytes(try PublicKey.fromBytes(public_key));
+}
+
+/// `verify` with a key that `decode` gave.
+pub fn verifyDecoded(public_key: *const [PublicKey.decoded_length]u8, msg: []const u8, signature: [64]u8) VerifyError!void {
+    return verifyWithKey(std.mem.bytesToValue(PublicKey, public_key), msg, signature);
+}
+
+/// `verify` with the public key decoded already.
+pub fn verifyWithKey(public_key: PublicKey, msg: []const u8, signature: [64]u8) VerifyError!void {
+    const r = signature[0..32];
+    const s = signature[32..64].*;
+    scalar.rejectNonCanonical(s) catch return error.SignatureVerificationFailed;
+
+    var h = Sha512.init(.{});
+    h.update(r);
+    h.update(&public_key.bytes);
+    h.update(msg);
+    var hram64: [64]u8 = undefined;
+    h.final(&hram64);
+    const hram = scalar.reduce64(hram64);
+
+    const expected_r = edwards.mulDoubleBaseVartime(hram, public_key.neg_a, s);
+    // std decodes R and refuses one whose x is zero; the encoding of a
+    // point whose x is zero is such an R.
+    if (expected_r.x.isZero()) return error.SignatureVerificationFailed;
+    if (!std.mem.eql(u8, &expected_r.toBytes(), r)) return error.SignatureVerificationFailed;
+}
+
+const testing = std.testing;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
+    var bytes: [hex.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&bytes, hex) catch unreachable;
+    return bytes;
+}
+
+fn stdVerify(public_key: [32]u8, msg: []const u8, signature: [64]u8) bool {
+    const pk = Ed25519.PublicKey.fromBytes(public_key) catch return false;
+    Ed25519.Signature.fromBytes(signature).verifyStrict(msg, pk) catch return false;
+    return true;
+}
+
+fn expectSameVerdict(public_key: [32]u8, msg: []const u8, signature: [64]u8) !void {
+    const theirs = stdVerify(public_key, msg, signature);
+    const ours = if (verify(public_key, msg, signature)) |_| true else |_| false;
+    try testing.expectEqual(theirs, ours);
+}
+
+test "signatures match std's, and verification agrees with std's verifyStrict" {
+    var prng: std.Random.DefaultPrng = .init(0x8032);
+    const random = prng.random();
+    for (0..32) |round| {
+        var seed: [32]u8 = undefined;
+        random.bytes(&seed);
+        const theirs = try Ed25519.KeyPair.generateDeterministic(seed);
+        var expanded: [64]u8 = undefined;
+        Sha512.hash(&seed, &expanded, .{});
+        scalar.clamp(expanded[0..32]);
+        const public_key = publicKey(expanded[0..32].*);
+        try testing.expectEqualSlices(u8, &theirs.public_key.toBytes(), &public_key);
+
+        var msg: [100]u8 = undefined;
+        random.bytes(&msg);
+        const msg_len = round * 3;
+        const signature = sign(&expanded, public_key, msg[0..msg_len]);
+        try testing.expectEqualSlices(u8, &(try theirs.sign(msg[0..msg_len], null)).toBytes(), &signature);
+        try verify(public_key, msg[0..msg_len], signature);
+
+        // Each bit of the signature changed, in the first rounds, and the
+        // message.
+        if (round < 4) for (0..512) |bit| {
+            var changed = signature;
+            changed[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
+            try expectSameVerdict(public_key, msg[0..msg_len], changed);
+            try testing.expectError(error.SignatureVerificationFailed, verify(public_key, msg[0..msg_len], changed));
+        };
+        if (msg_len > 0) {
+            var changed = msg;
+            changed[random.uintLessThan(usize, msg_len)] ^= 1;
+            try testing.expectError(error.SignatureVerificationFailed, verify(public_key, changed[0..msg_len], signature));
+        }
+        // s plus the group's order, which a lax verifier accepts.
+        const s_plus_l = std.mem.readInt(u256, signature[32..64], .little) + scalar.field_order;
+        var malleable = signature;
+        std.mem.writeInt(u256, malleable[32..64], s_plus_l, .little);
+        try expectSameVerdict(public_key, msg[0..msg_len], malleable);
+    }
+}
+
+test "verification refuses what std's refuses: small orders and encodings out of range" {
+    // The eight points of small order, canonical and not, as keys and as R.
+    const small_order = [_][32]u8{
+        hexToBytes("0100000000000000000000000000000000000000000000000000000000000000"),
+        hexToBytes("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        hexToBytes("0000000000000000000000000000000000000000000000000000000000000080"),
+        hexToBytes("0000000000000000000000000000000000000000000000000000000000000000"),
+        hexToBytes("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
+        hexToBytes("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"),
+        hexToBytes("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"),
+        hexToBytes("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"),
+        hexToBytes("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        hexToBytes("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        hexToBytes("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+    };
+    var prng: std.Random.DefaultPrng = .init(0x5a11);
+    const random = prng.random();
+    var seed: [32]u8 = undefined;
+    random.bytes(&seed);
+    const kp = try Ed25519.KeyPair.generateDeterministic(seed);
+    const signature = (try kp.sign("message", null)).toBytes();
+    for (small_order) |point| {
+        try expectSameVerdict(point, "message", signature);
+        var with_r = signature;
+        with_r[0..32].* = point;
+        try expectSameVerdict(kp.public_key.toBytes(), "message", with_r);
+        try expectSameVerdict(point, "message", with_r);
+        // s = 0 with a small-order key and R: [0]B − [k]A is small too.
+        with_r[32..64].* = @splat(0);
+        try expectSameVerdict(point, "message", with_r);
+    }
+    // Keys and Rs at random: almost none are on the curve, half of those
+    // that are have a sign bit the other way.
+    for (0..200) |_| {
+        var bytes: [32]u8 = undefined;
+        random.bytes(&bytes);
+        try expectSameVerdict(bytes, "message", signature);
+        var with_r = signature;
+        with_r[0..32].* = bytes;
+        try expectSameVerdict(kp.public_key.toBytes(), "message", with_r);
+    }
+}
+
+test "RFC 8032, test 1 and test 3" {
+    const sig1 = hexToBytes("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+    const pk1 = hexToBytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    try verify(pk1, "", sig1);
+    const sig3 = hexToBytes("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a");
+    const pk3 = hexToBytes("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025");
+    try verify(pk3, &hexToBytes("af82"), sig3);
+    try testing.expectError(error.SignatureVerificationFailed, verify(pk3, "af83", sig3));
+}

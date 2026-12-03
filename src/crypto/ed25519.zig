@@ -5,15 +5,17 @@
 //! seed and expands it at each signature. libolm keeps, and pickles, the
 //! expansion itself: the clamped scalar and the nonce prefix, each 32 bytes.
 //! A pickle from libolm holds no seed, so this type keeps the expansion and
-//! signs from it with std's scalar arithmetic, in the steps std's private
-//! `Signer` takes, and multiplies the base point with `base_point`'s table.
-//! Verification is std's, strict as vodozemac's is.
+//! signs from it in the steps std's private `Signer` takes. The kernel
+//! (`kernel/ed25519.zig`, by way of `dispatch.zig`) does the arithmetic:
+//! the base point from a table of its multiples, and a verification that
+//! accepts what std's `verifyStrict` accepts, strict as vodozemac's is,
+//! in under half std's instructions.
 
 const std = @import("std");
 const Sha512 = std.crypto.hash.sha2.Sha512;
 const Ed25519 = std.crypto.sign.Ed25519;
 const Curve = Ed25519.Curve;
-const base_point = @import("base_point.zig");
+const dispatch = @import("dispatch.zig");
 
 pub const public_length = 32;
 pub const secret_length = 64;
@@ -45,27 +47,7 @@ pub const KeyPair = struct {
 
     /// Signs `msg` deterministically, as RFC 8032 and libolm do.
     pub fn sign(kp: *const KeyPair, msg: []const u8) [signature_length]u8 {
-        var h = Sha512.init(.{});
-        h.update(kp.secret_key[32..64]);
-        h.update(msg);
-        var nonce64: [64]u8 = undefined;
-        defer std.crypto.secureZero(u8, &nonce64);
-        h.final(&nonce64);
-        var nonce = Curve.scalar.reduce64(nonce64);
-        defer std.crypto.secureZero(u8, &nonce);
-
-        const r = base_point.mul(nonce).toBytes();
-
-        h = Sha512.init(.{});
-        h.update(&r);
-        h.update(&kp.public_key);
-        h.update(msg);
-        var hram64: [64]u8 = undefined;
-        h.final(&hram64);
-        const hram = Curve.scalar.reduce64(hram64);
-
-        const s = Curve.scalar.mulAdd(hram, kp.secret_key[0..32].*, nonce);
-        return r ++ s;
+        return dispatch.ed25519Sign(&kp.secret_key, kp.public_key, msg);
     }
 
     /// Overwrites the secret.
@@ -76,18 +58,35 @@ pub const KeyPair = struct {
 
 /// The public key of a clamped scalar.
 fn publicKey(scalar: [32]u8) [public_length]u8 {
-    return base_point.mul(scalar).toBytes();
+    return dispatch.ed25519PublicKey(scalar);
 }
 
 pub const VerifyError = error{SignatureVerificationFailed};
 
 /// Checks `signature` over `msg` under `public_key`, rejecting
-/// non-canonical encodings and small-order keys, as ed25519-dalek's
-/// `verify_strict` does for vodozemac.
+/// non-canonical encodings and small-order keys, as std's `verifyStrict`
+/// and ed25519-dalek's `verify_strict` do for vodozemac.
 pub fn verify(public_key: [public_length]u8, msg: []const u8, signature: [signature_length]u8) VerifyError!void {
-    const pk = Ed25519.PublicKey.fromBytes(public_key) catch return error.SignatureVerificationFailed;
-    Ed25519.Signature.fromBytes(signature).verifyStrict(msg, pk) catch return error.SignatureVerificationFailed;
+    return dispatch.ed25519Verify(public_key, msg, signature);
 }
+
+/// A public key decoded for verification, which costs about a square
+/// root to make: a party that checks many signatures under one key, as a
+/// Megolm session does, keeps it, as vodozemac's `Ed25519PublicKey` keeps
+/// ed25519-dalek's decoded point.
+pub const VerifyingKey = struct {
+    decoded: [dispatch.decoded_key_length]u8,
+
+    /// Fails for a key that `verify` refuses whatever the signature.
+    pub fn fromBytes(public_key: [public_length]u8) VerifyError!VerifyingKey {
+        return .{ .decoded = try dispatch.ed25519Decode(public_key) };
+    }
+
+    /// `verify` under this key.
+    pub fn verify(key: *const VerifyingKey, msg: []const u8, signature: [signature_length]u8) VerifyError!void {
+        return dispatch.ed25519VerifyDecoded(&key.decoded, msg, signature);
+    }
+};
 
 const testing = std.testing;
 
@@ -95,6 +94,25 @@ fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
     var bytes: [hex.len / 2]u8 = undefined;
     _ = std.fmt.hexToBytes(&bytes, hex) catch unreachable;
     return bytes;
+}
+
+test {
+    _ = dispatch;
+}
+
+test "a signature with any one bit changed is refused" {
+    const kp = KeyPair.generateDeterministic(@splat(0x42));
+    const msg = "It's a secret to everybody";
+    const signature = kp.sign(msg);
+    try verify(kp.public_key, msg, signature);
+    const key: VerifyingKey = try .fromBytes(kp.public_key);
+    try key.verify(msg, signature);
+    for (0..signature_length * 8) |bit| {
+        var changed = signature;
+        changed[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
+        try testing.expectError(error.SignatureVerificationFailed, verify(kp.public_key, msg, changed));
+        try testing.expectError(error.SignatureVerificationFailed, key.verify(msg, changed));
+    }
 }
 
 test "keys and signatures match RFC 8032, test 1 and test 3" {
