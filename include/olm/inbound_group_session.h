@@ -87,6 +87,46 @@ OLM_EXPORT size_t olm_group_decrypt(
     uint32_t * message_index
 );
 
+/* Decrypts count messages of the session as count calls of
+ * olm_group_decrypt would, one after another, and checks their signatures
+ * together, at a little under half the cost of each alone once there are
+ * four or more. Message i is messages[i], message_lengths[i] bytes of
+ * base64, which is decoded in place; its plaintext goes to plaintexts[i],
+ * which holds max_plaintext_lengths[i] bytes.
+ *
+ * For each message, plaintext_lengths[i] is the plaintext's length, or
+ * olm_error() when the message failed, and, when errors is not NULL,
+ * errors[i] is OLM_SUCCESS or what olm_group_decrypt would have failed
+ * with. message_indexes[i] is set as olm_group_decrypt sets
+ * *message_index, when message_indexes is not NULL. A bad signature fails
+ * its own message and no other. The session's last error is that of the
+ * last message that failed, and the session is left as the calls one by
+ * one would leave it. Returns the number of messages that decrypted. This
+ * call is not in libolm. */
+OLM_EXPORT size_t olm_group_decrypt_batch(
+    OlmInboundGroupSession *session,
+    size_t count,
+    uint8_t * const * messages, size_t const * message_lengths,
+    uint8_t * const * plaintexts, size_t const * max_plaintext_lengths,
+    size_t * plaintext_lengths,
+    uint32_t * message_indexes,
+    enum OlmErrorCode * errors
+);
+
+/* olm_group_decrypt_batch for messages of many sessions, as a sync brings
+ * them: message i belongs to sessions[i], and the messages of a session
+ * need not be next to each other. Each session's signatures are checked
+ * as one batch. This call is not in libolm. */
+OLM_EXPORT size_t olm_group_decrypt_batch_sessions(
+    OlmInboundGroupSession * const * sessions,
+    size_t count,
+    uint8_t * const * messages, size_t const * message_lengths,
+    uint8_t * const * plaintexts, size_t const * max_plaintext_lengths,
+    size_t * plaintext_lengths,
+    uint32_t * message_indexes,
+    enum OlmErrorCode * errors
+);
+
 OLM_EXPORT size_t olm_inbound_group_session_id_length(
     const OlmInboundGroupSession *session
 );

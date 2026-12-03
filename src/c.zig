@@ -907,6 +907,143 @@ export fn olm_group_decrypt(
     return decrypted.plaintext.len;
 }
 
+/// The arrays of a batch, as `olm_group_decrypt_batch` takes them.
+const GroupBatch = struct {
+    count: usize,
+    messages: ?[*]const ?[*]u8,
+    message_lengths: ?[*]const usize,
+    plaintexts: ?[*]const ?[*]u8,
+    max_plaintext_lengths: ?[*]const usize,
+    plaintext_lengths: ?[*]usize,
+    message_indexes: ?[*]u32,
+    errors: ?[*]ErrorCode,
+
+    /// Records that message `i` failed with `code`, in its session too, as
+    /// the call for it alone would have.
+    fn fail(batch: GroupBatch, session: *OlmInboundGroupSession, i: usize, code: ErrorCode) void {
+        session.last_error = code;
+        batch.plaintext_lengths.?[i] = failure;
+        if (batch.errors) |errors| errors[i] = code;
+    }
+};
+
+/// How many messages a batch takes into the Zig call at a time, so that
+/// their items stay on the stack, 9 KiB of it: a session with more pays
+/// for its comb once in each 128, about 5,000 instructions a message.
+const group_batch_chunk = 128;
+
+/// The work of both batch calls: each message is decoded in place, and
+/// its index read, as `olm_group_decrypt` does, then those that decoded go
+/// to `megolm.decryptBatch` in chunks, in order. The results are recorded
+/// in the order of the messages, so that each session's last error is
+/// that of its last message to fail, as the calls one by one leave it.
+fn groupDecryptBatch(batch: GroupBatch, sessions: anytype) usize {
+    if (batch.count == 0) return 0;
+    var items: [group_batch_chunk]olm.megolm.BatchItem = undefined;
+    var positions: [group_batch_chunk]usize = undefined;
+    var decrypted: usize = 0;
+    var i: usize = 0;
+    while (i < batch.count) {
+        const start = i;
+        var n: usize = 0;
+        while (i < batch.count and n < group_batch_chunk) : (i += 1) {
+            const session = sessions.at(i);
+            const raw = decodeInPlace(bytes(batch.messages.?[i], batch.message_lengths.?[i])) orelse continue;
+            if (batch.message_indexes) |indexes| {
+                const decoded = message.GroupMessage.decode(raw, cipher.mac_length + ed25519.signature_length);
+                if (decoded.version == message.version and decoded.ciphertext != null) {
+                    if (decoded.message_index) |index| indexes[i] = index;
+                }
+            }
+            items[n] = .{
+                .session = &session.value,
+                .message = raw,
+                .out = bytes(batch.plaintexts.?[i], batch.max_plaintext_lengths.?[i]),
+            };
+            positions[n] = i;
+            n += 1;
+        }
+        olm.megolm.decryptBatch(items[0..n]);
+        var k: usize = 0;
+        for (start..i) |position| {
+            if (k == n or positions[k] != position) {
+                batch.fail(sessions.at(position), position, .invalid_base64);
+                continue;
+            }
+            const result = items[k].result catch |err| {
+                batch.fail(sessions.at(position), position, groupDecryptErrorCode(err));
+                k += 1;
+                continue;
+            };
+            k += 1;
+            batch.plaintext_lengths.?[position] = result.plaintext.len;
+            if (batch.errors) |errors| errors[position] = .success;
+            decrypted += 1;
+        }
+    }
+    return decrypted;
+}
+
+export fn olm_group_decrypt_batch(
+    session: *OlmInboundGroupSession,
+    count: usize,
+    messages: ?[*]const ?[*]u8,
+    message_lengths: ?[*]const usize,
+    plaintexts: ?[*]const ?[*]u8,
+    max_plaintext_lengths: ?[*]const usize,
+    plaintext_lengths: ?[*]usize,
+    message_indexes: ?[*]u32,
+    errors: ?[*]ErrorCode,
+) usize {
+    const One = struct {
+        session: *OlmInboundGroupSession,
+
+        fn at(one: @This(), _: usize) *OlmInboundGroupSession {
+            return one.session;
+        }
+    };
+    return groupDecryptBatch(.{
+        .count = count,
+        .messages = messages,
+        .message_lengths = message_lengths,
+        .plaintexts = plaintexts,
+        .max_plaintext_lengths = max_plaintext_lengths,
+        .plaintext_lengths = plaintext_lengths,
+        .message_indexes = message_indexes,
+        .errors = errors,
+    }, One{ .session = session });
+}
+
+export fn olm_group_decrypt_batch_sessions(
+    sessions: ?[*]const *OlmInboundGroupSession,
+    count: usize,
+    messages: ?[*]const ?[*]u8,
+    message_lengths: ?[*]const usize,
+    plaintexts: ?[*]const ?[*]u8,
+    max_plaintext_lengths: ?[*]const usize,
+    plaintext_lengths: ?[*]usize,
+    message_indexes: ?[*]u32,
+    errors: ?[*]ErrorCode,
+) usize {
+    const Each = struct {
+        sessions: ?[*]const *OlmInboundGroupSession,
+
+        fn at(each: @This(), i: usize) *OlmInboundGroupSession {
+            return each.sessions.?[i];
+        }
+    };
+    return groupDecryptBatch(.{
+        .count = count,
+        .messages = messages,
+        .message_lengths = message_lengths,
+        .plaintexts = plaintexts,
+        .max_plaintext_lengths = max_plaintext_lengths,
+        .plaintext_lengths = plaintext_lengths,
+        .message_indexes = message_indexes,
+        .errors = errors,
+    }, Each{ .sessions = sessions });
+}
+
 export fn olm_inbound_group_session_id_length(_: *const OlmInboundGroupSession) usize {
     return base64.encodedLength(ed25519.public_length);
 }
@@ -1040,4 +1177,166 @@ test "a session through the C API carries a message and describes itself" {
     try testing.expectEqualStrings("sender chain index: 0 rece...", std.mem.sliceTo(&description, 0));
     olm_session_describe(bob_session, &description, 22);
     try testing.expectEqualStrings("", std.mem.sliceTo(&description, 0));
+}
+
+/// Messages of `session_count` outbound sessions through the C API, in
+/// base64, and inbound sessions to decrypt them one by one and as a batch.
+const CBatchCase = struct {
+    outbound: []Placed(OlmOutboundGroupSession),
+    singles: []Placed(OlmInboundGroupSession),
+    batched: []Placed(OlmInboundGroupSession),
+    /// Each message in base64, and the session of each.
+    encoded: [][420]u8,
+    lengths: []usize,
+    senders: []usize,
+
+    fn init(gpa: std.mem.Allocator, session_count: usize, n: usize, seed: u8) !CBatchCase {
+        var case: CBatchCase = .{
+            .outbound = try gpa.alloc(Placed(OlmOutboundGroupSession), session_count),
+            .singles = try gpa.alloc(Placed(OlmInboundGroupSession), session_count),
+            .batched = try gpa.alloc(Placed(OlmInboundGroupSession), session_count),
+            .encoded = try gpa.alloc([420]u8, n),
+            .lengths = try gpa.alloc(usize, n),
+            .senders = try gpa.alloc(usize, n),
+        };
+        for (case.outbound, case.singles, case.batched, 0..) |*outbound, *single, *batched, k| {
+            const out = outbound.get(olm_outbound_group_session);
+            var random: [OutboundGroupSession.seed_length]u8 = @splat(seed +% @as(u8, @truncate(k)));
+            try testing.expectEqual(0, olm_init_outbound_group_session(out, &random, random.len));
+            var key: [512]u8 = undefined;
+            const key_length = olm_outbound_group_session_key(out, &key, key.len);
+            try testing.expectEqual(0, olm_init_inbound_group_session(single.get(olm_inbound_group_session), &key, key_length));
+            try testing.expectEqual(0, olm_init_inbound_group_session(batched.get(olm_inbound_group_session), &key, key_length));
+        }
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        var text: [200]u8 = undefined;
+        for (case.encoded, case.lengths, case.senders, 0..) |*encoded, *length, *sender, i| {
+            sender.* = random.uintLessThan(usize, session_count);
+            random.bytes(&text);
+            const out: *OlmOutboundGroupSession = @ptrCast(&case.outbound[sender.*].memory);
+            length.* = olm_group_encrypt(out, &text, i % 200, encoded, encoded.len);
+            try testing.expect(length.* != failure);
+        }
+        return case;
+    }
+
+    fn deinit(case: *CBatchCase, gpa: std.mem.Allocator) void {
+        gpa.free(case.outbound);
+        gpa.free(case.singles);
+        gpa.free(case.batched);
+        gpa.free(case.encoded);
+        gpa.free(case.lengths);
+        gpa.free(case.senders);
+    }
+
+    fn session(placed: *Placed(OlmInboundGroupSession)) *OlmInboundGroupSession {
+        return @ptrCast(&placed.memory);
+    }
+
+    /// Changes one bit of message `i`'s signature, through its base64.
+    fn spoilSignature(case: *CBatchCase, i: usize, bit: usize) !void {
+        var raw: [320]u8 = undefined;
+        const decoded = try base64.decode(&raw, case.encoded[i][0..case.lengths[i]]);
+        decoded[decoded.len - ed25519.signature_length + (bit / 8) % 64] ^= @as(u8, 1) << @intCast(bit % 8);
+        try testing.expectEqual(case.lengths[i], base64.encode(&case.encoded[i], decoded).len);
+    }
+
+    /// Decrypts each message with `olm_group_decrypt` and all as one batch,
+    /// and expects the same lengths, plaintexts, indexes, errors and
+    /// sessions.
+    fn expectBatchMatches(case: *CBatchCase, gpa: std.mem.Allocator, across_sessions: bool) !void {
+        const n = case.encoded.len;
+        const copies = try gpa.alloc([420]u8, n);
+        defer gpa.free(copies);
+        const single_out = try gpa.alloc([300]u8, n);
+        defer gpa.free(single_out);
+        const batch_out = try gpa.alloc([300]u8, n);
+        defer gpa.free(batch_out);
+        const expected_lengths = try gpa.alloc(usize, n);
+        defer gpa.free(expected_lengths);
+        const expected_errors = try gpa.alloc(ErrorCode, n);
+        defer gpa.free(expected_errors);
+        const expected_indexes = try gpa.alloc(u32, n);
+        defer gpa.free(expected_indexes);
+        for (copies, case.encoded, single_out, expected_lengths, expected_errors, expected_indexes, case.senders, case.lengths) |*copy, encoded, *out, *length, *code, *index, sender, message_length| {
+            copy.* = encoded;
+            index.* = std.math.maxInt(u32);
+            const single = session(&case.singles[sender]);
+            length.* = olm_group_decrypt(single, copy, message_length, out, out.len, index);
+            code.* = if (length.* == failure) single.last_error else .success;
+        }
+
+        const messages = try gpa.alloc(?[*]u8, n);
+        defer gpa.free(messages);
+        const plaintexts = try gpa.alloc(?[*]u8, n);
+        defer gpa.free(plaintexts);
+        const max_lengths = try gpa.alloc(usize, n);
+        defer gpa.free(max_lengths);
+        const lengths = try gpa.alloc(usize, n);
+        defer gpa.free(lengths);
+        const errors = try gpa.alloc(ErrorCode, n);
+        defer gpa.free(errors);
+        const indexes = try gpa.alloc(u32, n);
+        defer gpa.free(indexes);
+        const sessions = try gpa.alloc(*OlmInboundGroupSession, n);
+        defer gpa.free(sessions);
+        for (copies, case.encoded, messages, batch_out, plaintexts, max_lengths, indexes, sessions, case.senders) |*copy, encoded, *msg, *out, *plaintext, *max_length, *index, *s, sender| {
+            copy.* = encoded;
+            msg.* = copy;
+            plaintext.* = out;
+            max_length.* = out.len;
+            index.* = std.math.maxInt(u32);
+            s.* = session(&case.batched[sender]);
+        }
+        const decrypted = if (across_sessions)
+            olm_group_decrypt_batch_sessions(sessions.ptr, n, messages.ptr, case.lengths.ptr, plaintexts.ptr, max_lengths.ptr, lengths.ptr, indexes.ptr, errors.ptr)
+        else
+            olm_group_decrypt_batch(sessions[0], n, messages.ptr, case.lengths.ptr, plaintexts.ptr, max_lengths.ptr, lengths.ptr, indexes.ptr, errors.ptr);
+
+        var successes: usize = 0;
+        for (expected_lengths, expected_errors, expected_indexes, lengths, errors, indexes, single_out, batch_out) |want_length, want_error, want_index, length, code, index, want_out, out| {
+            try testing.expectEqual(want_length, length);
+            try testing.expectEqual(want_error, code);
+            try testing.expectEqual(want_index, index);
+            if (length != failure) {
+                successes += 1;
+                try testing.expectEqualSlices(u8, want_out[0..length], out[0..length]);
+            }
+        }
+        try testing.expectEqual(successes, decrypted);
+        for (case.singles, case.batched) |*single, *batched| {
+            try testing.expectEqual(session(single).last_error, session(batched).last_error);
+            var a: [1024]u8 = undefined;
+            var b: [1024]u8 = undefined;
+            const a_length = olm_pickle_inbound_group_session(session(single), "k", 1, &a, a.len);
+            const b_length = olm_pickle_inbound_group_session(session(batched), "k", 1, &b, b.len);
+            try testing.expectEqualStrings(a[0..a_length], b[0..b_length]);
+        }
+    }
+};
+
+test "a batch through the C API gives what olm_group_decrypt gives each message, with a bad signature at the start, the middle or the end" {
+    const gpa = testing.allocator;
+    for ([_]usize{ 1, 2, 64, 1000 }, 0..) |n, k| {
+        for ([_]?usize{ null, 0, n / 2, n - 1 }, 0..) |bad, j| {
+            var case: CBatchCase = try .init(gpa, 1, n, @truncate(k * 16 + j));
+            defer case.deinit(gpa);
+            if (bad) |i| try case.spoilSignature(i, 13 * n + j);
+            try case.expectBatchMatches(gpa, false);
+        }
+    }
+}
+
+test "a batch across sessions through the C API gives what olm_group_decrypt gives each message, base64 and all" {
+    const gpa = testing.allocator;
+    var case: CBatchCase = try .init(gpa, 4, 300, 0x41);
+    defer case.deinit(gpa);
+    try case.spoilSignature(0, 3);
+    try case.spoilSignature(150, 300);
+    try case.spoilSignature(299, 511);
+    // A character outside base64, and a length no base64 has.
+    case.encoded[10][5] = '!';
+    case.lengths[20] = 1;
+    try case.expectBatchMatches(gpa, true);
 }

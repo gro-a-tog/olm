@@ -200,6 +200,22 @@ fn megolm_decrypt(b: &mut Bench) -> Option<f64> {
     b.end()
 }
 
+/// `count` operations of `n` messages each, all of one session, decrypted
+/// one by one: vodozemac has no batch call, so `megolm-each-<n>` and
+/// `megolm-batch-<n>` both take this, as libolm's do.
+fn megolm_decrypt_many(b: &mut Bench, n: usize) -> Option<f64> {
+    let mut outbound = GroupSession::new(MegolmConfig::version_1());
+    let mut session = InboundGroupSession::new(&outbound.session_key(), MegolmConfig::version_1());
+    let messages: Vec<MegolmMessage> = (0..b.count * n).map(|_| outbound.encrypt(PLAINTEXT)).collect();
+    if !b.begin() {
+        return None;
+    }
+    for message in &messages {
+        black_box(session.decrypt(message).unwrap());
+    }
+    b.end()
+}
+
 /// Imports a session at index 0 and exports it at `index`, so that the
 /// ratchet advances by `index`; importing checks no signature.
 fn advance(b: &mut Bench, index: u32) -> Option<f64> {
@@ -302,21 +318,33 @@ fn main() {
         std::process::exit(1);
     }
     let mut b = Bench { count: args[2].parse().expect("a count"), measured: args[3] == "1", start: None };
-    let ns = match args[1].as_str() {
-        "account" => account(&mut b),
-        "otk50" => otk50(&mut b),
-        "outbound" => outbound(&mut b),
-        "inbound" => inbound(&mut b),
-        "olm-encrypt" => olm_encrypt(&mut b),
-        "olm-decrypt" => olm_decrypt(&mut b),
-        "megolm-encrypt" => megolm_encrypt(&mut b),
-        "megolm-decrypt" => megolm_decrypt(&mut b),
-        "advance-20" => advance(&mut b, 1 << 20),
-        "advance-24" => advance(&mut b, 1 << 24),
-        "pickle-session" => pickle_session(&mut b),
-        "unpickle-session" => unpickle_session(&mut b),
-        "pickle-account" => pickle_account(&mut b),
-        "unpickle-account" => unpickle_account(&mut b),
+    let many = args[1].strip_prefix("megolm-each-").or_else(|| args[1].strip_prefix("megolm-batch-"));
+    let ns = if let Some(n) = many {
+        megolm_decrypt_many(&mut b, n.parse().expect("a count of messages"))
+    } else {
+        measure(&mut b, &args[1])
+    };
+    if let Some(ns) = ns {
+        println!("{ns:.1}");
+    }
+}
+
+fn measure(b: &mut Bench, name: &str) -> Option<f64> {
+    match name {
+        "account" => account(b),
+        "otk50" => otk50(b),
+        "outbound" => outbound(b),
+        "inbound" => inbound(b),
+        "olm-encrypt" => olm_encrypt(b),
+        "olm-decrypt" => olm_decrypt(b),
+        "megolm-encrypt" => megolm_encrypt(b),
+        "megolm-decrypt" => megolm_decrypt(b),
+        "advance-20" => advance(b, 1 << 20),
+        "advance-24" => advance(b, 1 << 24),
+        "pickle-session" => pickle_session(b),
+        "unpickle-session" => unpickle_session(b),
+        "pickle-account" => pickle_account(b),
+        "unpickle-account" => unpickle_account(b),
         "memory" => {
             memory();
             None
@@ -325,8 +353,5 @@ fn main() {
             eprintln!("no measure {other}");
             std::process::exit(1);
         }
-    };
-    if let Some(ns) = ns {
-        println!("{ns:.1}");
     }
 }

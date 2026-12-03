@@ -1,6 +1,6 @@
 //! AES-256 for this build of the kernel: std's AES-NI code
 //! (std/crypto/aes/aesni.zig), cut to AES-256, when this build's processor
-//! has AES and AVX, and std's AES (std/crypto/aes.zig) otherwise.
+//! has AES, and std's AES (std/crypto/aes.zig) otherwise.
 //!
 //! std chooses its AES once for the whole program, by the target of the
 //! program's root module, so a library built for the baseline processor
@@ -9,6 +9,14 @@
 //! module, where `builtin` is their own processor. The names and the shape
 //! of the API are std's, and the code is std's but for AES-128 and the
 //! encryption of several blocks, which nothing here uses.
+//!
+//! std's AES-NI code is written in the VEX encoding, which needs AVX, and
+//! std takes it only when the processor has AVX. Westmere, and the Atom
+//! cores from Silvermont to Tremont, have AES-NI without AVX, as the
+//! kernel's build for x86-64-v2 does; for them each instruction is also
+//! written in its older SSE encoding, which reads the same and overwrites
+//! its first operand. This departs from std, which leaves those processors
+//! to software AES.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -17,7 +25,11 @@ const builtin = @import("builtin");
 pub const has_hardware_support = has_aesni or std.crypto.core.aes.has_hardware_support;
 
 const has_aesni = builtin.cpu.arch == .x86_64 and builtin.zig_backend != .stage2_c and
-    builtin.cpu.hasAll(.x86, &.{ .aes, .avx });
+    builtin.cpu.has(.x86, .aes);
+
+/// Whether this build writes AES-NI in the VEX encoding, as std does, or
+/// in the SSE one.
+const has_avx = builtin.cpu.has(.x86, .avx);
 
 pub const Aes256 = if (has_aesni) aesni.Aes256 else std.crypto.core.aes.Aes256;
 pub const AesEncryptCtx = if (has_aesni) aesni.AesEncryptCtx else std.crypto.core.aes.AesEncryptCtx;
@@ -52,10 +64,15 @@ const aesni = struct {
         /// Encrypt a block with a round key.
         pub fn encrypt(block: Block, round_key: Block) Block {
             return .{
-                .repr = asm (
+                .repr = if (has_avx) asm (
                     \\ vaesenc %[rk], %[in], %[out]
                     : [out] "=x" (-> Repr),
                     : [in] "x" (block.repr),
+                      [rk] "x" (round_key.repr),
+                ) else asm (
+                    \\ aesenc %[rk], %[out]
+                    : [out] "=x" (-> Repr),
+                    : [in] "0" (block.repr),
                       [rk] "x" (round_key.repr),
                 ),
             };
@@ -64,10 +81,15 @@ const aesni = struct {
         /// Encrypt a block with the last round key.
         pub fn encryptLast(block: Block, round_key: Block) Block {
             return .{
-                .repr = asm (
+                .repr = if (has_avx) asm (
                     \\ vaesenclast %[rk], %[in], %[out]
                     : [out] "=x" (-> Repr),
                     : [in] "x" (block.repr),
+                      [rk] "x" (round_key.repr),
+                ) else asm (
+                    \\ aesenclast %[rk], %[out]
+                    : [out] "=x" (-> Repr),
+                    : [in] "0" (block.repr),
                       [rk] "x" (round_key.repr),
                 ),
             };
@@ -76,10 +98,15 @@ const aesni = struct {
         /// Decrypt a block with a round key.
         pub fn decrypt(block: Block, inv_round_key: Block) Block {
             return .{
-                .repr = asm (
+                .repr = if (has_avx) asm (
                     \\ vaesdec %[rk], %[in], %[out]
                     : [out] "=x" (-> Repr),
                     : [in] "x" (block.repr),
+                      [rk] "x" (inv_round_key.repr),
+                ) else asm (
+                    \\ aesdec %[rk], %[out]
+                    : [out] "=x" (-> Repr),
+                    : [in] "0" (block.repr),
                       [rk] "x" (inv_round_key.repr),
                 ),
             };
@@ -88,10 +115,15 @@ const aesni = struct {
         /// Decrypt a block with the last round key.
         pub fn decryptLast(block: Block, inv_round_key: Block) Block {
             return .{
-                .repr = asm (
+                .repr = if (has_avx) asm (
                     \\ vaesdeclast %[rk], %[in], %[out]
                     : [out] "=x" (-> Repr),
                     : [in] "x" (block.repr),
+                      [rk] "x" (inv_round_key.repr),
+                ) else asm (
+                    \\ aesdeclast %[rk], %[out]
+                    : [out] "=x" (-> Repr),
+                    : [in] "0" (block.repr),
                       [rk] "x" (inv_round_key.repr),
                 ),
             };
@@ -137,6 +169,25 @@ const aesni = struct {
         fn drc(comptime second: bool, comptime rc: u8, t: Repr, tx: Repr) Repr {
             var s: Repr = undefined;
             var ts: Repr = undefined;
+            if (!has_avx) return asm (
+                \\ aeskeygenassist %[rc], %[t], %[s]
+                \\ movdqa  %[tx], %[r]
+                \\ movdqa  %[tx], %[ts]
+                \\ pslldq  $4, %[ts]
+                \\ pxor    %[ts], %[r]
+                \\ movdqa  %[r], %[ts]
+                \\ pslldq  $8, %[ts]
+                \\ pxor    %[ts], %[r]
+                \\ pshufd  %[mask], %[s], %[ts]
+                \\ pxor    %[ts], %[r]
+                : [r] "=&x" (-> Repr),
+                  [s] "=&x" (s),
+                  [ts] "=&x" (ts),
+                : [rc] "n" (rc),
+                  [t] "x" (t),
+                  [tx] "x" (tx),
+                  [mask] "n" (@as(u8, if (second) 0xaa else 0xff)),
+            );
             return asm (
                 \\ vaeskeygenassist %[rc], %[t], %[s]
                 \\ vpslldq $4, %[tx], %[ts]
@@ -178,8 +229,12 @@ const aesni = struct {
             inv_round_keys[0] = round_keys[rounds];
             inline for (1..rounds) |i| {
                 inv_round_keys[i] = .{
-                    .repr = asm (
+                    .repr = if (has_avx) asm (
                         \\ vaesimc %[rk], %[inv_rk]
+                        : [inv_rk] "=x" (-> Repr),
+                        : [rk] "x" (round_keys[rounds - i].repr),
+                    ) else asm (
+                        \\ aesimc %[rk], %[inv_rk]
                         : [inv_rk] "=x" (-> Repr),
                         : [rk] "x" (round_keys[rounds - i].repr),
                     ),

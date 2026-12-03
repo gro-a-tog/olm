@@ -82,11 +82,13 @@ pub fn build(b: *std.Build) void {
     // The further builds of the kernel run their tests only on a processor
     // that can run them.
     const host = b.graph.host.result.cpu.features;
+    const has_v2_aes = std.Target.x86.featureSetHasAll(host, .{ .aes, .cx16, .pclmul, .popcnt, .sahf, .sse3, .sse4_1, .sse4_2, .ssse3 });
     const has_v3 = std.Target.x86.featureSetHasAll(host, .{ .aes, .avx2, .bmi2, .fma, .movbe });
-    for ([_]?*std.Build.Module{ kernels.x86_64_v3, kernels.x86_64_v3_sha }, [_]bool{
+    for ([_]?*std.Build.Module{ kernels.x86_64_v2_aes, kernels.x86_64_v3, kernels.x86_64_v3_sha }, [_]bool{
+        has_v2_aes,
         has_v3,
         has_v3 and std.Target.x86.featureSetHas(host, .sha),
-    }, [_][]const u8{ "kernel-x86_64_v3", "kernel-x86_64_v3_sha" }) |kernel, can_run, name| {
+    }, [_][]const u8{ "kernel-x86_64_v2_aes", "kernel-x86_64_v3", "kernel-x86_64_v3_sha" }) |kernel, can_run, name| {
         const module = kernel orelse continue;
         if (!can_run) continue;
         const tests = b.addTest(.{ .name = name, .root_module = module });
@@ -97,18 +99,22 @@ pub fn build(b: *std.Build) void {
 }
 
 /// The kernel (`src/crypto/kernel/`), the code that costs, built for
-/// `target` as the module `kernel` and, when `target` is x86-64, twice more:
-/// for x86-64-v3 with AES-NI as `kernel_x86_64_v3`, and for that with the
-/// SHA extensions as `kernel_x86_64_v3_sha`, which `src/crypto/dispatch.zig`
-/// calls on a processor that has them. A file belongs to one module, so
-/// each further build reads a copy of the sources.
+/// `target` as the module `kernel` and, when `target` is x86-64, three
+/// times more: for x86-64-v2 with AES-NI and PCLMUL as
+/// `kernel_x86_64_v2_aes`, for x86-64-v3 with AES-NI as
+/// `kernel_x86_64_v3`, and for that with the SHA extensions as
+/// `kernel_x86_64_v3_sha`, which `src/crypto/dispatch.zig` calls on a
+/// processor that has them. A file belongs to one module, so each further
+/// build reads a copy of the sources.
 const Kernels = struct {
     portable: *std.Build.Module,
+    x86_64_v2_aes: ?*std.Build.Module,
     x86_64_v3: ?*std.Build.Module,
     x86_64_v3_sha: ?*std.Build.Module,
 
     fn importInto(kernels: Kernels, module: *std.Build.Module) void {
         module.addImport("kernel", kernels.portable);
+        if (kernels.x86_64_v2_aes) |v2_aes| module.addImport("kernel_x86_64_v2_aes", v2_aes);
         if (kernels.x86_64_v3) |v3| module.addImport("kernel_x86_64_v3", v3);
         if (kernels.x86_64_v3_sha) |v3_sha| module.addImport("kernel_x86_64_v3_sha", v3_sha);
     }
@@ -121,7 +127,9 @@ const KernelOptions = struct {
     valgrind: ?bool = null,
 };
 
-/// The features beyond x86-64-v3 of each further build of the kernel.
+/// The features beyond its processor's level of each further build of
+/// the kernel.
+const v2_aes_features = [_]std.Target.x86.Feature{ .aes, .pclmul };
 const v3_features = [_]std.Target.x86.Feature{.aes};
 const v3_sha_features = [_]std.Target.x86.Feature{ .aes, .sha };
 
@@ -133,11 +141,13 @@ fn addKernels(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
         .pic = options.pic,
         .valgrind = options.valgrind,
     });
-    if (target.result.cpu.arch != .x86_64) return .{ .portable = portable, .x86_64_v3 = null, .x86_64_v3_sha = null };
+    if (target.result.cpu.arch != .x86_64) return .{ .portable = portable, .x86_64_v2_aes = null, .x86_64_v3 = null, .x86_64_v3_sha = null };
+    const x86 = std.Target.x86.cpu;
     return .{
         .portable = portable,
-        .x86_64_v3 = addKernelCopy(b, target, optimize, options, "kernel_x86_64_v3", &v3_features),
-        .x86_64_v3_sha = addKernelCopy(b, target, optimize, options, "kernel_x86_64_v3_sha", &v3_sha_features),
+        .x86_64_v2_aes = addKernelCopy(b, target, optimize, options, "kernel_x86_64_v2_aes", &x86.x86_64_v2, &v2_aes_features),
+        .x86_64_v3 = addKernelCopy(b, target, optimize, options, "kernel_x86_64_v3", &x86.x86_64_v3, &v3_features),
+        .x86_64_v3_sha = addKernelCopy(b, target, optimize, options, "kernel_x86_64_v3_sha", &x86.x86_64_v3, &v3_sha_features),
     };
 }
 
@@ -147,10 +157,11 @@ fn addKernelCopy(
     optimize: std.lang.Optimize,
     options: KernelOptions,
     name: []const u8,
+    model: *const std.Target.Cpu.Model,
     features: []const std.Target.x86.Feature,
 ) *std.Build.Module {
     var query = target.query;
-    query.cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 };
+    query.cpu_model = .{ .explicit = model };
     query.cpu_features_add = std.Target.x86.featureSet(features);
     query.cpu_features_sub = .empty;
     // Each copy has its own name, since copies of the same files under the
@@ -165,9 +176,9 @@ fn addKernelCopy(
     });
 }
 
-/// The constant-time check (`.audit/probes/olm-speed/ctgrind.zig`), by
-/// the ctgrind method: valgrind's memcheck runs the code that handles
-/// secrets with the secrets marked undefined, and reports each branch and
+/// The constant-time check (`tests/ctgrind.zig`), by the ctgrind method:
+/// valgrind's memcheck runs the code that handles secrets with the
+/// secrets marked undefined, and reports each branch and
 /// each address that depends on them. It builds the program as a release
 /// does, once for the baseline processor, which a distribution builds for
 /// and on which `src/crypto/dispatch.zig` chooses at run time, and once for
@@ -198,7 +209,7 @@ fn addCtgrind(b: *std.Build) void {
         });
         kernels.importInto(olm);
         const harness = b.createModule(.{
-            .root_source_file = b.path(".audit/probes/olm-speed/ctgrind.zig"),
+            .root_source_file = b.path("tests/ctgrind.zig"),
             .target = target,
             .optimize = .fast,
             .valgrind = true,
@@ -329,6 +340,10 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
             .optimize = .fast,
             .imports = &.{.{ .name = "libolm", .module = header.createModule() }},
         });
+        // Only this library has the batch call that libolm's header lacks.
+        const options = b.addOptions();
+        options.addOption(bool, "has_batch", library == ours);
+        module.addOptions("options", options);
         module.linkLibrary(library);
         step.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = name, .root_module = module }), .{}).step);
     }

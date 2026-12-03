@@ -6,10 +6,30 @@
 //! The build links it twice: to libolm 3.2.16 as `bench-libolm`, and to this
 //! library's C library as `bench-olm-c`, so that the two C libraries meet
 //! under the same calls, base64 and all.
+//!
+//! `megolm-each-<n>` and `megolm-batch-<n>` decrypt `n` messages of one
+//! session in each operation: one by one, or in one call to
+//! `olm_group_decrypt_batch`. libolm has no batch call, so its batch is
+//! the `n` calls one by one.
 
 const std = @import("std");
 const Io = std.Io;
 const c = @import("libolm");
+const options = @import("options");
+
+/// This library's batch call (`include/olm/inbound_group_session.h`),
+/// which libolm's header lacks.
+extern fn olm_group_decrypt_batch(
+    session: *c.OlmInboundGroupSession,
+    count: usize,
+    messages: [*]const [*]u8,
+    message_lengths: [*]const usize,
+    plaintexts: [*]const [*]u8,
+    max_plaintext_lengths: [*]const usize,
+    plaintext_lengths: [*]usize,
+    message_indexes: ?[*]u32,
+    errors: ?[*]c.enum_OlmErrorCode,
+) usize;
 
 const Measure = enum {
     account,
@@ -27,6 +47,23 @@ const Measure = enum {
     @"pickle-account",
     @"unpickle-account",
     memory,
+};
+
+/// A measure that decrypts `messages` messages of one session in each
+/// operation, one by one or in one batch call.
+const Many = struct {
+    batch: bool,
+    messages: usize,
+
+    /// The measure that `name` asks for, `megolm-each-<n>` or
+    /// `megolm-batch-<n>`, or null for a measure of `Measure`.
+    fn parse(name: []const u8) ?Many {
+        for ([_]bool{ false, true }, [_][]const u8{ "megolm-each-", "megolm-batch-" }) |batch, prefix| {
+            const n = std.mem.cutPrefix(u8, name, prefix) orelse continue;
+            return .{ .batch = batch, .messages = std.fmt.parseUnsigned(usize, n, 10) catch return null };
+        }
+        return null;
+    }
 };
 
 const plaintext: [1024]u8 = @splat('x');
@@ -68,7 +105,6 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len != 4) std.process.fatal("usage: {s} <measure> <count> <measured 0|1>", .{args[0]});
-    const measure = std.meta.stringToEnum(Measure, args[1]) orelse std.process.fatal("no measure {s}", .{args[1]});
     var bench: Bench = .{
         .io = init.io,
         .gpa = init.gpa,
@@ -79,9 +115,14 @@ pub fn main(init: std.process.Init) !void {
     var stdout_buffer: [256]u8 = undefined;
     var stdout_writer = Io.File.stdout().writer(init.io, &stdout_buffer);
     const stdout = &stdout_writer.interface;
-    switch (measure) {
-        .memory => try stdout.print("established {d}\nfull {d}\n", .{ c.olm_session_size(), c.olm_session_size() }),
-        inline else => |m| if (try @field(measures, @tagName(m))(&bench)) |ns| try stdout.print("{d:.1}\n", .{ns}),
+    if (Many.parse(args[1])) |many| {
+        if (try measures.decryptMany(&bench, many)) |ns| try stdout.print("{d:.1}\n", .{ns});
+    } else {
+        const measure = std.meta.stringToEnum(Measure, args[1]) orelse std.process.fatal("no measure {s}", .{args[1]});
+        switch (measure) {
+            .memory => try stdout.print("established {d}\nfull {d}\n", .{ c.olm_session_size(), c.olm_session_size() }),
+            inline else => |m| if (try @field(measures, @tagName(m))(&bench)) |ns| try stdout.print("{d:.1}\n", .{ns}),
+        }
     }
     try stdout.flush();
 }
@@ -375,6 +416,54 @@ const measures = struct {
             const message = messages.get(i);
             const n = check(c.olm_group_decrypt(session, message.ptr, message.len, &out, out.len, &index), inboundLastError(session));
             std.mem.doNotOptimizeAway(out[0..n]);
+        }
+        return b.end();
+    }
+
+    /// `count` operations of `many.messages` messages each, all of one
+    /// session, decrypted one by one or each operation's in one call to
+    /// `olm_group_decrypt_batch`, which checks their signatures together.
+    fn decryptMany(b: *Bench, many: Many) !?f64 {
+        const outbound_session: OutboundGroupSession = try .init(b);
+        const session = c.olm_inbound_group_session((try b.memory(c.olm_inbound_group_session_size())).ptr).?;
+        var key: [512]u8 = undefined;
+        const session_key = outbound_session.sessionKey(&key);
+        _ = check(c.olm_init_inbound_group_session(session, session_key.ptr, session_key.len), inboundLastError(session));
+        const total = b.count * many.messages;
+        const messages: Messages = try .init(b.gpa, total, c.olm_group_encrypt_message_length(outbound_session.ptr, plaintext.len) + 16);
+        for (messages.lengths, 0..) |*length, i| length.* = outbound_session.encrypt(messages.slot(i)).len;
+        const message_ptrs = try b.gpa.alloc([*]u8, total);
+        for (message_ptrs, 0..) |*ptr, i| ptr.* = messages.slot(i).ptr;
+        const outs = try b.gpa.alloc([4096]u8, many.messages);
+        const plaintexts = try b.gpa.alloc([*]u8, many.messages);
+        for (plaintexts, outs) |*ptr, *out| ptr.* = out;
+        const max_lengths = try b.gpa.alloc(usize, many.messages);
+        @memset(max_lengths, outs[0].len);
+        const lengths = try b.gpa.alloc(usize, many.messages);
+        const indexes = try b.gpa.alloc(u32, many.messages);
+        if (!b.begin()) return null;
+        for (0..b.count) |k| {
+            const first = k * many.messages;
+            if (options.has_batch and many.batch) {
+                const decrypted = olm_group_decrypt_batch(
+                    session,
+                    many.messages,
+                    message_ptrs[first..].ptr,
+                    messages.lengths[first..].ptr,
+                    plaintexts.ptr,
+                    max_lengths.ptr,
+                    lengths.ptr,
+                    indexes.ptr,
+                    null,
+                );
+                if (decrypted != many.messages) std.process.fatal("the batch failed: {s}", .{inboundLastError(session)});
+            } else {
+                for (lengths, outs, indexes, first..) |*length, *out, *index, i| {
+                    const message = messages.get(i);
+                    length.* = check(c.olm_group_decrypt(session, message.ptr, message.len, out, out.len, index), inboundLastError(session));
+                }
+            }
+            for (lengths, outs) |length, *out| std.mem.doNotOptimizeAway(out[0..length]);
         }
         return b.end();
     }

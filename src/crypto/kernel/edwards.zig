@@ -146,9 +146,20 @@ pub const Projective = struct {
         return .{ .x = x_plus_y_sq.sub(yy_plus_xx), .y = yy_plus_xx, .z = yy_minus_xx, .t = zz2.sub(yy_minus_xx) };
     }
 
-    /// Encode the point, as std's `Edwards25519.toBytes` does.
+    /// Encode the point, as std's `Edwards25519.toBytes` does, in
+    /// constant time: for a point a secret made, whose coordinates tell of
+    /// the secret though its encoding is public.
     pub fn toBytes(p: Projective) [32]u8 {
-        const zi = p.z.invert();
+        return p.encode(p.z.invert());
+    }
+
+    /// `toBytes` *IN VARIABLE TIME*, for a point that public values made,
+    /// as a verification computes from a signature and a public key.
+    pub fn toBytesPublic(p: Projective) [32]u8 {
+        return p.encode(p.z.invertPublic());
+    }
+
+    fn encode(p: Projective, zi: Fe) [32]u8 {
         var s = p.y.mul(zi).toBytes();
         s[31] ^= @as(u8, @intFromBool(p.x.mul(zi).isNegative())) << 7;
         return s;
@@ -180,8 +191,9 @@ pub const Cached = struct {
 };
 
 /// A point in affine form as an addition reads it: y + x, y − x and
-/// 2d·x·y.
-pub const Precomputed = struct {
+/// 2d·x·y. Its layout is fixed, so that a `Comb` crosses between the
+/// kernel's builds as bytes.
+pub const Precomputed = extern struct {
     y_plus_x: Fe,
     y_minus_x: Fe,
     xy2d: Fe,
@@ -220,6 +232,31 @@ pub const Precomputed = struct {
             result[k] = .{ .y_plus_x = y.add(x), .y_minus_x = y.sub(x), .xy2d = x.mul(y).mul(Fe.edwards25519d2) };
         }
         return result;
+    }
+
+    /// `fromPoints` for public points at run time: the affine forms of
+    /// `points` into `out`, with `products` as scratch, and one inversion
+    /// *IN VARIABLE TIME* for all of them. `out` may be the memory of
+    /// `points`: each point is read before its affine form is written,
+    /// and no point after it is read again.
+    fn fromPublicPoints(points: []const Projective, products: []Fe, out: []Precomputed) void {
+        std.debug.assert(points.len == out.len and points.len == products.len);
+        var product = Fe.one;
+        for (points, products) |p, *partial| {
+            partial.* = product;
+            product = product.mul(p.z);
+        }
+        var inverse = product.invertPublic();
+        var k = points.len;
+        while (k > 0) {
+            k -= 1;
+            const p = points[k];
+            const z_inverse = inverse.mul(products[k]);
+            inverse = inverse.mul(p.z);
+            const x = p.x.mul(z_inverse);
+            const y = p.y.mul(z_inverse);
+            out[k] = .{ .y_plus_x = y.add(x), .y_minus_x = y.sub(x), .xy2d = x.mul(y).mul(Fe.edwards25519d2) };
+        }
     }
 };
 
@@ -380,6 +417,82 @@ pub fn mulDoubleBaseVartime(a: [32]u8, big_a: Edwards25519, b: [32]u8) Projectiv
     return r;
 }
 
+/// The table that `mulBase` keeps for the base point, kept for any public
+/// point P: for each of 32 rows i, the multiples 1 to 8 of 16^(2i)·P in
+/// affine form. With it, a multiple of P costs 64 additions and 4
+/// doublings where a window over the scalar's bits costs 253 doublings.
+/// Its layout is fixed, so that it crosses between the kernel's builds as
+/// bytes.
+pub const Comb = extern struct {
+    entries: [rows * row_length]Precomputed,
+
+    /// Row i, the multiples of 16^(2i)·P.
+    pub fn row(comb: *const Comb, i: usize) *const [row_length]Precomputed {
+        return comb.entries[i * row_length ..][0..row_length];
+    }
+
+    /// Fills `comb` with the comb of `p` *IN VARIABLE TIME*, for a public
+    /// point: per row a doubling, six additions and five doublings to the
+    /// next, and one inversion for the 256 points. It works in place, as
+    /// the comb is 24 KiB: each multiple is written in projective form
+    /// where its affine form then goes, which is as big.
+    pub fn init(comb: *Comb, p: Edwards25519) void {
+        const points = std.mem.bytesAsValue([rows * row_length]Projective, std.mem.asBytes(&comb.entries));
+        var row_base = p;
+        for (0..rows) |i| {
+            const multiples = points[i * row_length ..][0..row_length];
+            const cached = row_base.toCached();
+            multiples[0] = row_base.toProjective();
+            var multiple = row_base.dbl();
+            multiples[1] = multiple.toProjective();
+            for (multiples[2..]) |*out| {
+                multiple = multiple.addCached(cached).toExtended();
+                out.* = multiple.toProjective();
+            }
+            // The next row's point is 2^8 times this one's, 2^5 times its
+            // eighth multiple.
+            var next = multiple.toProjective();
+            for (0..4) |_| next = next.dbl().toProjective();
+            row_base = next.dbl().toExtended();
+        }
+        var products: [rows * row_length]Fe = undefined;
+        Precomputed.fromPublicPoints(points, &products, &comb.entries);
+    }
+};
+
+/// `q` plus `digit` times the point whose multiples `row` holds, for a
+/// public `digit` from −8 to 8.
+fn addDigit(q: Edwards25519, row: *const [row_length]Precomputed, digit: i8) Edwards25519 {
+    if (digit > 0) return q.addPrecomputed(row[@intCast(digit - 1)]).toExtended();
+    if (digit < 0) return q.subPrecomputed(row[@intCast(-digit - 1)]).toExtended();
+    return q;
+}
+
+/// [a]A + [b]B *IN VARIABLE TIME*, for public scalars below 2^255, with
+/// A's comb and the base point's table: the digits of both in radix 16,
+/// the odd ones added first, then four doublings, then the even ones, as
+/// `mulBase` adds them. A batch of signatures under one key computes the
+/// comb once, and each signature then costs 128 additions and 4
+/// doublings, where `mulDoubleBaseVartime` costs 253 doublings and about
+/// 70 additions.
+pub fn mulDoubleBaseComb(a: [32]u8, comb: *const Comb, b: [32]u8) Edwards25519 {
+    const a_digits = radix16(a);
+    const b_digits = radix16(b);
+    var q: Edwards25519 = .identityElement;
+    var i: usize = 1;
+    while (i < 64) : (i += 2) {
+        q = addDigit(q, comb.row(i / 2), a_digits[i]);
+        q = addDigit(q, &base_table[i / 2], b_digits[i]);
+    }
+    q = q.toProjective().dbl().toProjective().dbl().toProjective().dbl().toProjective().dbl().toExtended();
+    i = 0;
+    while (i < 64) : (i += 2) {
+        q = addDigit(q, comb.row(i / 2), a_digits[i]);
+        q = addDigit(q, &base_table[i / 2], b_digits[i]);
+    }
+    return q;
+}
+
 const testing = std.testing;
 
 fn equal(p: Edwards25519, q: StdEdwards25519) !void {
@@ -446,6 +559,46 @@ test "mulDoubleBaseVartime gives std's double-base products" {
         const theirs = try StdEdwards25519.basePoint.mulDoubleBasePublic(b, big_a, a);
         const ours = mulDoubleBaseVartime(a, try Edwards25519.fromBytes(big_a.toBytes()), b);
         try testing.expectEqualSlices(u8, &theirs.toBytes(), &ours.toBytes());
+    }
+}
+
+test "mulDoubleBaseComb gives mulDoubleBaseVartime's products, and the comb of B is B's table" {
+    var prng: std.Random.DefaultPrng = .init(0xc0b);
+    const random = prng.random();
+    for (0..16) |round| {
+        var k: [32]u8 = undefined;
+        random.bytes(&k);
+        k[31] &= 0x1f;
+        const big_a = mulBase(k);
+        var comb: Comb = undefined;
+        comb.init(big_a);
+        for (0..8) |i| {
+            var a: [32]u8 = undefined;
+            var b: [32]u8 = undefined;
+            random.bytes(&a);
+            random.bytes(&b);
+            a = StdEdwards25519.scalar.reduce(a);
+            b = StdEdwards25519.scalar.reduce(b);
+            // Zero, and the largest reduced scalar, whose digits carry.
+            if (i == 0) a = @splat(0);
+            if (i == 1) b = @splat(0);
+            if (i == 2) a = StdEdwards25519.scalar.reduce(@splat(0xff));
+            if (i == 3) b = @splat(0x88);
+            b[31] &= 0x7f;
+            const expected = mulDoubleBaseVartime(a, big_a, b);
+            const ours = mulDoubleBaseComb(a, &comb, b);
+            try testing.expectEqualSlices(u8, &expected.toBytes(), &ours.toBytes());
+            try testing.expectEqualSlices(u8, &expected.toBytesPublic(), &ours.toProjective().toBytesPublic());
+        }
+        if (round == 0) {
+            var of_base: Comb = undefined;
+            of_base.init(Edwards25519.basePoint);
+            for (0..rows) |i| for (of_base.row(i), &base_table[i]) |ours, theirs| {
+                try testing.expectEqualSlices(u8, &theirs.y_plus_x.toBytes(), &ours.y_plus_x.toBytes());
+                try testing.expectEqualSlices(u8, &theirs.y_minus_x.toBytes(), &ours.y_minus_x.toBytes());
+                try testing.expectEqualSlices(u8, &theirs.xy2d.toBytes(), &ours.xy2d.toBytes());
+            };
+        }
     }
 }
 
