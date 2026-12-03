@@ -340,6 +340,10 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
             .optimize = .fast,
             .imports = &.{.{ .name = "libolm", .module = header.createModule() }},
         });
+        // Only this library has the batch call that libolm's header lacks.
+        const options = b.addOptions();
+        options.addOption(bool, "has_batch", library == ours);
+        module.addOptions("options", options);
         module.linkLibrary(library);
         step.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = name, .root_module = module }), .{}).step);
     }

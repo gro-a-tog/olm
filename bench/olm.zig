@@ -9,6 +9,9 @@
 //! subtract the instructions of the setup from those of the measured run.
 //! `memory` prints the bytes a session keeps instead.
 //!
+//! `megolm-each-<n>` and `megolm-batch-<n>` decrypt `n` messages of one
+//! session in each operation: one by one, or in one call to the batch.
+//!
 //! `bench/c_api.zig` runs the same measures on libolm's C API, and
 //! `bench/vodozemac/src/bin/bench.rs` on vodozemac. Each takes its random
 //! bytes from a CSPRNG in the process, seeded once by the system.
@@ -39,6 +42,23 @@ pub const Measure = enum {
     memory,
 };
 
+/// A measure that decrypts `messages` messages of one session in each
+/// operation, one by one or in one batch call.
+const Many = struct {
+    batch: bool,
+    messages: usize,
+
+    /// The measure that `name` asks for, `megolm-each-<n>` or
+    /// `megolm-batch-<n>`, or null for a measure of `Measure`.
+    fn parse(name: []const u8) ?Many {
+        for ([_]bool{ false, true }, [_][]const u8{ "megolm-each-", "megolm-batch-" }) |batch, prefix| {
+            const n = std.mem.cutPrefix(u8, name, prefix) orelse continue;
+            return .{ .batch = batch, .messages = std.fmt.parseUnsigned(usize, n, 10) catch return null };
+        }
+        return null;
+    }
+};
+
 const plaintext: [1024]u8 = @splat('x');
 const pickle_key: [32]u8 = @splat(0x5a);
 
@@ -67,7 +87,6 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len != 4) std.process.fatal("usage: {s} <measure> <count> <measured 0|1>", .{args[0]});
-    const measure = std.meta.stringToEnum(Measure, args[1]) orelse std.process.fatal("no measure {s}", .{args[1]});
     var bench: Bench = .{
         .io = init.io,
         .gpa = init.gpa,
@@ -78,9 +97,14 @@ pub fn main(init: std.process.Init) !void {
     var stdout_buffer: [256]u8 = undefined;
     var stdout_writer = Io.File.stdout().writer(init.io, &stdout_buffer);
     const stdout = &stdout_writer.interface;
-    switch (measure) {
-        .memory => try stdout.print("established {d}\nfull {d}\n", .{ @sizeOf(Session), @sizeOf(Session) }),
-        inline else => |m| if (try @field(measures, @tagName(m))(&bench)) |ns| try stdout.print("{d:.1}\n", .{ns}),
+    if (Many.parse(args[1])) |many| {
+        if (try measures.decryptMany(&bench, many)) |ns| try stdout.print("{d:.1}\n", .{ns});
+    } else {
+        const measure = std.meta.stringToEnum(Measure, args[1]) orelse std.process.fatal("no measure {s}", .{args[1]});
+        switch (measure) {
+            .memory => try stdout.print("established {d}\nfull {d}\n", .{ @sizeOf(Session), @sizeOf(Session) }),
+            inline else => |m| if (try @field(measures, @tagName(m))(&bench)) |ns| try stdout.print("{d:.1}\n", .{ns}),
+        }
     }
     try stdout.flush();
 }
@@ -239,6 +263,35 @@ const measures = struct {
         var out: [2048]u8 = undefined;
         if (!b.begin()) return null;
         for (0..b.count) |i| std.mem.doNotOptimizeAway(try session.decrypt(messages.get(i), &out));
+        return b.end();
+    }
+
+    /// `count` operations of `many.messages` messages each, all of one
+    /// session, decrypted one by one or each operation's in one call to
+    /// `decryptBatch`, which checks their signatures together.
+    fn decryptMany(b: *Bench, many: Many) !?f64 {
+        var outbound_session: OutboundGroupSession = .generate(b.io);
+        var session: InboundGroupSession = try .init(&outbound_session.sessionKey());
+        const total = b.count * many.messages;
+        const messages: Messages = try .init(b.gpa, total, 2048);
+        var end: usize = 0;
+        for (messages.ends) |*message_end| {
+            end += (try outbound_session.encrypt(&plaintext, messages.bytes[end..])).len;
+            message_end.* = end;
+        }
+        const outs = try b.gpa.alloc([2048]u8, many.messages);
+        const items = try b.gpa.alloc(InboundGroupSession.BatchItem, total);
+        for (items, 0..) |*item, i| item.* = .{ .message = messages.get(i), .out = &outs[i % many.messages] };
+        if (!b.begin()) return null;
+        if (many.batch) {
+            for (0..b.count) |k| {
+                const batch = items[k * many.messages ..][0..many.messages];
+                session.decryptBatch(batch);
+                for (batch) |item| std.mem.doNotOptimizeAway(try item.result);
+            }
+        } else {
+            for (items) |item| std.mem.doNotOptimizeAway(try session.decrypt(item.message, item.out));
+        }
         return b.end();
     }
 

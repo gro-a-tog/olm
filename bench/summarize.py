@@ -4,13 +4,18 @@
 
 For each measure and program it gives the median and the range over the
 rounds of the instructions of one operation and its time, and beside them
-how ours compares with vodozemac. Then the memory a session keeps.
+how ours compares with vodozemac. The measures that decrypt several
+messages in each operation, megolm-each-<n> and megolm-batch-<n>, go in
+tables of their own, per message. Then the memory a session keeps.
 """
 
 import csv
+import re
 import statistics
 import sys
 from pathlib import Path
+
+MANY = re.compile(r"^megolm-(each|batch)-(\d+)$")
 
 PROGRAMS = ["olm", "olm-c", "libolm", "vodozemac"]
 TITLES = {
@@ -63,6 +68,9 @@ def main():
     with open(run / "raw.tsv", newline="") as f:
         for row in csv.DictReader(f, delimiter="\t"):
             count = int(row["count"])
+            many = MANY.match(row["measure"])
+            if many:
+                count *= int(many.group(2))
             key = (row["measure"], row["program"])
             if row["measure"] not in measures:
                 measures.append(row["measure"])
@@ -70,14 +78,23 @@ def main():
             results.setdefault(key, []).append(
                 {
                     "instructions": (int(row["instructions"]) - int(row["setup_instructions"])) / count,
-                    "ns": float(row["ns_per_op"]),
+                    "ns": float(row["ns_per_op"]) * int(row["count"]) / count,
                 }
             )
 
     print(f"Median (min–max) of {len(rounds)} runs. Instructions are user-space, by `perf stat`.")
     print()
-    table(measures, results, "instructions", instructions, "instructions per operation")
-    table(measures, results, "ns", microseconds, "µs per operation")
+    single = [m for m in measures if not MANY.match(m)]
+    many = [m for m in measures if MANY.match(m)]
+    if single:
+        table(single, results, "instructions", instructions, "instructions per operation")
+        table(single, results, "ns", microseconds, "µs per operation")
+    if many:
+        print("Megolm decryption of n messages of one session, one by one (each) or in one batch call (batch).")
+        print("libolm and vodozemac have no batch call, so their batch rows are n calls one by one.")
+        print()
+        table(many, results, "instructions", instructions, "instructions per message")
+        table(many, results, "ns", microseconds, "µs per message")
 
     print("| bytes a session keeps | established | five chains of skipped keys |")
     print("|---|---|---|")

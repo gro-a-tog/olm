@@ -19,10 +19,14 @@ cd "$(dirname "$0")/.."
 runs=${1:-7}
 [ $# -gt 0 ] && shift
 # Each measure with its count of operations, enough for a tenth of a second
-# or more on the fastest program.
+# or more on the fastest program. megolm-each-<n> and megolm-batch-<n>
+# decrypt n messages in each operation, one by one or in one batch call,
+# 2,000 messages in all.
 all="account:1000 otk50:50 outbound:500 inbound:500 olm-encrypt:10000 olm-decrypt:10000
 megolm-encrypt:2000 megolm-decrypt:2000 advance-20:20000 advance-24:20000
-pickle-session:20000 unpickle-session:20000 pickle-account:2000 unpickle-account:500"
+pickle-session:20000 unpickle-session:20000 pickle-account:2000 unpickle-account:500
+megolm-each-1:2000 megolm-batch-1:2000 megolm-each-10:200 megolm-batch-10:200
+megolm-each-100:20 megolm-batch-100:20 megolm-each-1000:2 megolm-batch-1000:2"
 if [ $# -gt 0 ]; then
     measures=
     for want in "$@"; do
