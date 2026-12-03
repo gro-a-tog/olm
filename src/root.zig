@@ -1,0 +1,35 @@
+//! Olm and Megolm, Matrix's end-to-end encryption, on `std.crypto`.
+//!
+//! This holds the primitives the protocols are built from that std lacks
+//! in the form libolm uses: HMAC and HKDF over SHA-256 that keep their keyed
+//! state, AES-256-CBC with PKCS#7, Ed25519 with libolm's expanded secret
+//! keys, and base64 without padding, strict and as lax as libolm's.
+
+const std = @import("std");
+
+pub const base64 = @import("base64.zig");
+pub const ed25519 = @import("crypto/ed25519.zig");
+pub const aes_cbc = @import("crypto/aes_cbc.zig");
+pub const HmacSha256 = @import("crypto/hmac.zig").HmacSha256;
+pub const HkdfSha256 = @import("crypto/hmac.zig").HkdfSha256;
+
+/// The libolm release whose API and formats this library reproduces, which
+/// `olm_get_library_version` reports.
+pub const libolm_version: std.SemanticVersion = .{ .major = 3, .minor = 2, .patch = 16 };
+
+/// SHA-256 of `input`, as libolm's `olm_sha256` computes before base64.
+pub fn sha256(input: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(input, &out, .{});
+    return out;
+}
+
+/// Checks an Ed25519 signature, as libolm's `olm_ed25519_verify` does.
+pub const verifyEd25519 = ed25519.verify;
+
+test {
+    _ = base64;
+    _ = ed25519;
+    _ = aes_cbc;
+    _ = @import("crypto/hmac.zig");
+}
