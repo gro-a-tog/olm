@@ -8,7 +8,6 @@
 //! own header before the ciphertext.
 
 const std = @import("std");
-const aes = std.crypto.core.aes;
 const aes_cbc = @import("crypto/aes_cbc.zig");
 const HmacSha256 = @import("crypto/hmac.zig").HmacSha256;
 const HkdfSha256 = @import("crypto/hmac.zig").HkdfSha256;
@@ -41,7 +40,7 @@ pub const Keys = struct {
     /// Encrypts `plaintext` into `ciphertext`, which holds
     /// `ciphertextLength(plaintext.len)` bytes and may start at `plaintext`.
     pub fn encrypt(keys: *const Keys, ciphertext: []u8, plaintext: []const u8) void {
-        aes_cbc.encrypt(aes.AesEncryptCtx(aes.Aes256), .init(keys.aes_key), ciphertext, plaintext, keys.iv);
+        aes_cbc.encrypt(keys.aes_key, ciphertext, plaintext, keys.iv);
     }
 
     /// The truncated MAC of `data`.
@@ -60,7 +59,7 @@ pub const Keys = struct {
     /// bytes and may start at `ciphertext`, and returns the plaintext's
     /// length. Check the MAC first.
     pub fn decrypt(keys: *const Keys, plaintext: []u8, ciphertext: []const u8) aes_cbc.DecryptError!usize {
-        return aes_cbc.decrypt(aes.AesDecryptCtx(aes.Aes256), .init(keys.aes_key), plaintext, ciphertext, keys.iv);
+        return aes_cbc.decrypt(keys.aes_key, plaintext, ciphertext, keys.iv);
     }
 
     pub fn deinit(keys: *Keys) void {

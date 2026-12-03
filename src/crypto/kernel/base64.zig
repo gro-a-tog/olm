@@ -116,7 +116,10 @@ pub const DecodeError = error{
 /// character outside the alphabet and a last character whose bits run
 /// past the last byte, as std's codec does.
 pub fn decode(dst: []u8, src: []const u8) DecodeError!void {
-    if (decodeAny(dst, src, .strict) != 0) return error.InvalidCharacter;
+    // Whether the encoding is valid is public: the caller learns it.
+    var invalid = decodeAny(dst, src, .strict);
+    std.crypto.timing_safe.declassify(&invalid);
+    if (invalid != 0) return error.InvalidCharacter;
 }
 
 /// Decodes `src` into the start of `dst`, which may be `src`, exactly as

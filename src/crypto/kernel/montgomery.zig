@@ -48,7 +48,11 @@ fn ladder(x1: Fe, s: [32]u8, comptime bits: usize) IdentityElementError![32]u8 {
     }
     Fe.cSwap2(&x2, &x3, &z2, &z3, swap);
     const x = x2.mul(z2.invert());
-    if (x.isZero()) return error.IdentityElement;
+    // Whether the result is the identity depends on the point alone, which
+    // then has a small order, and the caller learns it from the error.
+    var is_identity = x.isZero();
+    std.crypto.timing_safe.declassify(&is_identity);
+    if (is_identity) return error.IdentityElement;
     return x.toBytes();
 }
 

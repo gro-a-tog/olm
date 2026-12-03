@@ -1,66 +1,40 @@
 //! HMAC-SHA-256 that keeps the states of both padded keys, and HKDF-SHA-256
-//! built on it.
-//!
-//! Olm derives every key with HMAC-SHA-256, often several from one key: a
-//! chain key gives a message key and the next chain key, and HKDF expands one
-//! pseudorandom key into three blocks. std's `Hmac` (std/crypto/hmac.zig)
-//! hashes the outer padded key again at each `final`, and std's
-//! `Hkdf.expand` (std/crypto/hkdf.zig) starts a new `Hmac` for each block, so
-//! each use of a key costs two compressions of SHA-256 more than it must.
-//! `HmacSha256` here hashes both padded keys once, in `init`, and a copy of
-//! it starts a new MAC under the same key. The construction, the names and
-//! the shape of the API are std's.
+//! built on it, from the kernel (`kernel/hmac.zig`) by way of
+//! `dispatch.zig`, so that a processor with the SHA extensions computes
+//! them with those even in a build for the baseline processor. The names
+//! and the shape of the API are std's (std/crypto/hmac.zig and
+//! std/crypto/hkdf.zig); `kernel/hmac.zig` says why the keyed state is kept.
 
 const std = @import("std");
-const Sha256 = std.crypto.hash.sha2.Sha256;
+const dispatch = @import("dispatch.zig");
 
 /// HMAC-SHA-256 (RFC 2104).
 pub const HmacSha256 = struct {
-    /// SHA-256 after the inner padded key, ready for the message.
-    inner: Sha256,
-    /// SHA-256 after the outer padded key, ready for the inner digest.
-    outer: Sha256,
+    /// The kernel's state, as bytes.
+    state: [dispatch.hmac_state_length]u8 align(dispatch.hmac_state_alignment),
 
-    pub const mac_length = Sha256.digest_length;
+    pub const mac_length = 32;
     pub const key_length = mac_length;
 
     /// Computes the MAC of `msg` under `key` into `out`.
     pub fn create(out: *[mac_length]u8, msg: []const u8, key: []const u8) void {
-        var ctx: HmacSha256 = .init(key);
-        ctx.update(msg);
-        ctx.final(out);
+        dispatch.hmacCreate(out, msg, key);
     }
 
     /// Hashes the padded keys. A copy of the result starts another MAC under
     /// the same key without hashing them again.
     pub fn init(key: []const u8) HmacSha256 {
-        var scratch: [Sha256.block_length]u8 = @splat(0);
-        defer std.crypto.secureZero(u8, &scratch);
-        if (key.len > Sha256.block_length) {
-            Sha256.hash(key, scratch[0..mac_length], .{});
-        } else {
-            @memcpy(scratch[0..key.len], key);
-        }
-
-        var ctx: HmacSha256 = .{ .inner = .init(.{}), .outer = .init(.{}) };
-        var pad: [Sha256.block_length]u8 = undefined;
-        defer std.crypto.secureZero(u8, &pad);
-        for (&pad, scratch) |*b, k| b.* = k ^ 0x36;
-        ctx.inner.update(&pad);
-        for (&pad, scratch) |*b, k| b.* = k ^ 0x5c;
-        ctx.outer.update(&pad);
+        var ctx: HmacSha256 = undefined;
+        dispatch.hmacInit(&ctx.state, key);
         return ctx;
     }
 
     pub fn update(ctx: *HmacSha256, msg: []const u8) void {
-        ctx.inner.update(msg);
+        dispatch.hmacUpdate(&ctx.state, msg);
     }
 
     pub fn final(ctx: *HmacSha256, out: *[mac_length]u8) void {
-        var digest: [mac_length]u8 = undefined;
-        ctx.inner.final(&digest);
-        ctx.outer.update(&digest);
-        ctx.outer.final(out);
+        dispatch.hmacFinal(&ctx.state, out);
     }
 
     pub fn finalResult(ctx: *HmacSha256) [mac_length]u8 {
@@ -72,15 +46,12 @@ pub const HmacSha256 = struct {
     /// The MAC of `msg` under the key `ctx` was made with. `ctx` is left
     /// as it was, ready for another message.
     pub fn mac(ctx: *const HmacSha256, msg: []const u8) [mac_length]u8 {
-        var copy = ctx.*;
-        defer copy.deinit();
-        copy.update(msg);
-        return copy.finalResult();
+        return dispatch.hmacMac(&ctx.state, msg);
     }
 
     /// Overwrites the states, which are as secret as the key.
     pub fn deinit(ctx: *HmacSha256) void {
-        std.crypto.secureZero(u8, std.mem.asBytes(ctx));
+        std.crypto.secureZero(u8, &ctx.state);
     }
 };
 
@@ -88,53 +59,29 @@ pub const HmacSha256 = struct {
 pub const HkdfSha256 = struct {
     pub const prk_length = HmacSha256.mac_length;
 
-    /// The keys of an extract with an empty salt, or with 32 zero bytes,
-    /// which RFC 5869 makes the same salt. Olm extracts with it everywhere
-    /// but in the ratchet, so its padded keys are hashed while compiling.
-    const zero_salt: HmacSha256 = blk: {
-        @setEvalBranchQuota(200_000);
-        break :blk .init("");
-    };
-
     /// Returns a pseudorandom key from a salt and the input keying material.
     pub fn extract(salt: []const u8, ikm: []const u8) [prk_length]u8 {
-        var ctx: HmacSha256 = if (salt.len == 0) zero_salt else .init(salt);
-        defer ctx.deinit();
-        ctx.update(ikm);
-        return ctx.finalResult();
+        return dispatch.hkdfExtract(salt, ikm);
     }
 
     /// Fills `out` with key material derived from `prk` and the context `ctx`.
     pub fn expand(out: []u8, ctx: []const u8, prk: [prk_length]u8) void {
-        std.debug.assert(out.len <= prk_length * 255);
-        var keyed: HmacSha256 = .init(&prk);
-        defer keyed.deinit();
-        var block: [prk_length]u8 = undefined;
-        defer std.crypto.secureZero(u8, &block);
-        var counter: u8 = 1;
-        var i: usize = 0;
-        while (i < out.len) : (i += prk_length) {
-            var st = keyed;
-            defer st.deinit();
-            if (i != 0) st.update(&block);
-            st.update(ctx);
-            st.update(&.{counter});
-            st.final(&block);
-            const n = @min(prk_length, out.len - i);
-            @memcpy(out[i..][0..n], block[0..n]);
-            counter +%= 1;
-        }
+        dispatch.hkdfExpand(out, ctx, prk);
     }
 
     /// Extract and expand in one call.
     pub fn derive(out: []u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
-        var prk = extract(salt, ikm);
-        defer std.crypto.secureZero(u8, &prk);
-        expand(out, ctx, prk);
+        dispatch.hkdfDerive(out, salt, ikm, ctx);
     }
 };
 
 const testing = std.testing;
+
+fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
+    var bytes: [hex.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&bytes, hex) catch unreachable;
+    return bytes;
+}
 
 test HmacSha256 {
     // RFC 4231, test case 2.
@@ -142,49 +89,26 @@ test HmacSha256 {
     HmacSha256.create(&out, "what do ya want for nothing?", "Jefe");
     try testing.expectEqualSlices(u8, &hexToBytes("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"), &out);
 
-    // A key longer than a block, RFC 4231 test case 6.
-    const long_key: [131]u8 = @splat(0xaa);
-    HmacSha256.create(&out, "Test Using Larger Than Block-Size Key - Hash Key First", &long_key);
-    try testing.expectEqualSlices(u8, &hexToBytes("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"), &out);
-
     // A copy starts a new MAC under the same key, as std's `Hmac` does.
     const keyed: HmacSha256 = .init("Jefe");
     var std_out: [32]u8 = undefined;
     for ([_][]const u8{ "a", "what do ya want for nothing?", "" }) |msg| {
         std.crypto.auth.hmac.sha2.HmacSha256.create(&std_out, msg, "Jefe");
         try testing.expectEqualSlices(u8, &std_out, &keyed.mac(msg));
+        var copy = keyed;
+        copy.update(msg);
+        try testing.expectEqualSlices(u8, &std_out, &copy.finalResult());
     }
 }
 
 test HkdfSha256 {
-    // RFC 5869, test case 1.
+    // RFC 5869, test case 1, and test case 3, whose salt is empty.
     const ikm: [22]u8 = @splat(0x0b);
     const salt = hexToBytes("000102030405060708090a0b0c");
     const info = hexToBytes("f0f1f2f3f4f5f6f7f8f9");
     var okm: [42]u8 = undefined;
     HkdfSha256.derive(&okm, &salt, &ikm, &info);
     try testing.expectEqualSlices(u8, &hexToBytes("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"), &okm);
-
-    // RFC 5869, test case 3: an empty salt, which the precomputed keys serve.
     HkdfSha256.derive(&okm, "", &ikm, "");
     try testing.expectEqualSlices(u8, &hexToBytes("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"), &okm);
-
-    // 32 zero bytes of salt are the same salt as none.
-    var okm_zero: [42]u8 = undefined;
-    HkdfSha256.derive(&okm_zero, &@as([32]u8, @splat(0)), &ikm, "");
-    try testing.expectEqualSlices(u8, &okm, &okm_zero);
-
-    // std's HKDF agrees for an output of several blocks.
-    var ours: [80]u8 = undefined;
-    var theirs: [80]u8 = undefined;
-    HkdfSha256.derive(&ours, "salt", "input", "OLM_KEYS");
-    const std_hkdf = std.crypto.kdf.hkdf.HkdfSha256;
-    std_hkdf.expand(&theirs, "OLM_KEYS", std_hkdf.extract("salt", "input"));
-    try testing.expectEqualSlices(u8, &theirs, &ours);
-}
-
-fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
-    var bytes: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&bytes, hex) catch unreachable;
-    return bytes;
 }

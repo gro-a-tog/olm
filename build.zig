@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const kernels = addKernels(b, target, optimize, null);
+    const kernels = addKernels(b, target, optimize, .{});
     kernels.importInto(olm);
 
     // libolm's C API, as a shared and a static library with its headers
@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .pic = true,
     });
-    addKernels(b, target, optimize, true).importInto(c_api);
+    addKernels(b, target, optimize, .{ .pic = true }).importInto(c_api);
     const shared = b.addLibrary(.{
         .linkage = .dynamic,
         .name = "olm",
@@ -69,6 +69,7 @@ pub fn build(b: *std.Build) void {
         addLibolmInterop(b, target, optimize, olm);
         addVodozemacInterop(b, static);
         addBenchPrograms(b, target);
+        addCtgrind(b);
     }
 
     const test_step = b.step("test", "Run the tests");
@@ -78,53 +79,139 @@ pub fn build(b: *std.Build) void {
         run_tests.has_side_effects = true;
         test_step.dependOn(&run_tests.step);
     }
-    // The second build of the kernel runs its tests only on a processor
-    // that can run it.
-    if (kernels.x86_64_v3) |module| {
-        if (std.Target.x86.featureSetHasAll(b.graph.host.result.cpu.features, .{ .avx2, .bmi2, .fma, .movbe })) {
-            const tests = b.addTest(.{ .name = "kernel-x86_64_v3", .root_module = module });
-            const run_tests = b.addRunArtifact(tests);
-            run_tests.has_side_effects = true;
-            test_step.dependOn(&run_tests.step);
-        }
+    // The further builds of the kernel run their tests only on a processor
+    // that can run them.
+    const host = b.graph.host.result.cpu.features;
+    const has_v3 = std.Target.x86.featureSetHasAll(host, .{ .aes, .avx2, .bmi2, .fma, .movbe });
+    for ([_]?*std.Build.Module{ kernels.x86_64_v3, kernels.x86_64_v3_sha }, [_]bool{
+        has_v3,
+        has_v3 and std.Target.x86.featureSetHas(host, .sha),
+    }, [_][]const u8{ "kernel-x86_64_v3", "kernel-x86_64_v3_sha" }) |kernel, can_run, name| {
+        const module = kernel orelse continue;
+        if (!can_run) continue;
+        const tests = b.addTest(.{ .name = name, .root_module = module });
+        const run_tests = b.addRunArtifact(tests);
+        run_tests.has_side_effects = true;
+        test_step.dependOn(&run_tests.step);
     }
 }
 
-/// The kernel (`src/crypto/kernel/`), the arithmetic that costs, built for
-/// `target` as the module `kernel` and, when `target` is x86-64, a second
-/// time for x86-64-v3 as `kernel_x86_64_v3`, which `src/crypto/dispatch.zig`
-/// calls on a processor that has AVX2 and BMI2. A file belongs to one
-/// module, so the second build reads a copy of the sources.
+/// The kernel (`src/crypto/kernel/`), the code that costs, built for
+/// `target` as the module `kernel` and, when `target` is x86-64, twice more:
+/// for x86-64-v3 with AES-NI as `kernel_x86_64_v3`, and for that with the
+/// SHA extensions as `kernel_x86_64_v3_sha`, which `src/crypto/dispatch.zig`
+/// calls on a processor that has them. A file belongs to one module, so
+/// each further build reads a copy of the sources.
 const Kernels = struct {
     portable: *std.Build.Module,
     x86_64_v3: ?*std.Build.Module,
+    x86_64_v3_sha: ?*std.Build.Module,
 
     fn importInto(kernels: Kernels, module: *std.Build.Module) void {
         module.addImport("kernel", kernels.portable);
         if (kernels.x86_64_v3) |v3| module.addImport("kernel_x86_64_v3", v3);
+        if (kernels.x86_64_v3_sha) |v3_sha| module.addImport("kernel_x86_64_v3_sha", v3_sha);
     }
 };
 
-fn addKernels(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, pic: ?bool) Kernels {
+/// The options of `std.Build.Module.CreateOptions` that the kernel's
+/// modules take from the module that imports them.
+const KernelOptions = struct {
+    pic: ?bool = null,
+    valgrind: ?bool = null,
+};
+
+/// The features beyond x86-64-v3 of each further build of the kernel.
+const v3_features = [_]std.Target.x86.Feature{.aes};
+const v3_sha_features = [_]std.Target.x86.Feature{ .aes, .sha };
+
+fn addKernels(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, options: KernelOptions) Kernels {
     const portable = b.createModule(.{
         .root_source_file = b.path("src/crypto/kernel/kernel.zig"),
         .target = target,
         .optimize = optimize,
-        .pic = pic,
+        .pic = options.pic,
+        .valgrind = options.valgrind,
     });
-    if (target.result.cpu.arch != .x86_64) return .{ .portable = portable, .x86_64_v3 = null };
+    if (target.result.cpu.arch != .x86_64) return .{ .portable = portable, .x86_64_v3 = null, .x86_64_v3_sha = null };
+    return .{
+        .portable = portable,
+        .x86_64_v3 = addKernelCopy(b, target, optimize, options, "kernel_x86_64_v3", &v3_features),
+        .x86_64_v3_sha = addKernelCopy(b, target, optimize, options, "kernel_x86_64_v3_sha", &v3_sha_features),
+    };
+}
+
+fn addKernelCopy(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    options: KernelOptions,
+    name: []const u8,
+    features: []const std.Target.x86.Feature,
+) *std.Build.Module {
     var query = target.query;
     query.cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 };
-    query.cpu_features_add = .empty;
+    query.cpu_features_add = std.Target.x86.featureSet(features);
     query.cpu_features_sub = .empty;
-    const copy = b.addWriteFiles().addCopyDirectory(b.path("src/crypto/kernel"), "kernel", .{});
-    const v3 = b.createModule(.{
+    // Each copy has its own name, since copies of the same files under the
+    // same name would be one directory.
+    const copy = b.addWriteFiles().addCopyDirectory(b.path("src/crypto/kernel"), name, .{});
+    return b.createModule(.{
         .root_source_file = copy.path(b, "kernel.zig"),
         .target = b.resolveTargetQuery(query),
         .optimize = optimize,
-        .pic = pic,
+        .pic = options.pic,
+        .valgrind = options.valgrind,
     });
-    return .{ .portable = portable, .x86_64_v3 = v3 };
+}
+
+/// The constant-time check (`.audit/probes/olm-speed/ctgrind.zig`), by
+/// the ctgrind method: valgrind's memcheck runs the code that handles
+/// secrets with the secrets marked undefined, and reports each branch and
+/// each address that depends on them. It builds the program as a release
+/// does, once for the baseline processor, which a distribution builds for
+/// and on which `src/crypto/dispatch.zig` chooses at run time, and once for
+/// x86-64-v3 with AES-NI, whose AES std computes in hardware. valgrind
+/// cannot run SHA-NI, so neither build has it.
+fn addCtgrind(b: *std.Build) void {
+    const step = b.step("ctgrind", "Run the code that handles secrets under valgrind's memcheck, which reports a branch or address that depends on one");
+    const host = b.graph.host.query;
+    var queries: [2]std.Target.Query = .{ host, host };
+    var names: [2][]const u8 = .{ "native", "" };
+    var count: usize = 1;
+    if (b.graph.host.result.cpu.arch == .x86_64) {
+        queries[0].cpu_model = .baseline;
+        names[0] = "baseline";
+        queries[1].cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 };
+        queries[1].cpu_features_add = std.Target.x86.featureSet(&.{ .aes, .pclmul });
+        names[1] = "x86_64_v3-aes";
+        count = 2;
+    }
+    for (queries[0..count], names[0..count]) |query, name| {
+        const target = b.resolveTargetQuery(query);
+        const kernels = addKernels(b, target, .fast, .{ .valgrind = true });
+        const olm = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = .fast,
+            .valgrind = true,
+        });
+        kernels.importInto(olm);
+        const harness = b.createModule(.{
+            .root_source_file = b.path(".audit/probes/olm-speed/ctgrind.zig"),
+            .target = target,
+            .optimize = .fast,
+            .valgrind = true,
+            .imports = &.{.{ .name = "olm", .module = olm }},
+        });
+        kernels.importInto(harness);
+        const exe = b.addExecutable(.{ .name = b.fmt("ctgrind-{s}", .{name}), .root_module = harness });
+        const run = b.addSystemCommand(&.{ "valgrind", "--quiet", "--error-exitcode=1", "--track-origins=yes" });
+        run.addArtifactArg(exe);
+        run.stdio = .inherit;
+        run.has_side_effects = true;
+        step.dependOn(&run.step);
+    }
 }
 
 /// libolm's tests that use only its public API. The others test its
@@ -211,7 +298,7 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
     const libolm = addLibolm(b, step, target) orelse return;
 
     const olm = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = .fast });
-    addKernels(b, target, .fast, null).importInto(olm);
+    addKernels(b, target, .fast, .{}).importInto(olm);
     const zig_api = b.addExecutable(.{ .name = "bench-olm", .root_module = b.createModule(.{
         .root_source_file = b.path("bench/olm.zig"),
         .target = target,
@@ -233,7 +320,7 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
         .optimize = .fast,
         .link_libc = true,
     });
-    addKernels(b, target, .fast, null).importInto(c_api);
+    addKernels(b, target, .fast, .{}).importInto(c_api);
     const ours = b.addLibrary(.{ .linkage = .static, .name = "olm", .root_module = c_api });
     for ([_][]const u8{ "bench-olm-c", "bench-libolm" }, [_]*std.Build.Step.Compile{ ours, libolm.library }) |name, library| {
         const module = b.createModule(.{
