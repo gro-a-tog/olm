@@ -16,7 +16,8 @@ pub const HmacSha256 = struct {
     pub const mac_length = 32;
     pub const key_length = mac_length;
 
-    /// Computes the MAC of `msg` under `key` into `out`.
+    /// Computes the MAC of `msg` under `key` into `out`, which may be
+    /// `key`, and overwrites the states after.
     pub fn create(out: *[mac_length]u8, msg: []const u8, key: []const u8) void {
         dispatch.hmacCreate(out, msg, key);
     }

@@ -82,9 +82,7 @@ pub fn advanceTo(ratchet: *Ratchet, index: u32) void {
         }
         // All but the last step touch R(j) alone.
         while (steps > 1) : (steps -= 1) {
-            var keyed: HmacSha256 = .init(&ratchet.data[j]);
-            defer keyed.deinit();
-            ratchet.data[j] = keyed.mac(&.{@intCast(j)});
+            HmacSha256.create(&ratchet.data[j], &.{@intCast(j)}, &ratchet.data[j]);
         }
         // The last also resets the parts after it.
         ratchet.rehash(j, j);
