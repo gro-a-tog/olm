@@ -7,12 +7,16 @@
 //! (`createInbound`). Both then encrypt and decrypt as the specification's
 //! `olm.md` says, and libolm and vodozemac do.
 //!
-//! The receiving side keeps up to `max_receiver_chains` chains and, for
-//! each, up to `max_skipped_message_keys` keys of messages that have not
-//! arrived, and refuses to skip more than `max_message_gap` messages at
-//! once. Those are vodozemac's bounds: libolm keeps the same 40 keys for
-//! all chains together, and computes each skipped key even when it will drop
-//! it. The pickle is libolm's, version 1.
+//! The receiving side keeps up to `max_receiver_chains` chains, refuses to
+//! skip more than `max_message_gap` messages at once, and keeps the keys of
+//! up to `max_skipped_message_keys` messages that have not arrived. The
+//! chains and the gap are vodozemac's bounds, and so is deriving only the
+//! skipped keys it will keep, where libolm derives each one. The skipped
+//! keys are libolm's bound, 40 for all chains together: vodozemac keeps 40
+//! for each chain in a list that grows on the heap, and a session here has
+//! a fixed size, so that the C API can place it in its caller's memory.
+//! Room for 200 keys made a session of 7796 bytes, where libolm's has 3352.
+//! The pickle is libolm's, version 1.
 //!
 //! A session has a fixed size and allocates nothing.
 
@@ -40,6 +44,9 @@ sender_chain: SenderChain,
 receiver_chain_count: u8,
 /// The newest first.
 receiver_chains: [max_receiver_chains]ReceiverChain,
+skipped_count: u8,
+/// Keys of messages skipped on any chain, the oldest first.
+skipped: [max_skipped_message_keys]SkippedKey,
 
 pub const max_receiver_chains = 5;
 pub const max_skipped_message_keys = 40;
@@ -95,29 +102,28 @@ pub const SenderChain = struct {
 pub const ReceiverChain = struct {
     ratchet_key: [32]u8,
     chain_key: ChainKey,
-    skipped_count: u8,
-    /// Keys of messages skipped on this chain, the oldest first.
-    skipped: [max_skipped_message_keys]MessageKey,
-
-    /// Keeps `key`, dropping the oldest when the store is full, as
-    /// vodozemac's `MessageKeyStore` does.
-    fn pushSkipped(chain: *ReceiverChain, key: MessageKey) void {
-        if (chain.skipped_count == max_skipped_message_keys) {
-            std.crypto.secureZero(u8, std.mem.asBytes(&chain.skipped[0]));
-            std.mem.copyForwards(MessageKey, chain.skipped[0 .. max_skipped_message_keys - 1], chain.skipped[1..]);
-            chain.skipped_count -= 1;
-        }
-        chain.skipped[chain.skipped_count] = key;
-        chain.skipped_count += 1;
-    }
-
-    fn removeSkipped(chain: *ReceiverChain, i: usize) void {
-        const keys = chain.skipped[0..chain.skipped_count];
-        std.mem.copyForwards(MessageKey, keys[i .. keys.len - 1], keys[i + 1 ..]);
-        std.crypto.secureZero(u8, std.mem.asBytes(&keys[keys.len - 1]));
-        chain.skipped_count -= 1;
-    }
 };
+
+pub const SkippedKey = struct {
+    message_key: MessageKey,
+    /// Where in `receiver_chains` the key's chain is.
+    chain: u8,
+};
+
+/// Keeps the key of a message skipped on the chain at `chain`, dropping
+/// the oldest key when the store is full, as libolm's list does.
+fn pushSkipped(session: *Session, key: MessageKey, chain: u8) void {
+    if (session.skipped_count == max_skipped_message_keys) session.removeSkipped(0);
+    session.skipped[session.skipped_count] = .{ .message_key = key, .chain = chain };
+    session.skipped_count += 1;
+}
+
+fn removeSkipped(session: *Session, i: usize) void {
+    const keys = session.skipped[0..session.skipped_count];
+    std.mem.copyForwards(SkippedKey, keys[i .. keys.len - 1], keys[i + 1 ..]);
+    std.crypto.secureZero(u8, std.mem.asBytes(&keys[keys.len - 1]));
+    session.skipped_count -= 1;
+}
 
 /// A session that has not been started, as `olm_session` makes one.
 pub const empty: Session = std.mem.zeroes(Session);
@@ -393,8 +399,8 @@ pub fn decrypt(session: *Session, message_type: MessageType, bytes: []const u8, 
     const sealed: Sealed = .{ .authenticated = m.authenticated, .mac = m.mac.?[0..cipher.mac_length], .ciphertext = ciphertext };
 
     const chains = session.receiver_chains[0..session.receiver_chain_count];
-    const n = for (chains) |*chain| {
-        if (std.mem.eql(u8, &chain.ratchet_key, ratchet_key)) break try decryptOnChain(chain, counter, sealed, out);
+    const n = for (chains, 0..) |*chain, i| {
+        if (std.mem.eql(u8, &chain.ratchet_key, ratchet_key)) break try session.decryptOnChain(@intCast(i), counter, sealed, out);
     } else try session.decryptOnNewChain(ratchet_key[0..32].*, counter, sealed, out);
     session.has_received_message = true;
     return out[0..n];
@@ -446,12 +452,13 @@ fn findAhead(chain_key: ChainKey, counter: u32) Found {
     return found;
 }
 
-fn decryptOnChain(chain: *ReceiverChain, counter: u32, sealed: Sealed, out: []u8) DecryptError!usize {
+fn decryptOnChain(session: *Session, position: u8, counter: u32, sealed: Sealed, out: []u8) DecryptError!usize {
+    const chain = &session.receiver_chains[position];
     if (counter < chain.chain_key.index) {
-        for (chain.skipped[0..chain.skipped_count], 0..) |*key, i| {
-            if (key.index != counter) continue;
-            const n = try sealed.open(&key.key, out);
-            chain.removeSkipped(i);
+        for (session.skipped[0..session.skipped_count], 0..) |*skipped, i| {
+            if (skipped.chain != position or skipped.message_key.index != counter) continue;
+            const n = try sealed.open(&skipped.message_key.key, out);
+            session.removeSkipped(i);
             return n;
         }
         return error.AuthenticationFailed;
@@ -461,7 +468,7 @@ fn decryptOnChain(chain: *ReceiverChain, counter: u32, sealed: Sealed, out: []u8
     defer found.deinit();
     const n = try sealed.open(&found.message_key.key, out);
     chain.chain_key = found.chain_key;
-    for (found.skipped[0..found.skipped_count]) |key| chain.pushSkipped(key);
+    for (found.skipped[0..found.skipped_count]) |key| session.pushSkipped(key, position);
     return n;
 }
 
@@ -480,16 +487,24 @@ fn decryptOnNewChain(session: *Session, their_ratchet_key: [32]u8, counter: u32,
     defer found.deinit();
     const n = try sealed.open(&found.message_key.key, out);
 
-    // The new chain goes first; the oldest goes when there are too many.
+    // The new chain goes first; the oldest goes, with its skipped keys,
+    // when there are too many.
     if (session.receiver_chain_count == max_receiver_chains) {
-        std.crypto.secureZero(u8, std.mem.asBytes(&session.receiver_chains[max_receiver_chains - 1]));
+        const oldest = max_receiver_chains - 1;
+        var i: usize = session.skipped_count;
+        while (i > 0) {
+            i -= 1;
+            if (session.skipped[i].chain == oldest) session.removeSkipped(i);
+        }
+        std.crypto.secureZero(u8, std.mem.asBytes(&session.receiver_chains[oldest]));
     } else {
         session.receiver_chain_count += 1;
     }
+    for (session.skipped[0..session.skipped_count]) |*skipped| skipped.chain += 1;
     const chains = session.receiver_chains[0..session.receiver_chain_count];
     std.mem.copyBackwards(ReceiverChain, chains[1..], chains[0 .. chains.len - 1]);
-    chains[0] = .{ .ratchet_key = their_ratchet_key, .chain_key = found.chain_key, .skipped_count = 0, .skipped = undefined };
-    for (found.skipped[0..found.skipped_count]) |key| chains[0].pushSkipped(key);
+    chains[0] = .{ .ratchet_key = their_ratchet_key, .chain_key = found.chain_key };
+    for (found.skipped[0..found.skipped_count]) |key| session.pushSkipped(key, 0);
     session.root_key = root_key;
     // The next message of ours starts a new chain with a new ratchet key.
     std.crypto.secureZero(u8, std.mem.asBytes(&session.sender_chain));
@@ -503,22 +518,15 @@ const pickle_version = 1;
 /// A version libolm briefly wrote, with a chain index after the ratchet.
 const pickle_version_with_chain_index = 0x80000001;
 
-fn skippedKeyCount(session: *const Session) usize {
-    var count: usize = 0;
-    for (session.receiver_chains[0..session.receiver_chain_count]) |*chain| count += chain.skipped_count;
-    return count;
-}
-
 pub fn rawPickleLength(session: *const Session) usize {
     return 4 + 1 + 3 * 32 + 32 +
         4 + @as(usize, @intFromBool(session.has_sender_chain)) * (64 + 32 + 4) +
         4 + @as(usize, session.receiver_chain_count) * (32 + 32 + 4) +
-        4 + session.skippedKeyCount() * (32 + 32 + 4);
+        4 + @as(usize, session.skipped_count) * (32 + 32 + 4);
 }
 
-/// Writes the raw pickle. The skipped keys go in libolm's single list, the
-/// newest first, each with its chain's ratchet key; libolm reads the first
-/// 40 of a longer list.
+/// Writes the raw pickle. The skipped keys go in libolm's list, the newest
+/// first, each with its chain's ratchet key.
 pub fn writePickle(session: *const Session, w: *pickling.Writer) void {
     w.writeU32(pickle_version);
     w.writeBool(session.has_received_message);
@@ -540,15 +548,14 @@ pub fn writePickle(session: *const Session, w: *pickling.Writer) void {
         w.writeBytes(&chain.chain_key.key);
         w.writeU32(chain.chain_key.index);
     }
-    w.writeU32(@intCast(session.skippedKeyCount()));
-    for (chains) |*chain| {
-        var i = chain.skipped_count;
-        while (i > 0) {
-            i -= 1;
-            w.writeBytes(&chain.ratchet_key);
-            w.writeBytes(&chain.skipped[i].key);
-            w.writeU32(chain.skipped[i].index);
-        }
+    w.writeU32(session.skipped_count);
+    var i: usize = session.skipped_count;
+    while (i > 0) {
+        i -= 1;
+        const skipped = &session.skipped[i];
+        w.writeBytes(&chains[skipped.chain].ratchet_key);
+        w.writeBytes(&skipped.message_key.key);
+        w.writeU32(skipped.message_key.index);
     }
 }
 
@@ -584,8 +591,6 @@ pub fn readPickle(r: *pickling.Reader) pickling.Error!Session {
         const chain: ReceiverChain = .{
             .ratchet_key = try r.readArray(32),
             .chain_key = .{ .key = try r.readArray(32), .index = try r.readU32() },
-            .skipped_count = 0,
-            .skipped = undefined,
         };
         if (session.receiver_chain_count < max_receiver_chains) session.receiver_chain_count += 1;
         session.receiver_chains[session.receiver_chain_count - 1] = chain;
@@ -595,20 +600,17 @@ pub fn readPickle(r: *pickling.Reader) pickling.Error!Session {
     while (count > 0 and !r.isAtEnd()) : (count -= 1) {
         const ratchet_key = try r.readArray(32);
         const key: MessageKey = .{ .key = try r.readArray(32), .index = try r.readU32() };
-        // A key goes to its chain. libolm uses a skipped key only through
-        // a chain it still has, so the key of a dropped chain is dropped.
-        for (chains) |*chain| {
-            if (!std.mem.eql(u8, &chain.ratchet_key, &ratchet_key)) continue;
-            // The list is newest first: a chain that is full has its
-            // newest keys already.
-            if (chain.skipped_count < max_skipped_message_keys) {
-                chain.skipped[chain.skipped_count] = key;
-                chain.skipped_count += 1;
-            }
-            break;
-        }
+        // libolm uses a skipped key only through a chain it still has, so
+        // the key of a dropped chain is dropped. The list is the newest
+        // first, and libolm keeps the first 40 of a longer one.
+        const position = for (chains, 0..) |*chain, i| {
+            if (std.mem.eql(u8, &chain.ratchet_key, &ratchet_key)) break i;
+        } else continue;
+        if (session.skipped_count == max_skipped_message_keys) continue;
+        session.skipped[session.skipped_count] = .{ .message_key = key, .chain = @intCast(position) };
+        session.skipped_count += 1;
     }
-    for (chains) |*chain| std.mem.reverse(MessageKey, chain.skipped[0..chain.skipped_count]);
+    std.mem.reverse(SkippedKey, session.skipped[0..session.skipped_count]);
     if (has_chain_index) _ = try r.readU32();
     return session;
 }
@@ -774,7 +776,7 @@ test "messages decrypt out of order, each once" {
     var bob = try createInbound(&pair.bob, null, sent[3].bytes());
     defer bob.deinit();
     for ([_]usize{ 3, 1, 4, 0, 2 }) |i| try expectReceived(&bob, &sent[i], texts[i]);
-    try testing.expectEqual(0, bob.receiver_chains[0].skipped_count);
+    try testing.expectEqual(0, bob.skipped_count);
     for (&sent) |*s| try expectRefused(&bob, s);
 }
 
@@ -796,7 +798,7 @@ test "a changed MAC is refused and leaves the session as it was" {
     try expectReceived(&bob, &first, "first");
 }
 
-test "a receiver keeps the last 40 skipped keys of a chain and skips at most 2000" {
+test "a receiver keeps the last 40 skipped keys and skips at most 2000" {
     var pair: Pair = try .init();
     defer pair.deinit();
     const alice = &pair.alice_session;
@@ -807,14 +809,14 @@ test "a receiver keeps the last 40 skipped keys of a chain and skips at most 200
 
     var sent: [50]Sent = undefined;
     for (&sent) |*s| s.* = try send(alice, "skipped", 0);
-    // Index 50 skips 1 to 49; vodozemac keeps 10 to 49.
+    // Index 50 skips 1 to 49; only 10 to 49 are derived and kept.
     try expectReceived(&bob, &sent[49], "skipped");
-    try testing.expectEqual(max_skipped_message_keys, bob.receiver_chains[0].skipped_count);
-    try testing.expectEqual(10, bob.receiver_chains[0].skipped[0].index);
+    try testing.expectEqual(max_skipped_message_keys, bob.skipped_count);
+    try testing.expectEqual(10, bob.skipped[0].message_key.index);
     try expectRefused(&bob, &sent[8]);
     try expectReceived(&bob, &sent[9], "skipped");
     try expectReceived(&bob, &sent[48], "skipped");
-    try testing.expectEqual(max_skipped_message_keys - 2, bob.receiver_chains[0].skipped_count);
+    try testing.expectEqual(max_skipped_message_keys - 2, bob.skipped_count);
 
     // Bob's chain is at 51: 2051 is the furthest he will go.
     for (51..2051) |_| _ = try send(alice, "lost", 0);
@@ -822,6 +824,33 @@ test "a receiver keeps the last 40 skipped keys of a chain and skips at most 200
     const too_far = try send(alice, "2052", 0);
     try expectRefused(&bob, &too_far);
     try expectReceived(&bob, &too_far_back, "2051");
+}
+
+test "chains share forty skipped keys, and the oldest go first" {
+    var pair: Pair = try .init();
+    defer pair.deinit();
+    const alice = &pair.alice_session;
+    const first = try send(alice, "first", 0);
+    var bob = try createInbound(&pair.bob, null, first.bytes());
+    defer bob.deinit();
+    try expectReceived(&bob, &first, "first");
+
+    // 29 keys skipped on Alice's first chain, 1 to 29.
+    var first_chain: [30]Sent = undefined;
+    for (&first_chain) |*m| m.* = try send(alice, "one", 0);
+    try expectReceived(&bob, &first_chain[29], "one");
+    const reply = try send(&bob, "reply", 5);
+    try expectReceived(alice, &reply, "reply");
+    // 20 more on her second, 0 to 19, push out the oldest nine.
+    var second_chain: [21]Sent = undefined;
+    for (&second_chain) |*m| m.* = try send(alice, "two", 6);
+    try expectReceived(&bob, &second_chain[20], "two");
+    try testing.expectEqual(max_skipped_message_keys, bob.skipped_count);
+
+    try expectRefused(&bob, &first_chain[8]);
+    try expectReceived(&bob, &first_chain[9], "one");
+    try expectReceived(&bob, &second_chain[0], "two");
+    try expectReceived(&bob, &first_chain[28], "one");
 }
 
 test "a receiver keeps five chains and forgets the oldest" {
