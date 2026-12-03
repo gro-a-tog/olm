@@ -35,11 +35,15 @@ const x86_64_v3 = if (is_x86_64) @import("kernel_x86_64_v3") else portable;
 const x86_64_v3_sha = if (is_x86_64) @import("kernel_x86_64_v3_sha") else portable;
 
 /// The builds, each needing more of the processor than the one before.
-const Level = enum(u8) {
-    target = 1,
-    x86_64_v2_aes = 2,
-    x86_64_v3 = 3,
-    x86_64_v3_sha = 4,
+/// With four of them, each call's switch on the level is a jump through a
+/// table, so the levels count from 0 and fill a word: the table is then
+/// indexed by the level as it was loaded, with no subtraction and no
+/// widening, and a call costs no more than it did with three levels.
+const Level = enum(usize) {
+    target = 0,
+    x86_64_v2_aes = 1,
+    x86_64_v3 = 2,
+    x86_64_v3_sha = 3,
 };
 
 /// The features of x86-64-v2 that code generation may use, beyond the
@@ -77,16 +81,20 @@ fn Kernel(comptime wanted: Level) type {
     };
 }
 
-/// 0 until the processor has been asked, then its `Level`. Threads that
-/// ask at once write the same answer.
-var detected: std.atomic.Value(u8) = .init(0);
+/// `unknown` until the processor has been asked, then its `Level`.
+/// Threads that ask at once write the same answer.
+var detected: std.atomic.Value(usize) = .init(unknown);
+
+/// What `detected` holds before the processor has been asked, which no
+/// `Level` is.
+const unknown = std.math.maxInt(usize);
 
 /// The level the calls take. Inline, so that a target with every level
 /// already compiles no detection and calls only its own build.
 inline fn level() Level {
     if (target_level == .x86_64_v3_sha) return .x86_64_v3_sha;
     const known = detected.load(.monotonic);
-    if (known != 0) return @fromBackingInt(known);
+    if (known != unknown) return @fromBackingInt(known);
     return detect();
 }
 
