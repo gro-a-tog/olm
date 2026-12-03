@@ -5,13 +5,15 @@
 //! seed and expands it at each signature. libolm keeps, and pickles, the
 //! expansion itself: the clamped scalar and the nonce prefix, each 32 bytes.
 //! A pickle from libolm holds no seed, so this type keeps the expansion and
-//! signs from it with std's curve and scalar arithmetic, in the steps std's
-//! private `Signer` takes. Verification is std's, strict as vodozemac's is.
+//! signs from it with std's scalar arithmetic, in the steps std's private
+//! `Signer` takes, and multiplies the base point with `base_point`'s table.
+//! Verification is std's, strict as vodozemac's is.
 
 const std = @import("std");
 const Sha512 = std.crypto.hash.sha2.Sha512;
 const Ed25519 = std.crypto.sign.Ed25519;
 const Curve = Ed25519.Curve;
+const base_point = @import("base_point.zig");
 
 pub const public_length = 32;
 pub const secret_length = 64;
@@ -52,9 +54,7 @@ pub const KeyPair = struct {
         var nonce = Curve.scalar.reduce64(nonce64);
         defer std.crypto.secureZero(u8, &nonce);
 
-        // The nonce is zero with probability 2^-252, and the product is the
-        // identity only then.
-        const r = (Curve.basePoint.mul(nonce) catch unreachable).toBytes();
+        const r = base_point.mul(nonce).toBytes();
 
         h = Sha512.init(.{});
         h.update(&r);
@@ -76,9 +76,7 @@ pub const KeyPair = struct {
 
 /// The public key of a clamped scalar.
 fn publicKey(scalar: [32]u8) [public_length]u8 {
-    // A clamped scalar is a multiple of 8 below 2^255 and never zero modulo
-    // the group order, so the product is never the identity.
-    return (Curve.basePoint.mul(scalar) catch unreachable).toBytes();
+    return base_point.mul(scalar).toBytes();
 }
 
 pub const VerifyError = error{SignatureVerificationFailed};

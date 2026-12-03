@@ -19,7 +19,7 @@
 //! left out.
 
 const std = @import("std");
-const X25519 = std.crypto.dh.X25519;
+const x25519 = @import("crypto/x25519.zig");
 const olm = @import("root.zig");
 const Account = olm.Account;
 const Session = olm.Session;
@@ -253,7 +253,7 @@ export fn olm_create_account(account: *OlmAccount, random: ?[*]u8, random_length
     defer std.crypto.secureZero(u8, seed);
     if (seed.len < Account.seed_length) return fail(account, .not_enough_random);
     account.value.ed25519_key = .generateDeterministic(seed[0..ed25519.seed_length].*);
-    account.value.curve25519_key = .generateDeterministic(seed[ed25519.seed_length..][0..X25519.secret_length].*);
+    account.value.curve25519_key = x25519.generateDeterministic(seed[ed25519.seed_length..][0..x25519.secret_length].*);
     return 0;
 }
 

@@ -51,5 +51,6 @@ test {
     _ = pickle;
     _ = ed25519;
     _ = aes_cbc;
+    _ = @import("crypto/x25519.zig");
     _ = @import("crypto/hmac.zig");
 }

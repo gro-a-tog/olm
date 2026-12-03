@@ -21,7 +21,7 @@
 //! A session has a fixed size and allocates nothing.
 
 const std = @import("std");
-const X25519 = std.crypto.dh.X25519;
+const x25519 = @import("crypto/x25519.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Account = @import("Account.zig");
 const cipher = @import("cipher.zig");
@@ -54,9 +54,9 @@ pub const max_message_gap = 2000;
 
 /// The random bytes `createOutbound` takes: the base key's secret, then
 /// the first ratchet key's.
-pub const outbound_seed_length = 2 * X25519.secret_length;
+pub const outbound_seed_length = 2 * x25519.secret_length;
 /// The random bytes `encrypt` takes when it must start a new chain.
-pub const ratchet_seed_length = X25519.secret_length;
+pub const ratchet_seed_length = x25519.secret_length;
 
 const root_info = "OLM_ROOT";
 const ratchet_info = "OLM_RATCHET";
@@ -95,7 +95,7 @@ pub const MessageKey = struct {
 };
 
 pub const SenderChain = struct {
-    ratchet_key: X25519.KeyPair,
+    ratchet_key: x25519.KeyPair,
     chain_key: ChainKey,
 };
 
@@ -146,15 +146,15 @@ pub fn createOutboundDeterministic(
     their_one_time_key: [32]u8,
     seed: [outbound_seed_length]u8,
 ) CreateError!Session {
-    var base_key: X25519.KeyPair = .generateDeterministic(seed[0..32].*);
+    var base_key = x25519.generateDeterministic(seed[0..32].*);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&base_key));
-    const ratchet_key: X25519.KeyPair = .generateDeterministic(seed[32..64].*);
+    const ratchet_key = x25519.generateDeterministic(seed[32..64].*);
 
     var secret: [96]u8 = undefined;
     defer std.crypto.secureZero(u8, &secret);
-    secret[0..32].* = try X25519.scalarmult(account.curve25519_key.secret_key, their_one_time_key);
-    secret[32..64].* = try X25519.scalarmult(base_key.secret_key, their_identity_key);
-    secret[64..96].* = try X25519.scalarmult(base_key.secret_key, their_one_time_key);
+    secret[0..32].* = try x25519.scalarmult(account.curve25519_key.secret_key, their_one_time_key);
+    secret[32..64].* = try x25519.scalarmult(base_key.secret_key, their_identity_key);
+    secret[64..96].* = try x25519.scalarmult(base_key.secret_key, their_one_time_key);
 
     var session: Session = .empty;
     session.alice_identity_key = account.curve25519_key.public_key;
@@ -217,9 +217,9 @@ pub fn createInbound(
 
     var secret: [96]u8 = undefined;
     defer std.crypto.secureZero(u8, &secret);
-    secret[0..32].* = try X25519.scalarmult(our_one_time_key.key_pair.secret_key, alice_identity_key);
-    secret[32..64].* = try X25519.scalarmult(account.curve25519_key.secret_key, alice_base_key);
-    secret[64..96].* = try X25519.scalarmult(our_one_time_key.key_pair.secret_key, alice_base_key);
+    secret[0..32].* = try x25519.scalarmult(our_one_time_key.key_pair.secret_key, alice_identity_key);
+    secret[32..64].* = try x25519.scalarmult(account.curve25519_key.secret_key, alice_base_key);
+    secret[64..96].* = try x25519.scalarmult(our_one_time_key.key_pair.secret_key, alice_base_key);
 
     var session: Session = .empty;
     session.alice_identity_key = alice_identity_key;
@@ -311,7 +311,7 @@ pub fn encryptDeterministic(
     const length = session.encryptedLength(plaintext.len);
     if (out.len < length) return error.NoSpaceLeft;
     if (!session.has_sender_chain) {
-        const ratchet_key: X25519.KeyPair = .generateDeterministic(seed);
+        const ratchet_key = x25519.generateDeterministic(seed);
         var chain_key: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &chain_key);
         try advanceRoot(&session.root_key, ratchet_key.secret_key, session.receiver_chains[0].ratchet_key, &chain_key);
@@ -348,7 +348,7 @@ pub fn encrypt(session: *Session, io: std.Io, plaintext: []const u8, out: []u8) 
 /// Hellman exchange of ratchet keys, the specification's "advancing the
 /// root key".
 fn advanceRoot(root_key: *[32]u8, our_secret: [32]u8, their_public: [32]u8, chain_key: *[32]u8) CreateError!void {
-    var shared = try X25519.scalarmult(our_secret, their_public);
+    var shared = try x25519.scalarmult(our_secret, their_public);
     defer std.crypto.secureZero(u8, &shared);
     var derived: [64]u8 = undefined;
     defer std.crypto.secureZero(u8, &derived);
@@ -763,7 +763,7 @@ test "each reply moves the sender to a new ratchet key" {
     const first_key = message.Message.decode(message.PreKeyMessage.decode(first.bytes()).message.?, cipher.mac_length).ratchet_key.?;
     const third_key = message.Message.decode(third.bytes(), cipher.mac_length).ratchet_key.?;
     try testing.expect(!std.mem.eql(u8, first_key, third_key));
-    try testing.expectEqualSlices(u8, &X25519.KeyPair.generateDeterministic(@splat(6)).public_key, third_key);
+    try testing.expectEqualSlices(u8, &std.crypto.dh.X25519.KeyPair.generateDeterministic(@splat(6)).public_key, third_key);
     try testing.expectEqual(2, bob.receiver_chain_count);
 }
 

@@ -11,7 +11,7 @@
 //! place one in memory its caller provides, as libolm's does.
 
 const std = @import("std");
-const X25519 = std.crypto.dh.X25519;
+const x25519 = @import("crypto/x25519.zig");
 const ed25519 = @import("crypto/ed25519.zig");
 const base64 = @import("base64.zig");
 const pickling = @import("pickle.zig");
@@ -19,7 +19,7 @@ const pickling = @import("pickle.zig");
 const Account = @This();
 
 ed25519_key: ed25519.KeyPair,
-curve25519_key: X25519.KeyPair,
+curve25519_key: x25519.KeyPair,
 /// The one-time keys, the newest first, as libolm orders them.
 one_time_keys: [max_one_time_keys]OneTimeKey,
 one_time_key_count: u8,
@@ -35,21 +35,21 @@ pub const max_one_time_keys = 100;
 
 /// The random bytes an account is made from: an Ed25519 seed, then a
 /// Curve25519 secret.
-pub const seed_length = ed25519.seed_length + X25519.secret_length;
+pub const seed_length = ed25519.seed_length + x25519.secret_length;
 
 /// The random bytes each one-time or fallback key is made from.
-pub const key_seed_length = X25519.secret_length;
+pub const key_seed_length = x25519.secret_length;
 
 pub const OneTimeKey = struct {
     id: u32,
     is_published: bool,
-    key_pair: X25519.KeyPair,
+    key_pair: x25519.KeyPair,
 };
 
 /// A one-time key's public half and the ID it is published under.
 pub const PublicOneTimeKey = struct {
     id: u32,
-    public_key: [X25519.public_length]u8,
+    public_key: [x25519.public_length]u8,
 
     /// The key's ID as the server sees it: its four bytes big-endian, in
     /// base64.
@@ -62,7 +62,7 @@ pub const key_id_length = base64.encodedLength(4);
 
 /// The public keys of the account's identity.
 pub const IdentityKeys = struct {
-    curve25519: [X25519.public_length]u8,
+    curve25519: [x25519.public_length]u8,
     ed25519: [ed25519.public_length]u8,
 };
 
@@ -74,7 +74,7 @@ pub const empty: Account = std.mem.zeroes(Account);
 pub fn generateDeterministic(seed: [seed_length]u8) Account {
     var account: Account = .empty;
     account.ed25519_key = .generateDeterministic(seed[0..ed25519.seed_length].*);
-    account.curve25519_key = .generateDeterministic(seed[ed25519.seed_length..].*);
+    account.curve25519_key = x25519.generateDeterministic(seed[ed25519.seed_length..].*);
     return account;
 }
 
@@ -125,7 +125,7 @@ pub fn generateOneTimeKeysDeterministic(account: *Account, seeds: []const [key_s
         account.insertOneTimeKey(.{
             .id = account.next_one_time_key_id,
             .is_published = false,
-            .key_pair = .generateDeterministic(seed),
+            .key_pair = x25519.generateDeterministic(seed),
         });
     }
 }
@@ -210,7 +210,7 @@ pub fn generateFallbackKeyDeterministic(account: *Account, seed: [key_seed_lengt
     account.fallback_key = .{
         .id = account.next_one_time_key_id,
         .is_published = false,
-        .key_pair = .generateDeterministic(seed),
+        .key_pair = x25519.generateDeterministic(seed),
     };
 }
 
@@ -257,7 +257,7 @@ pub fn forgetOldFallbackKey(account: *Account) void {
 }
 
 /// The one-time or fallback key whose public half is `public_key`.
-pub fn findOneTimeKey(account: *const Account, public_key: [X25519.public_length]u8) ?*const OneTimeKey {
+pub fn findOneTimeKey(account: *const Account, public_key: [x25519.public_length]u8) ?*const OneTimeKey {
     for (account.one_time_keys[0..account.one_time_key_count]) |*key| {
         if (std.mem.eql(u8, &key.key_pair.public_key, &public_key)) return key;
     }
@@ -271,7 +271,7 @@ pub fn findOneTimeKey(account: *const Account, public_key: [X25519.public_length
 /// Removes the one-time key whose public half is `public_key`, once a
 /// session has used it, and returns its ID. A fallback key stays, but its
 /// ID is returned. Returns null when no key matches.
-pub fn removeOneTimeKey(account: *Account, public_key: [X25519.public_length]u8) ?u32 {
+pub fn removeOneTimeKey(account: *Account, public_key: [x25519.public_length]u8) ?u32 {
     const keys = account.one_time_keys[0..account.one_time_key_count];
     for (keys, 0..) |*key, i| {
         if (std.mem.eql(u8, &key.key_pair.public_key, &public_key)) {
