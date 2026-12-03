@@ -5,14 +5,16 @@
 //! and on x86-64 twice more, each from a copy of its sources: for
 //! x86-64-v3 with AES-NI, as `kernel_x86_64_v3`, the AVX2, BMI2, FMA,
 //! MOVBE and AES of every Haswell and Zen, which the kernel's vectors,
-//! 64-bit products and std's AES use; and for that with the SHA
-//! extensions, as `kernel_x86_64_v3_sha`, which Zen and Intel's cores from
-//! Ice Lake have and std's SHA-256 uses. One library then runs on every
-//! x86-64 and takes the fastest code the processor can run. Which one is
-//! decided once, from CPUID, read as std's detection of the native
-//! processor reads it (std/zig/system/x86.zig, whose functions are private
-//! and need an `io` that these calls have not), and kept. A build that is
-//! never faster than the target's is never called: a target with
+//! 64-bit products and AES (`kernel/aes.zig`) use; and for that with the
+//! SHA extensions, as `kernel_x86_64_v3_sha`, which Zen and Intel's cores
+//! from Ice Lake have and the kernel's SHA-256 (`kernel/sha256.zig`) uses.
+//! std's own AES and SHA-256 follow the program's root module, so the
+//! kernel holds copies of them that follow its build. One library then
+//! runs on every x86-64 and takes the fastest code the processor can run.
+//! Which one is decided once, from CPUID, read as std's detection of the
+//! native processor reads it (std/zig/system/x86.zig, whose functions are
+//! private and need an `io` that these calls have not), and kept. A build
+//! that is never faster than the target's is never called: a target with
 //! x86-64-v3, AES and SHA, as `-Dcpu=native` gives on such a processor,
 //! decides nothing at run time. On other architectures the target's build
 //! is all there is.
