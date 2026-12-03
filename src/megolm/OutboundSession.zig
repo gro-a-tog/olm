@@ -1,0 +1,152 @@
+//! The sending side of a Megolm session: the ratchet that keys each message
+//! and the Ed25519 key that signs them. Its public key is the session's ID.
+//!
+//! The session key that the sender shares over Olm is the ratchet at its
+//! current index and the public key, signed. The pickle is libolm's,
+//! version 1.
+
+const std = @import("std");
+const Ratchet = @import("Ratchet.zig");
+const ed25519 = @import("../crypto/ed25519.zig");
+const cipher = @import("../cipher.zig");
+const message = @import("../message.zig");
+const pickling = @import("../pickle.zig");
+
+const OutboundSession = @This();
+
+ratchet: Ratchet,
+signing_key: ed25519.KeyPair,
+
+/// The random bytes a session is made from: the ratchet, then the seed of
+/// the signing key.
+pub const seed_length = Ratchet.length + ed25519.seed_length;
+
+/// The version byte of a session key.
+pub const session_key_version = 2;
+/// The length of a session key before base64.
+pub const session_key_length = 1 + 4 + Ratchet.length + ed25519.public_length + ed25519.signature_length;
+
+/// A session that has not been started, as `olm_outbound_group_session`
+/// makes one.
+pub const empty: OutboundSession = std.mem.zeroes(OutboundSession);
+
+pub fn generateDeterministic(seed: [seed_length]u8) OutboundSession {
+    return .{
+        .ratchet = .init(seed[0..Ratchet.length], 0),
+        .signing_key = .generateDeterministic(seed[Ratchet.length..].*),
+    };
+}
+
+pub fn generate(io: std.Io) OutboundSession {
+    var seed: [seed_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
+    io.random(&seed);
+    return generateDeterministic(seed);
+}
+
+pub fn deinit(session: *OutboundSession) void {
+    std.crypto.secureZero(u8, std.mem.asBytes(session));
+}
+
+/// The session's ID: its signing key's public half.
+pub fn id(session: *const OutboundSession) [ed25519.public_length]u8 {
+    return session.signing_key.public_key;
+}
+
+/// The index the next message will have.
+pub fn messageIndex(session: *const OutboundSession) u32 {
+    return session.ratchet.counter;
+}
+
+/// The key that lets others decrypt from the next message on: the
+/// version, the index big-endian, the ratchet and the public key, signed.
+pub fn sessionKey(session: *const OutboundSession) [session_key_length]u8 {
+    var key: [session_key_length]u8 = undefined;
+    const signed = key[0 .. session_key_length - ed25519.signature_length];
+    signed[0] = session_key_version;
+    std.mem.writeInt(u32, signed[1..5], session.ratchet.counter, .big);
+    signed[5..][0..Ratchet.length].* = session.ratchet.bytes().*;
+    signed[5 + Ratchet.length ..][0..ed25519.public_length].* = session.signing_key.public_key;
+    key[signed.len..].* = session.signing_key.sign(signed);
+    return key;
+}
+
+/// The length of the message, before base64, of a plaintext of
+/// `plaintext_length` bytes.
+pub fn encryptedLength(session: *const OutboundSession, plaintext_length: usize) usize {
+    return message.GroupMessage.encodedLength(
+        session.ratchet.counter,
+        cipher.ciphertextLength(plaintext_length),
+        cipher.mac_length,
+        ed25519.signature_length,
+    );
+}
+
+/// Encrypts `plaintext` into `out`, which holds `encryptedLength` bytes,
+/// signs the message, advances the ratchet and returns the message.
+pub fn encrypt(session: *OutboundSession, plaintext: []const u8, out: []u8) error{NoSpaceLeft}![]u8 {
+    const length = session.encryptedLength(plaintext.len);
+    if (out.len < length) return error.NoSpaceLeft;
+    const ciphertext_length = cipher.ciphertextLength(plaintext.len);
+    const ciphertext = message.GroupMessage.encode(out, session.ratchet.counter, ciphertext_length);
+    var keys: cipher.Keys = .derive(session.ratchet.bytes(), cipher.info.megolm);
+    defer keys.deinit();
+    keys.encrypt(ciphertext, plaintext);
+    const macced_length = length - ed25519.signature_length;
+    const authenticated = out[0 .. macced_length - cipher.mac_length];
+    out[authenticated.len..][0..cipher.mac_length].* = keys.authenticate(authenticated);
+    session.ratchet.advance();
+    out[macced_length..][0..ed25519.signature_length].* = session.signing_key.sign(out[0..macced_length]);
+    return out[0..length];
+}
+
+// Pickling, in libolm's format.
+
+const pickle_version = 1;
+
+pub const raw_pickle_length = 4 + Ratchet.length + 4 + ed25519.public_length + ed25519.secret_length;
+
+pub fn writePickle(session: *const OutboundSession, w: *pickling.Writer) void {
+    w.writeU32(pickle_version);
+    w.writeBytes(session.ratchet.bytes());
+    w.writeU32(session.ratchet.counter);
+    w.writeBytes(&session.signing_key.public_key);
+    w.writeBytes(&session.signing_key.secret_key);
+}
+
+pub fn readPickle(r: *pickling.Reader) pickling.Error!OutboundSession {
+    var session: OutboundSession = .empty;
+    errdefer session.deinit();
+    if (try r.readU32() != pickle_version) return error.UnknownPickleVersion;
+    session.ratchet = .init(&try r.readArray(Ratchet.length), try r.readU32());
+    session.signing_key.public_key = try r.readArray(ed25519.public_length);
+    session.signing_key.secret_key = try r.readArray(ed25519.secret_length);
+    return session;
+}
+
+pub const pickled_length = pickling.encodedLength(raw_pickle_length);
+
+pub fn pickle(session: *const OutboundSession, key: []const u8, out: []u8) error{NoSpaceLeft}![]u8 {
+    if (out.len < pickled_length) return error.NoSpaceLeft;
+    var w: pickling.Writer = .fixed(out[pickling.rawOffset(raw_pickle_length)..][0..raw_pickle_length]);
+    session.writePickle(&w);
+    return pickling.seal(key, out, raw_pickle_length);
+}
+
+pub const UnpickleError = pickling.Error || pickling.DecryptError;
+
+/// Reads a session from a pickle encrypted under `key`, decrypting
+/// `pickled` in place.
+pub fn unpickle(key: []const u8, pickled: []u8) UnpickleError!OutboundSession {
+    return unpickleMode(key, pickled, .strict);
+}
+
+pub fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!OutboundSession {
+    const raw = try pickling.open(key, pickled, mode);
+    defer std.crypto.secureZero(u8, raw);
+    var r: pickling.Reader = .fixed(raw);
+    var session = try readPickle(&r);
+    errdefer session.deinit();
+    try r.finish();
+    return session;
+}

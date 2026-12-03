@@ -1,22 +1,23 @@
 //! Olm and Megolm, Matrix's end-to-end encryption, on `std.crypto`.
 //!
-//! This holds the primitives the protocols are built from that std lacks
-//! in the form libolm uses: HMAC and HKDF over SHA-256 that keep their keyed
-//! state, AES-256-CBC with PKCS#7, Ed25519 with libolm's expanded secret
-//! keys, and base64 without padding, strict and as lax as libolm's. On
-//! them sit the formats both protocols share: the cipher that keys AES and
-//! the MAC from one secret, the messages, and the encrypted pickles.
+//! `Account` holds a device's identity and one-time keys, `Session` is an
+//! Olm session between two devices, and `megolm` has the group sessions of
+//! a room. Each has a fixed size and allocates nothing: messages go into
+//! buffers the caller provides, and each operation that needs random bytes
+//! takes an `std.Io` or, in its `Deterministic` form, the bytes.
 //!
-//! `Account` holds a device's identity and one-time keys, and `Session` is
-//! an Olm session between two devices. Each has a fixed size and allocates
-//! nothing: messages go into buffers the caller provides, and each
-//! operation that needs random bytes takes an `std.Io` or, in its
-//! `Deterministic` form, the bytes.
+//! Beneath them are the primitives std lacks in the form libolm uses (HMAC
+//! and HKDF over SHA-256 that keep their keyed state, AES-256-CBC with
+//! PKCS#7, Ed25519 with libolm's expanded secret keys, and unpadded base64,
+//! strict and as lax as libolm's) and the formats both protocols share: the
+//! cipher, the messages and the encrypted pickles, byte for byte as the
+//! specification and libolm have them.
 
 const std = @import("std");
 
 pub const Account = @import("Account.zig");
 pub const Session = @import("Session.zig");
+pub const megolm = @import("megolm.zig");
 pub const base64 = @import("base64.zig");
 pub const cipher = @import("cipher.zig");
 pub const message = @import("message.zig");
@@ -43,6 +44,7 @@ pub const verifyEd25519 = ed25519.verify;
 test {
     _ = Account;
     _ = Session;
+    _ = megolm;
     _ = base64;
     _ = cipher;
     _ = message;
