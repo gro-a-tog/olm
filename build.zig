@@ -16,11 +16,13 @@ pub fn build(b: *std.Build) void {
     });
 
     // libolm's C API, as a shared and a static library with its headers
-    // and a pkg-config file.
+    // and a pkg-config file. C programs call it, so it runs on their libc:
+    // without it, std would expect the start-up code of a Zig program.
     const c_api = b.createModule(.{
         .root_source_file = b.path("src/c.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
         .pic = true,
     });
     const shared = b.addLibrary(.{
@@ -62,6 +64,7 @@ pub fn build(b: *std.Build) void {
     if (b.isRoot()) {
         addLibolmTests(b, target, optimize, shared);
         addLibolmInterop(b, target, optimize, olm);
+        addVodozemacInterop(b, static);
     }
 
     const test_step = b.step("test", "Run the tests");
@@ -127,6 +130,23 @@ fn addLibolmInterop(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     module.linkLibrary(libolm.library);
     const tests = b.addTest(.{ .name = "interop-libolm", .root_module = module });
     const run = b.addRunArtifact(tests);
+    run.has_side_effects = true;
+    step.dependOn(&run.step);
+}
+
+/// Tests that messages, keys and pickles cross between this library's C API
+/// and vodozemac each way, and match byte for byte where both hold the same
+/// state. Cargo builds vodozemac in its own harness and target directory.
+fn addVodozemacInterop(b: *std.Build, static: *std.Build.Step.Compile) void {
+    const step = b.step("interop-vodozemac", "Check that this library and vodozemac 0.12.0 read what each other writes");
+    // Cargo takes the library's path from the environment, which a run step
+    // cannot fill from a lazy path, so a shell passes it on, made absolute
+    // since the linker runs in another directory.
+    const script = "OLM_STATIC_LIB=\"$(realpath \"$1\")\" exec cargo run --quiet --release --locked " ++
+        "--features interop --manifest-path \"$2\" --bin interop";
+    const run = b.addSystemCommand(&.{ "sh", "-c", script, "sh" });
+    run.addArtifactArg(static);
+    run.addFileArg(b.path("bench/vodozemac/Cargo.toml"));
     run.has_side_effects = true;
     step.dependOn(&run.step);
 }

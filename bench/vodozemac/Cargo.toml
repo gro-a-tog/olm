@@ -1,0 +1,24 @@
+# vodozemac, the Rust implementation of Olm and Megolm, built only to test
+# interoperation with this library and to measure against it. Nothing in
+# it ships or links into the library.
+[package]
+name = "vodozemac-harness"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+vodozemac = "=0.12.0"
+
+[features]
+# Links this library's static C library into the interop binary.
+interop = []
+
+[[bin]]
+name = "interop"
+required-features = ["interop"]
+
+[profile.release]
+# vodozemac at its fastest: one unit, whole-program optimization.
+codegen-units = 1
+lto = "fat"
