@@ -26,7 +26,10 @@ pub const part_length = 32;
 pub const length = part_count * part_length;
 
 pub fn init(data: *const [length]u8, counter: u32) Ratchet {
-    return .{ .data = @bitCast(data.*), .counter = counter };
+    // A copy through a pointer, as `std.mem.bytesToValue` makes one: a
+    // `@bitCast` of the array compiles to a shift for each byte, which cost
+    // nineteen thousand instructions where a copy costs a dozen.
+    return .{ .data = std.mem.bytesToValue([part_count][part_length]u8, data), .counter = counter };
 }
 
 pub fn deinit(ratchet: *Ratchet) void {
