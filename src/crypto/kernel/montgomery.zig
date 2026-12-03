@@ -1,0 +1,119 @@
+//! X25519's scalar multiplication (RFC 7748), the Montgomery ladder of
+//! std's `Curve25519` (std/crypto/25519/curve25519.zig) on `field.zig`'s
+//! arithmetic, where it costs half as many instructions.
+//!
+//! The ladder takes the same steps and swaps for every scalar, and swaps
+//! with masks, so neither the secret's bits nor the point steer a branch
+//! or an address.
+
+const std = @import("std");
+const Fe = @import("field.zig").Fe;
+const edwards = @import("edwards.zig");
+const IdentityElementError = std.crypto.errors.IdentityElementError;
+
+/// Multiplies the point whose u coordinate `public_key` encodes by the
+/// clamped `secret_key`, as std's `X25519.scalarmult` does, top bit of
+/// the point ignored and all.
+pub fn scalarmult(secret_key: [32]u8, public_key: [32]u8) IdentityElementError![32]u8 {
+    var s = secret_key;
+    defer std.crypto.secureZero(u8, &s);
+    std.crypto.ecc.Curve25519.scalar.clamp(&s);
+    return ladder(Fe.fromBytes(public_key), s, 255);
+}
+
+fn ladder(x1: Fe, s: [32]u8, comptime bits: usize) IdentityElementError![32]u8 {
+    var x2 = Fe.one;
+    var z2 = Fe.zero;
+    var x3 = x1;
+    var z3 = Fe.one;
+    var swap: u8 = 0;
+    var pos: usize = bits - 1;
+    while (true) : (pos -= 1) {
+        const bit = (s[pos >> 3] >> @as(u3, @truncate(pos))) & 1;
+        swap ^= bit;
+        Fe.cSwap2(&x2, &x3, &z2, &z3, swap);
+        swap = bit;
+        const a = x2.add(z2);
+        const b = x2.sub(z2);
+        const aa = a.sq();
+        const bb = b.sq();
+        x2 = aa.mul(bb);
+        const e = aa.sub(bb);
+        const da = x3.sub(z3).mul(a);
+        const cb = x3.add(z3).mul(b);
+        x3 = da.add(cb).sq();
+        z3 = x1.mul(da.sub(cb).sq());
+        z2 = e.mul(bb.add(e.mul32(121666)));
+        if (pos == 0) break;
+    }
+    Fe.cSwap2(&x2, &x3, &z2, &z3, swap);
+    const x = x2.mul(z2.invert());
+    if (x.isZero()) return error.IdentityElement;
+    return x.toBytes();
+}
+
+/// The X25519 public key of `secret_key`, as std's
+/// `X25519.recoverPublicKey` makes it, by way of Edwards25519: the clamped
+/// scalar times B from `edwards.mulBase`'s table, mapped to its Montgomery
+/// u = (1 + y) / (1 − y).
+pub fn recoverPublicKey(secret_key: [32]u8) [32]u8 {
+    var s = secret_key;
+    defer std.crypto.secureZero(u8, &s);
+    std.crypto.ecc.Curve25519.scalar.clamp(&s);
+    const p = edwards.mulBase(s);
+    // A clamped scalar is never zero modulo the order, so y is never one.
+    return p.z.add(p.y).mul(p.z.sub(p.y).invert()).toBytes();
+}
+
+const testing = std.testing;
+const X25519 = std.crypto.dh.X25519;
+
+test "scalarmult gives std's shared secrets, for keys off the curve too" {
+    var prng: std.Random.DefaultPrng = .init(0x7748);
+    const random = prng.random();
+    for (0..48) |round| {
+        var secret: [32]u8 = undefined;
+        var public: [32]u8 = undefined;
+        random.bytes(&secret);
+        random.bytes(&public);
+        // A u of p or more, and a set top bit, now and then.
+        if (round % 8 == 1) public[31] |= 0x80;
+        if (round % 8 == 2) public = @splat(0xff);
+        const theirs = X25519.scalarmult(secret, public);
+        const ours = scalarmult(secret, public);
+        if (theirs) |shared| {
+            try testing.expectEqualSlices(u8, &shared, &(try ours));
+        } else |err| {
+            try testing.expectError(err, ours);
+        }
+    }
+    // A point of small order gives the identity: u = 0 and u = 1.
+    var zero: [32]u8 = @splat(0);
+    try testing.expectError(error.IdentityElement, scalarmult(@splat(0x42), zero));
+    zero[0] = 1;
+    try testing.expectError(error.IdentityElement, scalarmult(@splat(0x42), zero));
+}
+
+test "RFC 7748, section 6.1: both shared secrets" {
+    var alice_secret: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&alice_secret, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    var bob_secret: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&bob_secret, "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    var alice_public: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&alice_public, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    var shared: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&shared, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+    try testing.expectEqualSlices(u8, &alice_public, &recoverPublicKey(alice_secret));
+    try testing.expectEqualSlices(u8, &shared, &try scalarmult(alice_secret, recoverPublicKey(bob_secret)));
+    try testing.expectEqualSlices(u8, &shared, &try scalarmult(bob_secret, alice_public));
+}
+
+test "recoverPublicKey gives std's X25519 public keys" {
+    var prng: std.Random.DefaultPrng = .init(0x02cd);
+    const random = prng.random();
+    for (0..64) |_| {
+        var secret: [32]u8 = undefined;
+        random.bytes(&secret);
+        try testing.expectEqualSlices(u8, &X25519.recoverPublicKey(secret), &recoverPublicKey(secret));
+    }
+}

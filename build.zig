@@ -14,6 +14,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const kernels = addKernels(b, target, optimize, null);
+    kernels.importInto(olm);
 
     // libolm's C API, as a shared and a static library with its headers
     // and a pkg-config file. C programs call it, so it runs on their libc:
@@ -25,6 +27,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .pic = true,
     });
+    addKernels(b, target, optimize, true).importInto(c_api);
     const shared = b.addLibrary(.{
         .linkage = .dynamic,
         .name = "olm",
@@ -69,12 +72,59 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_step = b.step("test", "Run the tests");
-    for ([_]*std.Build.Module{ olm, c_api }, [_][]const u8{ "olm", "c-api" }) |module, name| {
+    for ([_]*std.Build.Module{ olm, c_api, kernels.portable }, [_][]const u8{ "olm", "c-api", "kernel" }) |module, name| {
         const tests = b.addTest(.{ .name = name, .root_module = module });
         const run_tests = b.addRunArtifact(tests);
         run_tests.has_side_effects = true;
         test_step.dependOn(&run_tests.step);
     }
+    // The second build of the kernel runs its tests only on a processor
+    // that can run it.
+    if (kernels.x86_64_v3) |module| {
+        if (std.Target.x86.featureSetHasAll(b.graph.host.result.cpu.features, .{ .avx2, .bmi2, .fma, .movbe })) {
+            const tests = b.addTest(.{ .name = "kernel-x86_64_v3", .root_module = module });
+            const run_tests = b.addRunArtifact(tests);
+            run_tests.has_side_effects = true;
+            test_step.dependOn(&run_tests.step);
+        }
+    }
+}
+
+/// The kernel (`src/crypto/kernel/`), the arithmetic that costs, built for
+/// `target` as the module `kernel` and, when `target` is x86-64, a second
+/// time for x86-64-v3 as `kernel_x86_64_v3`, which `src/crypto/dispatch.zig`
+/// calls on a processor that has AVX2 and BMI2. A file belongs to one
+/// module, so the second build reads a copy of the sources.
+const Kernels = struct {
+    portable: *std.Build.Module,
+    x86_64_v3: ?*std.Build.Module,
+
+    fn importInto(kernels: Kernels, module: *std.Build.Module) void {
+        module.addImport("kernel", kernels.portable);
+        if (kernels.x86_64_v3) |v3| module.addImport("kernel_x86_64_v3", v3);
+    }
+};
+
+fn addKernels(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, pic: ?bool) Kernels {
+    const portable = b.createModule(.{
+        .root_source_file = b.path("src/crypto/kernel/kernel.zig"),
+        .target = target,
+        .optimize = optimize,
+        .pic = pic,
+    });
+    if (target.result.cpu.arch != .x86_64) return .{ .portable = portable, .x86_64_v3 = null };
+    var query = target.query;
+    query.cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 };
+    query.cpu_features_add = .empty;
+    query.cpu_features_sub = .empty;
+    const copy = b.addWriteFiles().addCopyDirectory(b.path("src/crypto/kernel"), "kernel", .{});
+    const v3 = b.createModule(.{
+        .root_source_file = copy.path(b, "kernel.zig"),
+        .target = b.resolveTargetQuery(query),
+        .optimize = optimize,
+        .pic = pic,
+    });
+    return .{ .portable = portable, .x86_64_v3 = v3 };
 }
 
 /// libolm's tests that use only its public API. The others test its
@@ -161,6 +211,7 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
     const libolm = addLibolm(b, step, target) orelse return;
 
     const olm = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = .fast });
+    addKernels(b, target, .fast, null).importInto(olm);
     const zig_api = b.addExecutable(.{ .name = "bench-olm", .root_module = b.createModule(.{
         .root_source_file = b.path("bench/olm.zig"),
         .target = target,
@@ -176,12 +227,14 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
         .optimize = .fast,
     });
     header.addIncludePath(libolm.source.path("include"));
-    const ours = b.addLibrary(.{ .linkage = .static, .name = "olm", .root_module = b.createModule(.{
+    const c_api = b.createModule(.{
         .root_source_file = b.path("src/c.zig"),
         .target = target,
         .optimize = .fast,
         .link_libc = true,
-    }) });
+    });
+    addKernels(b, target, .fast, null).importInto(c_api);
+    const ours = b.addLibrary(.{ .linkage = .static, .name = "olm", .root_module = c_api });
     for ([_][]const u8{ "bench-olm-c", "bench-libolm" }, [_]*std.Build.Step.Compile{ ours, libolm.library }) |name, library| {
         const module = b.createModule(.{
             .root_source_file = b.path("bench/c_api.zig"),

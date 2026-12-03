@@ -53,4 +53,5 @@ test {
     _ = aes_cbc;
     _ = @import("crypto/x25519.zig");
     _ = @import("crypto/hmac.zig");
+    _ = @import("crypto/dispatch.zig");
 }
