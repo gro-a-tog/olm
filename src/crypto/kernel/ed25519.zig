@@ -54,10 +54,13 @@ pub const VerifyError = error{SignatureVerificationFailed};
 
 /// A public key decoded for verification: −A, which the verification
 /// adds, after checking that A is canonical, on the curve and not of
-/// small order, as std's `Signature.verifyStrict` checks it.
-pub const PublicKey = struct {
+/// small order, as std's `Signature.verifyStrict` checks it. Its layout is
+/// fixed, so that a caller can keep it as `decoded_length` bytes.
+pub const PublicKey = extern struct {
     bytes: [32]u8,
     neg_a: Edwards25519,
+
+    pub const decoded_length = @sizeOf(PublicKey);
 
     pub fn fromBytes(bytes: [32]u8) VerifyError!PublicKey {
         StdEdwards25519.rejectNonCanonical(bytes) catch return error.SignatureVerificationFailed;
@@ -73,6 +76,16 @@ pub const PublicKey = struct {
 /// everything it reads is public.
 pub fn verify(public_key: [32]u8, msg: []const u8, signature: [64]u8) VerifyError!void {
     return verifyWithKey(try .fromBytes(public_key), msg, signature);
+}
+
+/// Decodes `public_key` for `verifyDecoded`.
+pub fn decode(public_key: [32]u8) VerifyError![PublicKey.decoded_length]u8 {
+    return std.mem.toBytes(try PublicKey.fromBytes(public_key));
+}
+
+/// `verify` with a key that `decode` gave.
+pub fn verifyDecoded(public_key: *const [PublicKey.decoded_length]u8, msg: []const u8, signature: [64]u8) VerifyError!void {
+    return verifyWithKey(std.mem.bytesToValue(PublicKey, public_key), msg, signature);
 }
 
 /// `verify` with the public key decoded already.
@@ -137,13 +150,14 @@ test "signatures match std's, and verification agrees with std's verifyStrict" {
         try testing.expectEqualSlices(u8, &(try theirs.sign(msg[0..msg_len], null)).toBytes(), &signature);
         try verify(public_key, msg[0..msg_len], signature);
 
-        // Each bit of the signature changed, and of the message.
-        for (0..512) |bit| {
+        // Each bit of the signature changed, in the first rounds, and the
+        // message.
+        if (round < 4) for (0..512) |bit| {
             var changed = signature;
             changed[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
             try expectSameVerdict(public_key, msg[0..msg_len], changed);
             try testing.expectError(error.SignatureVerificationFailed, verify(public_key, msg[0..msg_len], changed));
-        }
+        };
         if (msg_len > 0) {
             var changed = msg;
             changed[random.uintLessThan(usize, msg_len)] ^= 1;

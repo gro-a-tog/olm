@@ -137,6 +137,26 @@ pub fn ed25519Verify(public_key: [32]u8, msg: []const u8, signature: [64]u8) Ver
     return portable.ed25519.verify(public_key, msg, signature);
 }
 
+/// The bytes of a public key decoded for verification, the same in both
+/// builds.
+pub const decoded_key_length = portable.ed25519.PublicKey.decoded_length;
+
+comptime {
+    std.debug.assert(decoded_key_length == x86_64_v3.ed25519.PublicKey.decoded_length);
+}
+
+/// Decodes an Ed25519 public key for `ed25519VerifyDecoded`.
+pub fn ed25519Decode(public_key: [32]u8) VerifyError![decoded_key_length]u8 {
+    if (useV3()) return x86_64_v3.ed25519.decode(public_key);
+    return portable.ed25519.decode(public_key);
+}
+
+/// `ed25519Verify` with a key that `ed25519Decode` gave.
+pub fn ed25519VerifyDecoded(public_key: *const [decoded_key_length]u8, msg: []const u8, signature: [64]u8) VerifyError!void {
+    if (useV3()) return x86_64_v3.ed25519.verifyDecoded(public_key, msg, signature);
+    return portable.ed25519.verifyDecoded(public_key, msg, signature);
+}
+
 /// X25519's shared secret, as std's `X25519.scalarmult`.
 pub fn x25519(secret_key: [32]u8, public_key: [32]u8) IdentityElementError![32]u8 {
     if (useV3()) return x86_64_v3.x25519.scalarmult(secret_key, public_key);

@@ -70,6 +70,24 @@ pub fn verify(public_key: [public_length]u8, msg: []const u8, signature: [signat
     return dispatch.ed25519Verify(public_key, msg, signature);
 }
 
+/// A public key decoded for verification, which costs about a square
+/// root to make: a party that checks many signatures under one key, as a
+/// Megolm session does, keeps it, as vodozemac's `Ed25519PublicKey` keeps
+/// ed25519-dalek's decoded point.
+pub const VerifyingKey = struct {
+    decoded: [dispatch.decoded_key_length]u8,
+
+    /// Fails for a key that `verify` refuses whatever the signature.
+    pub fn fromBytes(public_key: [public_length]u8) VerifyError!VerifyingKey {
+        return .{ .decoded = try dispatch.ed25519Decode(public_key) };
+    }
+
+    /// `verify` under this key.
+    pub fn verify(key: *const VerifyingKey, msg: []const u8, signature: [signature_length]u8) VerifyError!void {
+        return dispatch.ed25519VerifyDecoded(&key.decoded, msg, signature);
+    }
+};
+
 const testing = std.testing;
 
 fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
@@ -87,10 +105,13 @@ test "a signature with any one bit changed is refused" {
     const msg = "It's a secret to everybody";
     const signature = kp.sign(msg);
     try verify(kp.public_key, msg, signature);
+    const key: VerifyingKey = try .fromBytes(kp.public_key);
+    try key.verify(msg, signature);
     for (0..signature_length * 8) |bit| {
         var changed = signature;
         changed[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
         try testing.expectError(error.SignatureVerificationFailed, verify(kp.public_key, msg, changed));
+        try testing.expectError(error.SignatureVerificationFailed, key.verify(msg, changed));
     }
 }
 

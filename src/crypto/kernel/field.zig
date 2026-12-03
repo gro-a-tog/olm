@@ -17,7 +17,7 @@
 const std = @import("std");
 const StdFe = std.crypto.ecc.Edwards25519.Fe;
 
-pub const Fe = struct {
+pub const Fe = extern struct {
     limbs: [4]u64,
 
     /// 0

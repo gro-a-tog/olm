@@ -24,7 +24,7 @@ const StdEdwards25519 = std.crypto.ecc.Edwards25519;
 const EncodingError = std.crypto.errors.EncodingError;
 
 /// A point in extended coordinates: x = X/Z, y = Y/Z and xy = T/Z.
-pub const Edwards25519 = struct {
+pub const Edwards25519 = extern struct {
     x: Fe,
     y: Fe,
     z: Fe,
