@@ -1,0 +1,320 @@
+//! Runs one measure of the benchmark on this library's Zig API.
+//!
+//!     bench-olm <measure> <count> <measured>
+//!
+//! Each measure first builds what its operations need, `count` of them where
+//! each operation uses up its input, and then, when `measured` is 1, runs
+//! the operation `count` times and prints the nanoseconds of one. Run with
+//! `measured` 0, it builds the same and stops, so that `bench/run.sh` can
+//! subtract the instructions of the setup from those of the measured run.
+//! `memory` prints the bytes a session keeps instead.
+//!
+//! `bench/c_api.zig` runs the same measures on libolm's C API, and
+//! `bench/vodozemac/src/bin/bench.rs` on vodozemac. Each takes its random
+//! bytes from a CSPRNG in the process, seeded once by the system.
+
+const std = @import("std");
+const Io = std.Io;
+const olm = @import("olm");
+const Account = olm.Account;
+const Session = olm.Session;
+const OutboundGroupSession = olm.megolm.OutboundSession;
+const InboundGroupSession = olm.megolm.InboundSession;
+
+pub const Measure = enum {
+    account,
+    otk50,
+    outbound,
+    inbound,
+    @"olm-encrypt",
+    @"olm-decrypt",
+    @"megolm-encrypt",
+    @"megolm-decrypt",
+    @"advance-20",
+    @"advance-24",
+    @"pickle-session",
+    @"unpickle-session",
+    @"pickle-account",
+    @"unpickle-account",
+    memory,
+};
+
+const plaintext: [1024]u8 = @splat('x');
+const pickle_key: [32]u8 = @splat(0x5a);
+
+/// What every measure gets.
+const Bench = struct {
+    io: Io,
+    gpa: std.mem.Allocator,
+    count: usize,
+    measured: bool,
+    start: Io.Timestamp = undefined,
+
+    fn begin(b: *Bench) bool {
+        if (!b.measured) return false;
+        b.start = .now(b.io, .awake);
+        return true;
+    }
+
+    /// Nanoseconds of one operation since `begin`.
+    fn end(b: *const Bench) f64 {
+        const elapsed = b.start.untilNow(b.io, .awake).nanoseconds;
+        return @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(b.count));
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len != 4) std.process.fatal("usage: {s} <measure> <count> <measured 0|1>", .{args[0]});
+    const measure = std.meta.stringToEnum(Measure, args[1]) orelse std.process.fatal("no measure {s}", .{args[1]});
+    var bench: Bench = .{
+        .io = init.io,
+        .gpa = init.gpa,
+        .count = try std.fmt.parseUnsigned(usize, args[2], 10),
+        .measured = std.mem.eql(u8, args[3], "1"),
+    };
+
+    var stdout_buffer: [256]u8 = undefined;
+    var stdout_writer = Io.File.stdout().writer(init.io, &stdout_buffer);
+    const stdout = &stdout_writer.interface;
+    switch (measure) {
+        .memory => try stdout.print("established {d}\nfull {d}\n", .{ @sizeOf(Session), @sizeOf(Session) }),
+        inline else => |m| if (try @field(measures, @tagName(m))(&bench)) |ns| try stdout.print("{d:.1}\n", .{ns}),
+    }
+    try stdout.flush();
+}
+
+/// Two devices, each with a session to the other, after one message each
+/// way and one more from Alice, so that each has a sending and a receiving
+/// chain.
+const Pair = struct {
+    alice: Account,
+    bob: Account,
+    alice_session: Session,
+    bob_session: Session,
+
+    fn init(io: Io) !Pair {
+        var pair: Pair = .{ .alice = .generate(io), .bob = .generate(io), .alice_session = undefined, .bob_session = undefined };
+        pair.bob.generateOneTimeKeys(io, 1);
+        var it = pair.bob.unpublishedOneTimeKeys();
+        const one_time_key = it.next().?.public_key;
+        pair.alice_session = try .createOutbound(io, &pair.alice, pair.bob.identityKeys().curve25519, one_time_key);
+        var buffer: [2048]u8 = undefined;
+        var out: [2048]u8 = undefined;
+        const first = try pair.alice_session.encrypt(io, "hello", &buffer);
+        pair.bob_session = try .createInbound(&pair.bob, pair.alice.identityKeys().curve25519, first.bytes);
+        _ = try pair.bob_session.decrypt(first.message_type, first.bytes, &out);
+        const reply = try pair.bob_session.encrypt(io, "reply", &buffer);
+        _ = try pair.alice_session.decrypt(reply.message_type, reply.bytes, &out);
+        const next = try pair.alice_session.encrypt(io, "next", &buffer);
+        _ = try pair.bob_session.decrypt(next.message_type, next.bytes, &out);
+        return pair;
+    }
+};
+
+/// Messages that one setup encrypts and the measured loop decrypts.
+const Messages = struct {
+    bytes: []u8,
+    ends: []usize,
+
+    fn init(gpa: std.mem.Allocator, count: usize, each: usize) !Messages {
+        return .{ .bytes = try gpa.alloc(u8, count * each), .ends = try gpa.alloc(usize, count) };
+    }
+
+    fn get(m: Messages, i: usize) []const u8 {
+        const start = if (i == 0) 0 else m.ends[i - 1];
+        return m.bytes[start..m.ends[i]];
+    }
+};
+
+const measures = struct {
+    fn account(b: *Bench) !?f64 {
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            var a: Account = .generate(b.io);
+            std.mem.doNotOptimizeAway(&a);
+            a.deinit();
+        }
+        return b.end();
+    }
+
+    fn otk50(b: *Bench) !?f64 {
+        var a: Account = .generate(b.io);
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            a.generateOneTimeKeys(b.io, 50);
+            std.mem.doNotOptimizeAway(&a);
+        }
+        return b.end();
+    }
+
+    fn outbound(b: *Bench) !?f64 {
+        const alice: Account = .generate(b.io);
+        var bob: Account = .generate(b.io);
+        bob.generateOneTimeKeys(b.io, 1);
+        var it = bob.unpublishedOneTimeKeys();
+        const one_time_key = it.next().?.public_key;
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            var s: Session = try .createOutbound(b.io, &alice, bob.identityKeys().curve25519, one_time_key);
+            std.mem.doNotOptimizeAway(&s);
+            s.deinit();
+        }
+        return b.end();
+    }
+
+    /// A first message to each of `count` accounts, which each receives:
+    /// it makes the session, decrypts the message and forgets the one-time
+    /// key, as vodozemac's `create_inbound_session` does in one call.
+    fn inbound(b: *Bench) !?f64 {
+        const alice: Account = .generate(b.io);
+        const bobs = try b.gpa.alloc(Account, b.count);
+        const one_time_keys = try b.gpa.alloc([32]u8, b.count);
+        const messages: Messages = try .init(b.gpa, b.count, 256);
+        var end: usize = 0;
+        for (bobs, one_time_keys, messages.ends) |*bob, *one_time_key, *message_end| {
+            bob.* = .generate(b.io);
+            bob.generateOneTimeKeys(b.io, 1);
+            var it = bob.unpublishedOneTimeKeys();
+            one_time_key.* = it.next().?.public_key;
+            var s: Session = try .createOutbound(b.io, &alice, bob.identityKeys().curve25519, one_time_key.*);
+            const sent = try s.encrypt(b.io, "hello", messages.bytes[end..]);
+            end += sent.bytes.len;
+            message_end.* = end;
+        }
+        const alice_key = alice.identityKeys().curve25519;
+        var out: [256]u8 = undefined;
+        if (!b.begin()) return null;
+        for (bobs, one_time_keys, 0..) |*bob, one_time_key, i| {
+            const message = messages.get(i);
+            var s: Session = try .createInbound(bob, alice_key, message);
+            std.mem.doNotOptimizeAway(try s.decrypt(.pre_key, message, &out));
+            _ = bob.removeOneTimeKey(one_time_key) orelse return error.NoKey;
+            s.deinit();
+        }
+        return b.end();
+    }
+
+    fn @"olm-encrypt"(b: *Bench) !?f64 {
+        var pair: Pair = try .init(b.io);
+        var out: [2048]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |_| std.mem.doNotOptimizeAway(try pair.alice_session.encrypt(b.io, &plaintext, &out));
+        return b.end();
+    }
+
+    fn @"olm-decrypt"(b: *Bench) !?f64 {
+        var pair: Pair = try .init(b.io);
+        const messages: Messages = try .init(b.gpa, b.count, 2048);
+        var end: usize = 0;
+        for (messages.ends) |*message_end| {
+            const sent = try pair.alice_session.encrypt(b.io, &plaintext, messages.bytes[end..]);
+            end += sent.bytes.len;
+            message_end.* = end;
+        }
+        var out: [2048]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |i| std.mem.doNotOptimizeAway(try pair.bob_session.decrypt(.message, messages.get(i), &out));
+        return b.end();
+    }
+
+    fn @"megolm-encrypt"(b: *Bench) !?f64 {
+        var session: OutboundGroupSession = .generate(b.io);
+        var out: [2048]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |_| std.mem.doNotOptimizeAway(try session.encrypt(&plaintext, &out));
+        return b.end();
+    }
+
+    fn @"megolm-decrypt"(b: *Bench) !?f64 {
+        var outbound_session: OutboundGroupSession = .generate(b.io);
+        var session: InboundGroupSession = try .init(&outbound_session.sessionKey());
+        const messages: Messages = try .init(b.gpa, b.count, 2048);
+        var end: usize = 0;
+        for (messages.ends) |*message_end| {
+            end += (try outbound_session.encrypt(&plaintext, messages.bytes[end..])).len;
+            message_end.* = end;
+        }
+        var out: [2048]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |i| std.mem.doNotOptimizeAway(try session.decrypt(messages.get(i), &out));
+        return b.end();
+    }
+
+    fn @"advance-20"(b: *Bench) !?f64 {
+        return advance(b, 1 << 20);
+    }
+
+    fn @"advance-24"(b: *Bench) !?f64 {
+        return advance(b, 1 << 24);
+    }
+
+    /// Imports a session at index 0 and exports it at `index`, so that the
+    /// ratchet advances by `index`; importing checks no signature.
+    fn advance(b: *Bench, index: u32) !?f64 {
+        var outbound_session: OutboundGroupSession = .generate(b.io);
+        const exported = try (try InboundGroupSession.init(&outbound_session.sessionKey())).exportAt(0);
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            var s: InboundGroupSession = try .import(&exported);
+            std.mem.doNotOptimizeAway(try s.exportAt(index));
+            s.deinit();
+        }
+        return b.end();
+    }
+
+    fn @"pickle-session"(b: *Bench) !?f64 {
+        const pair: Pair = try .init(b.io);
+        var out: [4096]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |_| std.mem.doNotOptimizeAway(try pair.alice_session.pickle(&pickle_key, &out));
+        return b.end();
+    }
+
+    fn @"unpickle-session"(b: *Bench) !?f64 {
+        const pair: Pair = try .init(b.io);
+        var buffer: [4096]u8 = undefined;
+        const pickled = try pair.alice_session.pickle(&pickle_key, &buffer);
+        var copy: [4096]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            // Unpickling decodes in place, so each takes a fresh copy.
+            @memcpy(copy[0..pickled.len], pickled);
+            var s: Session = try .unpickle(&pickle_key, copy[0..pickled.len]);
+            std.mem.doNotOptimizeAway(&s);
+            s.deinit();
+        }
+        return b.end();
+    }
+
+    /// An account with fifty unpublished one-time keys.
+    fn accountWithKeys(io: Io) Account {
+        var a: Account = .generate(io);
+        a.generateOneTimeKeys(io, 50);
+        return a;
+    }
+
+    fn @"pickle-account"(b: *Bench) !?f64 {
+        const a = accountWithKeys(b.io);
+        var out: [16384]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |_| std.mem.doNotOptimizeAway(try a.pickle(&pickle_key, &out));
+        return b.end();
+    }
+
+    fn @"unpickle-account"(b: *Bench) !?f64 {
+        const a = accountWithKeys(b.io);
+        var buffer: [16384]u8 = undefined;
+        const pickled = try a.pickle(&pickle_key, &buffer);
+        var copy: [16384]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            @memcpy(copy[0..pickled.len], pickled);
+            var restored: Account = try .unpickle(&pickle_key, copy[0..pickled.len]);
+            std.mem.doNotOptimizeAway(&restored);
+            restored.deinit();
+        }
+        return b.end();
+    }
+};

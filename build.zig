@@ -65,6 +65,7 @@ pub fn build(b: *std.Build) void {
         addLibolmTests(b, target, optimize, shared);
         addLibolmInterop(b, target, optimize, olm);
         addVodozemacInterop(b, static);
+        addBenchPrograms(b, target);
     }
 
     const test_step = b.step("test", "Run the tests");
@@ -149,6 +150,53 @@ fn addVodozemacInterop(b: *std.Build, static: *std.Build.Step.Compile) void {
     run.addFileArg(b.path("bench/vodozemac/Cargo.toml"));
     run.has_side_effects = true;
     step.dependOn(&run.step);
+}
+
+/// The benchmark's programs, each built for speed: `bench-olm` on this
+/// library's Zig API, `bench-olm-c` and `bench-libolm` on the C API of this
+/// library and of libolm, and vodozemac's, which cargo builds in its harness.
+/// `bench/run.sh` builds them and runs them.
+fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
+    const step = b.step("bench-programs", "Build the benchmark's programs for this library, libolm 3.2.16 and vodozemac 0.12.0");
+    const libolm = addLibolm(b, step, target) orelse return;
+
+    const olm = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = .fast });
+    const zig_api = b.addExecutable(.{ .name = "bench-olm", .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/olm.zig"),
+        .target = target,
+        .optimize = .fast,
+        .imports = &.{.{ .name = "olm", .module = olm }},
+    }) });
+    step.dependOn(&b.addInstallArtifact(zig_api, .{}).step);
+
+    // One program on libolm's header, linked to either C library.
+    const header = b.addTranslateC(.{
+        .root_source_file = libolm.source.path("include/olm/olm.h"),
+        .target = target,
+        .optimize = .fast,
+    });
+    header.addIncludePath(libolm.source.path("include"));
+    const ours = b.addLibrary(.{ .linkage = .static, .name = "olm", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/c.zig"),
+        .target = target,
+        .optimize = .fast,
+        .link_libc = true,
+    }) });
+    for ([_][]const u8{ "bench-olm-c", "bench-libolm" }, [_]*std.Build.Step.Compile{ ours, libolm.library }) |name, library| {
+        const module = b.createModule(.{
+            .root_source_file = b.path("bench/c_api.zig"),
+            .target = target,
+            .optimize = .fast,
+            .imports = &.{.{ .name = "libolm", .module = header.createModule() }},
+        });
+        module.linkLibrary(library);
+        step.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = name, .root_module = module }), .{}).step);
+    }
+
+    const cargo = b.addSystemCommand(&.{ "cargo", "build", "--quiet", "--release", "--locked", "--bin", "bench", "--manifest-path" });
+    cargo.addFileArg(b.path("bench/vodozemac/Cargo.toml"));
+    cargo.has_side_effects = true;
+    step.dependOn(&cargo.step);
 }
 
 /// libolm 3.2.16, built from its sources as its CMake build lists them, with

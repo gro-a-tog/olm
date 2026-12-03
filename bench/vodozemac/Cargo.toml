@@ -18,6 +18,9 @@ interop = []
 name = "interop"
 required-features = ["interop"]
 
+[[bin]]
+name = "bench"
+
 [profile.release]
 # vodozemac at its fastest: one unit, whole-program optimization.
 codegen-units = 1
