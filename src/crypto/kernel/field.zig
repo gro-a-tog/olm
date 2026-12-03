@@ -222,7 +222,12 @@ pub const Fe = extern struct {
         return fe;
     }
 
-    /// Return the inverse of a field element, or 0 if a=0.
+    /// Return the inverse of a field element, or 0 if a=0, in constant
+    /// time: an exponentiation by p − 2, whose steps are the same for every
+    /// value. Use it wherever the value, or the point it belongs to, is
+    /// secret or comes from a secret's computation: a public key's
+    /// projective coordinates depend on the secret scalar that made them,
+    /// though the key they encode is public.
     pub fn invert(a: Fe) Fe {
         // Each inlined product unrolls its loops while this is analysed.
         @setEvalBranchQuota(10_000);
@@ -236,6 +241,15 @@ pub const Fe = extern struct {
         t1 = t1.mul(t2);
         t2 = t1.sqn(50).mul(t1);
         return t1.mul(t2.mul(t2.sqn(100)).sqn(50)).sqn(5).mul(t0);
+    }
+
+    /// Return the inverse of a field element, or 0 if a=0, *IN VARIABLE
+    /// TIME*: its branches and its count of steps follow the value. Use it
+    /// only where every input is public, as the coordinates of a point
+    /// that a signature's verification computed from the signature, the
+    /// message and the public key. Elsewhere use `invert`.
+    pub fn invertPublic(a: Fe) Fe {
+        return safegcd.invert(a);
     }
 
     /// Return a^((p-5)/8) = a^(2^252-3)
@@ -322,6 +336,222 @@ inline fn mulAdd(a: u64, b: u64, c: u64, d: u64) struct { u64, u64 } {
     return .{ @truncate(product), @truncate(product >> 64) };
 }
 
+/// Inversion modulo p *IN VARIABLE TIME*, by the "safegcd" divsteps of
+/// Bernstein and Yang (2019), in the variable-time form that Pieter
+/// Wuille wrote for libsecp256k1 (`src/modinv64_impl.h`,
+/// `secp256k1_modinv64_var`), whose steps and comments this follows. std
+/// inverts only by exponentiation, in constant time, so this is our own.
+///
+/// f starts as p and g as x, and the coefficients d and e as 0 and 1,
+/// which follow them so that f ≡ d·x and g ≡ e·x modulo p, up to a power
+/// of 2^62 that the updates remove. Values are in five signed limbs of 62
+/// bits. Each round runs 62 divsteps on the bottom 64 bits of f and g
+/// alone, which yields a 2×2 matrix scaled by 2^62, then applies the
+/// matrix to the whole of f and g and, modulo p, to d and e. When g
+/// reaches 0, f is ±1 and d is ±x⁻¹. About ten rounds suffice; each takes
+/// a run of zeros at the bottom of g at once, which is where the time
+/// depends on the value.
+const safegcd = struct {
+    const Signed62 = [5]i64;
+    const m62: u64 = std.math.maxInt(u64) >> 2;
+
+    /// p = 2^255 − 19 in five limbs of 62 bits.
+    const modulus: Signed62 = .{ @as(i64, 1 << 62) - 19, (1 << 62) - 1, (1 << 62) - 1, (1 << 62) - 1, 127 };
+
+    /// p⁻¹ modulo 2^62, by Newton's iteration, each step doubling the
+    /// bits that are right.
+    const modulus_inv62: u64 = compute: {
+        const m: u64 = @bitCast(modulus[0]);
+        var inv: u64 = m; // right to 3 bits, as for every odd m
+        for (0..5) |_| inv *%= 2 -% m *% inv;
+        break :compute inv & m62;
+    };
+
+    /// The matrix that 62 divsteps leave, scaled by 2^62.
+    const Transition = struct { u: i64, v: i64, q: i64, r: i64 };
+
+    fn invert(a: Fe) Fe {
+        const reduced = a.reduce().limbs;
+        var d: Signed62 = .{ 0, 0, 0, 0, 0 };
+        var e: Signed62 = .{ 1, 0, 0, 0, 0 };
+        var f = modulus;
+        var g: Signed62 = .{
+            @intCast(reduced[0] & m62),
+            @intCast(((reduced[0] >> 62) | (reduced[1] << 2)) & m62),
+            @intCast(((reduced[1] >> 60) | (reduced[2] << 4)) & m62),
+            @intCast(((reduced[2] >> 58) | (reduced[3] << 6)) & m62),
+            @intCast(reduced[3] >> 56),
+        };
+        var len: usize = 5;
+        // eta = −delta, and delta starts at 1.
+        var eta: i64 = -1;
+        while (true) {
+            const t, eta = divsteps62(eta, @bitCast(f[0]), @bitCast(g[0]));
+            updateDe(&d, &e, t);
+            updateFg(len, &f, &g, t);
+            // When the bottom limb of g is zero, g may be.
+            if (g[0] == 0) {
+                var any: i64 = 0;
+                for (g[1..len]) |limb| any |= limb;
+                if (any == 0) break;
+            }
+            // When len > 1 and limb len − 1 of both f and g is 0 or −1,
+            // drop it, carrying its sign into the limb below.
+            const f_top = f[len - 1];
+            const g_top = g[len - 1];
+            var cond: i64 = (@as(i64, @intCast(len)) - 2) >> 63;
+            cond |= f_top ^ (f_top >> 63);
+            cond |= g_top ^ (g_top >> 63);
+            if (cond == 0) {
+                f[len - 2] |= @bitCast(@as(u64, @bitCast(f_top)) << 62);
+                g[len - 2] |= @bitCast(@as(u64, @bitCast(g_top)) << 62);
+                len -= 1;
+            }
+        }
+        // g is 0, so f is ±1, the greatest common divisor of p and a when
+        // a is not 0. d takes f's sign, then lies in [0, p).
+        normalize(&d, f[len - 1]);
+        const v: [5]u64 = .{ @bitCast(d[0]), @bitCast(d[1]), @bitCast(d[2]), @bitCast(d[3]), @bitCast(d[4]) };
+        return .{ .limbs = .{
+            v[0] | (v[1] << 62),
+            (v[1] >> 2) | (v[2] << 60),
+            (v[2] >> 4) | (v[3] << 58),
+            (v[3] >> 6) | (v[4] << 56),
+        } };
+    }
+
+    /// 62 divsteps on the bottom 64 bits of f and g, from `eta`; returns
+    /// their matrix and the new eta. Runs of zeros at the bottom of g are
+    /// taken at once, and each other step cancels up to six bits of g.
+    fn divsteps62(eta_in: i64, f0: u64, g0: u64) struct { Transition, i64 } {
+        var eta = eta_in;
+        var u: u64 = 1;
+        var v: u64 = 0;
+        var q: u64 = 0;
+        var r: u64 = 1;
+        var f = f0;
+        var g = g0;
+        var i: i64 = 62;
+        while (true) {
+            // A sentinel bit counts the zeros only up to i.
+            const zeros: u6 = @intCast(@ctz(g | (@as(u64, std.math.maxInt(u64)) << @intCast(i))));
+            g >>= zeros;
+            u <<= zeros;
+            v <<= zeros;
+            eta -= zeros;
+            i -= zeros;
+            if (i == 0) break;
+            var m: u64 = undefined;
+            var w: u64 = undefined;
+            if (eta < 0) {
+                // Negate eta, and replace f and g with g and −f.
+                eta = -eta;
+                const old_f = f;
+                f = g;
+                g = 0 -% old_f;
+                const old_u = u;
+                u = q;
+                q = 0 -% old_u;
+                const old_v = v;
+                v = r;
+                r = 0 -% old_v;
+                // Cancel up to six bits of g, but no more than i, and no
+                // more than eta + 1, after which eta's sign flips again.
+                const limit = @min(eta + 1, i);
+                m = (@as(u64, std.math.maxInt(u64)) >> @intCast(64 - limit)) & 63;
+                w = (f *% g *% (f *% f -% 2)) & m;
+            } else {
+                // Here eta tends to be smaller, so a simpler formula that
+                // cancels up to four bits serves.
+                const limit = @min(eta + 1, i);
+                m = (@as(u64, std.math.maxInt(u64)) >> @intCast(64 - limit)) & 15;
+                w = f +% (((f +% 1) & 4) << 1);
+                w = ((0 -% w) *% g) & m;
+            }
+            g +%= f *% w;
+            q +%= u *% w;
+            r +%= v *% w;
+            std.debug.assert(g & m == 0);
+        }
+        return .{ .{ .u = @bitCast(u), .v = @bitCast(v), .q = @bitCast(q), .r = @bitCast(r) }, eta };
+    }
+
+    fn low62(x: i128) i64 {
+        return @intCast(@as(u64, @truncate(@as(u128, @bitCast(x)))) & m62);
+    }
+
+    /// (t·[d, e] + p·[md, me]) / 2^62, with md and me chosen to make the
+    /// division exact, keeping d and e in (−2p, p).
+    fn updateDe(d: *Signed62, e: *Signed62, t: Transition) void {
+        // md and me start as zero, plus [u, q] when d is negative, plus
+        // [v, r] when e is negative.
+        const sd = d[4] >> 63;
+        const se = e[4] >> 63;
+        var md = (t.u & sd) + (t.v & se);
+        var me = (t.q & sd) + (t.r & se);
+        var cd: i128 = @as(i128, t.u) * d[0] + @as(i128, t.v) * e[0];
+        var ce: i128 = @as(i128, t.q) * d[0] + @as(i128, t.r) * e[0];
+        // Correct md and me so that the bottom 62 bits come out zero.
+        md -= @intCast((modulus_inv62 *% @as(u64, @truncate(@as(u128, @bitCast(cd)))) +% @as(u64, @bitCast(md))) & m62);
+        me -= @intCast((modulus_inv62 *% @as(u64, @truncate(@as(u128, @bitCast(ce)))) +% @as(u64, @bitCast(me))) & m62);
+        cd += @as(i128, modulus[0]) * md;
+        ce += @as(i128, modulus[0]) * me;
+        std.debug.assert(low62(cd) == 0 and low62(ce) == 0);
+        cd >>= 62;
+        ce >>= 62;
+        inline for (1..5) |i| {
+            cd += @as(i128, t.u) * d[i] + @as(i128, t.v) * e[i] + @as(i128, modulus[i]) * md;
+            ce += @as(i128, t.q) * d[i] + @as(i128, t.r) * e[i] + @as(i128, modulus[i]) * me;
+            d[i - 1] = low62(cd);
+            e[i - 1] = low62(ce);
+            cd >>= 62;
+            ce >>= 62;
+        }
+        d[4] = @intCast(cd);
+        e[4] = @intCast(ce);
+    }
+
+    /// t·[f, g] / 2^62 over the first `len` limbs, which divides exactly.
+    fn updateFg(len: usize, f: *Signed62, g: *Signed62, t: Transition) void {
+        var cf: i128 = @as(i128, t.u) * f[0] + @as(i128, t.v) * g[0];
+        var cg: i128 = @as(i128, t.q) * f[0] + @as(i128, t.r) * g[0];
+        std.debug.assert(low62(cf) == 0 and low62(cg) == 0);
+        cf >>= 62;
+        cg >>= 62;
+        for (1..len) |i| {
+            cf += @as(i128, t.u) * f[i] + @as(i128, t.v) * g[i];
+            cg += @as(i128, t.q) * f[i] + @as(i128, t.r) * g[i];
+            f[i - 1] = low62(cf);
+            g[i - 1] = low62(cg);
+            cf >>= 62;
+            cg >>= 62;
+        }
+        f[len - 1] = @intCast(cf);
+        g[len - 1] = @intCast(cg);
+    }
+
+    /// Brings `r` from (−2p, p) to [0, p), negated first when `sign` is
+    /// negative.
+    fn normalize(r: *Signed62, sign: i64) void {
+        const add_first = r[4] >> 63;
+        for (r, modulus) |*limb, m| limb.* += m & add_first;
+        const negate = sign >> 63;
+        for (r) |*limb| limb.* = (limb.* ^ negate) - negate;
+        carry(r);
+        const add_again = r[4] >> 63;
+        for (r, modulus) |*limb, m| limb.* += m & add_again;
+        carry(r);
+    }
+
+    /// Brings limbs 0 to 3 back to [0, 2^62), carrying into the next.
+    fn carry(r: *Signed62) void {
+        inline for (0..4) |i| {
+            r[i + 1] += r[i] >> 62;
+            r[i] &= @intCast(m62);
+        }
+    }
+};
+
 const testing = std.testing;
 const p: u512 = (1 << 255) - 19;
 
@@ -384,6 +614,27 @@ test "invert, pow2523 and the constants agree with std's" {
     }
     try testing.expect(Fe.sqrtm1.sq().equivalent(Fe.one.neg()));
     try testing.expect(Fe.edwards25519d.add(Fe.edwards25519d).equivalent(Fe.edwards25519d2));
+}
+
+test "invertPublic gives invert's inverse, at the edges and at random" {
+    var prng: std.Random.DefaultPrng = .init(0x5afe9cd);
+    const random = prng.random();
+    var values: [edges.len + 2000]u512 = undefined;
+    @memcpy(values[0..edges.len], &edges);
+    for (values[edges.len..], 0..) |*v, i| {
+        v.* = random.int(u256);
+        // Short values and values just under p, where rounds end early or
+        // limbs drop, now and then.
+        if (i % 7 == 0) v.* >>= random.uintLessThan(u9, 256);
+        if (i % 11 == 0) v.* = p - (v.* >> 200);
+    }
+    for (values) |x| {
+        const a = fromInt(x);
+        const inverse = a.invertPublic();
+        try testing.expectEqualSlices(u8, &a.invert().toBytes(), &inverse.toBytes());
+        // Fully reduced, as `invert`'s need not be.
+        try testing.expect(toInt(inverse) < p);
+    }
 }
 
 test "fromBytes ignores the top bit, as std's does" {
