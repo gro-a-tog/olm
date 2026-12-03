@@ -59,7 +59,10 @@ pub fn build(b: *std.Build) void {
 
     // The steps that build the rivals exist only in olm's own build, and
     // each fetches what it needs only when it runs.
-    if (b.isRoot()) addLibolmTests(b, target, optimize, shared);
+    if (b.isRoot()) {
+        addLibolmTests(b, target, optimize, shared);
+        addLibolmInterop(b, target, optimize, olm);
+    }
 
     const test_step = b.step("test", "Run the tests");
     for ([_]*std.Build.Module{ olm, c_api }, [_][]const u8{ "olm", "c-api" }) |module, name| {
@@ -101,10 +104,43 @@ fn addLibolmTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     }
 }
 
+/// Tests that messages, keys and pickles cross between this library's Zig
+/// API and libolm's C API each way, and match byte for byte.
+fn addLibolmInterop(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, olm: *std.Build.Module) void {
+    const step = b.step("interop-libolm", "Check that this library and libolm 3.2.16 read what each other writes");
+    const libolm = addLibolm(b, step, target) orelse return;
+    const header = b.addTranslateC(.{
+        .root_source_file = libolm.source.path("include/olm/olm.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    header.addIncludePath(libolm.source.path("include"));
+    const module = b.createModule(.{
+        .root_source_file = b.path("tests/interop/libolm.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "olm", .module = olm },
+            .{ .name = "libolm", .module = header.createModule() },
+        },
+    });
+    module.linkLibrary(libolm.library);
+    const tests = b.addTest(.{ .name = "interop-libolm", .root_module = module });
+    const run = b.addRunArtifact(tests);
+    run.has_side_effects = true;
+    step.dependOn(&run.step);
+}
+
 /// libolm 3.2.16, built from its sources as its CMake build lists them, with
 /// its release flags. Only the steps that measure against libolm or check
 /// against it use it.
-fn addLibolm(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTarget) ?*std.Build.Step.Compile {
+const Libolm = struct {
+    /// The release's source tree.
+    source: *std.Build.Dependency,
+    library: *std.Build.Step.Compile,
+};
+
+fn addLibolm(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTarget) ?Libolm {
     const libolm = b.dependencyStep(step, "libolm", .{}) orelse return null;
     const module = b.createModule(.{ .target = target, .optimize = .fast, .link_libcpp = true });
     module.addIncludePath(libolm.path("include"));
@@ -135,5 +171,8 @@ fn addLibolm(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTar
         },
         .flags = &.{ "-std=c99", "-O3" },
     });
-    return b.addLibrary(.{ .linkage = .static, .name = "libolm", .root_module = module });
+    return .{
+        .source = libolm,
+        .library = b.addLibrary(.{ .linkage = .static, .name = "libolm", .root_module = module }),
+    };
 }
