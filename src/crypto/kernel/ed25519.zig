@@ -123,8 +123,10 @@ pub const BatchKey = extern struct {
     bytes: [32]u8,
     neg_a: edwards.Comb,
 
-    pub fn init(public_key: PublicKey) BatchKey {
-        return .{ .bytes = public_key.bytes, .neg_a = .init(public_key.neg_a) };
+    /// Prepares `public_key` in place, as the comb is 24 KiB.
+    pub fn init(key: *BatchKey, public_key: PublicKey) void {
+        key.bytes = public_key.bytes;
+        key.neg_a.init(public_key.neg_a);
     }
 };
 
@@ -203,7 +205,7 @@ pub const batch_key_bytes = struct {
 
     /// Prepares the key that `decode` gave.
     pub fn init(key: *align(alignment) [length]u8, public_key: *const [PublicKey.decoded_length]u8) void {
-        std.mem.bytesAsValue(BatchKey, key).* = .init(std.mem.bytesToValue(PublicKey, public_key));
+        std.mem.bytesAsValue(BatchKey, key).init(std.mem.bytesToValue(PublicKey, public_key));
     }
 
     pub fn verify(key: *align(alignment) const [length]u8, msgs: []const []const u8, signatures: []const *const [64]u8, valid: []bool) void {
@@ -327,7 +329,7 @@ fn expectBatchAgrees(public_key: [32]u8, msgs: []const []const u8, signatures: [
     };
     const batch_key: *BatchKey = try testing.allocator.create(BatchKey);
     defer testing.allocator.destroy(batch_key);
-    batch_key.* = .init(key);
+    batch_key.init(key);
     var pointers: [200]*const [64]u8 = undefined;
     var valid: [200]bool = undefined;
     for (pointers[0..signatures.len], signatures) |*pointer, *signature| pointer.* = signature;

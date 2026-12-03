@@ -236,7 +236,9 @@ pub const Precomputed = extern struct {
 
     /// `fromPoints` for public points at run time: the affine forms of
     /// `points` into `out`, with `products` as scratch, and one inversion
-    /// *IN VARIABLE TIME* for all of them.
+    /// *IN VARIABLE TIME* for all of them. `out` may be the memory of
+    /// `points`: each point is read before its affine form is written,
+    /// and no point after it is read again.
     fn fromPublicPoints(points: []const Projective, products: []Fe, out: []Precomputed) void {
         std.debug.assert(points.len == out.len and points.len == products.len);
         var product = Fe.one;
@@ -429,11 +431,13 @@ pub const Comb = extern struct {
         return comb.entries[i * row_length ..][0..row_length];
     }
 
-    /// The comb of `p` *IN VARIABLE TIME*, for a public point: per row a
-    /// doubling, six additions and five doublings to the next, and one
-    /// inversion for the 256 points.
-    pub fn init(p: Edwards25519) Comb {
-        var points: [rows * row_length]Projective = undefined;
+    /// Fills `comb` with the comb of `p` *IN VARIABLE TIME*, for a public
+    /// point: per row a doubling, six additions and five doublings to the
+    /// next, and one inversion for the 256 points. It works in place, as
+    /// the comb is 24 KiB: each multiple is written in projective form
+    /// where its affine form then goes, which is as big.
+    pub fn init(comb: *Comb, p: Edwards25519) void {
+        const points = std.mem.bytesAsValue([rows * row_length]Projective, std.mem.asBytes(&comb.entries));
         var row_base = p;
         for (0..rows) |i| {
             const multiples = points[i * row_length ..][0..row_length];
@@ -452,9 +456,7 @@ pub const Comb = extern struct {
             row_base = next.dbl().toExtended();
         }
         var products: [rows * row_length]Fe = undefined;
-        var comb: Comb = undefined;
-        Precomputed.fromPublicPoints(&points, &products, &comb.entries);
-        return comb;
+        Precomputed.fromPublicPoints(points, &products, &comb.entries);
     }
 };
 
@@ -568,7 +570,8 @@ test "mulDoubleBaseComb gives mulDoubleBaseVartime's products, and the comb of B
         random.bytes(&k);
         k[31] &= 0x1f;
         const big_a = mulBase(k);
-        const comb: Comb = .init(big_a);
+        var comb: Comb = undefined;
+        comb.init(big_a);
         for (0..8) |i| {
             var a: [32]u8 = undefined;
             var b: [32]u8 = undefined;
@@ -588,7 +591,8 @@ test "mulDoubleBaseComb gives mulDoubleBaseVartime's products, and the comb of B
             try testing.expectEqualSlices(u8, &expected.toBytesPublic(), &ours.toProjective().toBytesPublic());
         }
         if (round == 0) {
-            const of_base: Comb = .init(Edwards25519.basePoint);
+            var of_base: Comb = undefined;
+            of_base.init(Edwards25519.basePoint);
             for (0..rows) |i| for (of_base.row(i), &base_table[i]) |ours, theirs| {
                 try testing.expectEqualSlices(u8, &theirs.y_plus_x.toBytes(), &ours.y_plus_x.toBytes());
                 try testing.expectEqualSlices(u8, &theirs.y_minus_x.toBytes(), &ours.y_minus_x.toBytes());
