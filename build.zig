@@ -1,5 +1,9 @@
 const std = @import("std");
 
+/// The libolm release whose ABI the C libraries carry. The shared library's
+/// name is libolm.so.3, as libolm's is.
+const libolm_version: std.SemanticVersion = .{ .major = 3, .minor = 2, .patch = 16 };
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -11,9 +15,125 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // libolm's C API, as a shared and a static library with its headers
+    // and a pkg-config file.
+    const c_api = b.createModule(.{
+        .root_source_file = b.path("src/c.zig"),
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
+    });
+    const shared = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "olm",
+        .root_module = c_api,
+        .version = libolm_version,
+    });
+    // The library holds no C, so it needs no sanitizer runtime, and one it
+    // exported could clash with the program's own.
+    shared.bundle_ubsan_rt = false;
+    shared.installHeadersDirectory(b.path("include/olm"), "olm", .{});
+    b.installArtifact(shared);
+    const static = b.addLibrary(.{
+        .linkage = .static,
+        .name = "olm",
+        .root_module = c_api,
+    });
+    b.installArtifact(static);
+    // The configurer does not know the install prefix, so the file finds
+    // it from where it lies, as pkg-config's `pcfiledir` allows.
+    const pkg_config = b.addWriteFiles().add("olm.pc", b.fmt(
+        \\prefix=${{pcfiledir}}/../..
+        \\exec_prefix=${{prefix}}
+        \\libdir=${{prefix}}/lib
+        \\includedir=${{prefix}}/include
+        \\
+        \\Name: olm
+        \\Description: Olm and Megolm, Matrix's end-to-end encryption, with libolm's API
+        \\Version: {f}
+        \\Cflags: -I${{includedir}}
+        \\Libs: -L${{libdir}} -lolm
+        \\
+    , .{libolm_version}));
+    b.getInstallStep().dependOn(&b.addInstallFile(pkg_config, "lib/pkgconfig/olm.pc").step);
+
+    // The steps that build the rivals exist only in olm's own build, and
+    // each fetches what it needs only when it runs.
+    if (b.isRoot()) addLibolmTests(b, target, optimize, shared);
+
     const test_step = b.step("test", "Run the tests");
-    const unit_tests = b.addTest(.{ .name = "olm", .root_module = olm });
-    const run_unit_tests = b.addRunArtifact(unit_tests);
-    run_unit_tests.has_side_effects = true;
-    test_step.dependOn(&run_unit_tests.step);
+    for ([_]*std.Build.Module{ olm, c_api }, [_][]const u8{ "olm", "c-api" }) |module, name| {
+        const tests = b.addTest(.{ .name = name, .root_module = module });
+        const run_tests = b.addRunArtifact(tests);
+        run_tests.has_side_effects = true;
+        test_step.dependOn(&run_tests.step);
+    }
+}
+
+/// libolm's tests that use only its public API. The others test its
+/// internal C++ classes and primitives through headers that are not part of
+/// the API (base64, crypto, list, megolm, message, ratchet, session), or
+/// SAS and PK encryption, which this library leaves out (pk, sas).
+const libolm_api_tests = [_][]const u8{
+    "group_session",
+    "olm",
+    "olm_decrypt",
+    "olm_sha256",
+    "olm_signature",
+    "olm_using_malloc",
+};
+
+/// Builds libolm's own tests against this library's headers and shared
+/// library, and runs each.
+fn addLibolmTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, shared: *std.Build.Step.Compile) void {
+    const step = b.step("libolm-tests", "Run libolm 3.2.16's own API tests against this library");
+    const libolm = b.dependencyStep(step, "libolm", .{}) orelse return;
+    for (libolm_api_tests) |name| {
+        const module = b.createModule(.{ .target = target, .optimize = optimize, .link_libcpp = true });
+        // This library's headers come with `shared`; libolm's own stay out.
+        module.addIncludePath(libolm.path("tests/include"));
+        module.addCSourceFile(.{ .file = libolm.path(b.fmt("tests/test_{s}.cpp", .{name})), .flags = &.{"-std=c++11"} });
+        module.linkLibrary(shared);
+        const exe = b.addExecutable(.{ .name = b.fmt("test_{s}", .{name}), .root_module = module });
+        const run = b.addRunArtifact(exe);
+        run.has_side_effects = true;
+        step.dependOn(&run.step);
+    }
+}
+
+/// libolm 3.2.16, built from its sources as its CMake build lists them, with
+/// its release flags. Only the steps that measure against libolm or check
+/// against it use it.
+fn addLibolm(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTarget) ?*std.Build.Step.Compile {
+    const libolm = b.dependencyStep(step, "libolm", .{}) orelse return null;
+    const module = b.createModule(.{ .target = target, .optimize = .fast, .link_libcpp = true });
+    module.addIncludePath(libolm.path("include"));
+    module.addIncludePath(libolm.path("lib"));
+    module.addCMacro("OLMLIB_VERSION_MAJOR", "3");
+    module.addCMacro("OLMLIB_VERSION_MINOR", "2");
+    module.addCMacro("OLMLIB_VERSION_PATCH", "16");
+    module.addCMacro("NDEBUG", "1");
+    module.addCSourceFiles(.{
+        .root = libolm.path(""),
+        .files = &.{
+            "src/account.cpp", "src/base64.cpp",  "src/cipher.cpp", "src/crypto.cpp",
+            "src/memory.cpp",  "src/message.cpp", "src/pickle.cpp", "src/ratchet.cpp",
+            "src/session.cpp", "src/utility.cpp", "src/pk.cpp",     "src/olm.cpp",
+        },
+        // libolm's list.hh defines an assignment it never uses that today's
+        // clang rejects; delayed parsing leaves it unread, as it is unused.
+        .flags = &.{ "-std=c++11", "-O3", "-fdelayed-template-parsing" },
+    });
+    module.addCSourceFiles(.{
+        .root = libolm.path(""),
+        .files = &.{
+            "src/sas.c",                      "src/ed25519.c",
+            "src/error.c",                    "src/inbound_group_session.c",
+            "src/megolm.c",                   "src/outbound_group_session.c",
+            "src/pickle_encoding.c",          "lib/crypto-algorithms/aes.c",
+            "lib/crypto-algorithms/sha256.c", "lib/curve25519-donna/curve25519-donna.c",
+        },
+        .flags = &.{ "-std=c99", "-O3" },
+    });
+    return b.addLibrary(.{ .linkage = .static, .name = "libolm", .root_module = module });
 }

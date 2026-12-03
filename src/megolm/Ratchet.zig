@@ -167,4 +167,3 @@ test "advanceTo wraps around as libolm's test_megolm.cpp expects" {
     b.advanceTo(0);
     try testing.expectEqualSlices(u8, b.bytes(), a.bytes());
 }
-
