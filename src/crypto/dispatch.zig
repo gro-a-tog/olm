@@ -2,12 +2,15 @@
 //! it that suits the processor.
 //!
 //! The build compiles the kernel for the target, as the module `kernel`,
-//! and on x86-64 twice more, each from a copy of its sources: for
-//! x86-64-v3 with AES-NI, as `kernel_x86_64_v3`, the AVX2, BMI2, FMA,
-//! MOVBE and AES of every Haswell and Zen, which the kernel's vectors,
-//! 64-bit products and AES (`kernel/aes.zig`) use; and for that with the
-//! SHA extensions, as `kernel_x86_64_v3_sha`, which Zen and Intel's cores
-//! from Ice Lake have and the kernel's SHA-256 (`kernel/sha256.zig`) uses.
+//! and on x86-64 three times more, each from a copy of its sources: for
+//! x86-64-v2 with AES-NI and PCLMUL, as `kernel_x86_64_v2_aes`, which every
+//! x86-64 with AES-NI has, from Westmere, Sandy Bridge and Ivy Bridge to
+//! the Atom cores, and whose AES the kernel's AES (`kernel/aes.zig`) then
+//! uses; for x86-64-v3 with AES-NI, as `kernel_x86_64_v3`, the AVX2, BMI2,
+//! FMA, MOVBE and AES of every Haswell and Zen, which the kernel's vectors,
+//! 64-bit products and AES use; and for that with the SHA extensions, as
+//! `kernel_x86_64_v3_sha`, which Zen and Intel's cores from Ice Lake have
+//! and the kernel's SHA-256 (`kernel/sha256.zig`) uses.
 //! std's own AES and SHA-256 follow the program's root module, so the
 //! kernel holds copies of them that follow its build. One library then
 //! runs on every x86-64 and takes the fastest code the processor can run.
@@ -27,15 +30,21 @@ const std = @import("std");
 const builtin = @import("builtin");
 const portable = @import("kernel");
 const is_x86_64 = builtin.cpu.arch == .x86_64;
+const x86_64_v2_aes = if (is_x86_64) @import("kernel_x86_64_v2_aes") else portable;
 const x86_64_v3 = if (is_x86_64) @import("kernel_x86_64_v3") else portable;
 const x86_64_v3_sha = if (is_x86_64) @import("kernel_x86_64_v3_sha") else portable;
 
 /// The builds, each needing more of the processor than the one before.
 const Level = enum(u8) {
     target = 1,
-    x86_64_v3 = 2,
-    x86_64_v3_sha = 3,
+    x86_64_v2_aes = 2,
+    x86_64_v3 = 3,
+    x86_64_v3_sha = 4,
 };
+
+/// The features of x86-64-v2 that code generation may use, beyond the
+/// baseline's, and AES and PCLMUL.
+const v2_aes_features = .{ .aes, .cx16, .pclmul, .popcnt, .sahf, .sse3, .sse4_1, .sse4_2, .ssse3 };
 
 /// The features of x86-64-v3 that code generation may use, beyond those
 /// of x86-64-v2 and the baseline, and AES.
@@ -43,15 +52,18 @@ const v3_features = .{ .aes, .avx, .avx2, .bmi, .bmi2, .cx16, .f16c, .fma, .lzcn
 
 /// The highest level whose features the target has already, so that its
 /// build is at least as fast as that level's. On other architectures it
-/// is the highest, so that no call leaves the target's build.
+/// is the highest, so that no call leaves the target's build. A target
+/// with x86-64-v3 but not PCLMUL counts as having the v2 build's level,
+/// since its own build is faster than that one in all but PCLMUL, which
+/// nothing here uses.
 const target_level: Level = if (!is_x86_64)
     .x86_64_v3_sha
-else if (!std.Target.x86.featureSetHasAll(builtin.cpu.features, v3_features))
-    .target
-else if (!std.Target.x86.featureSetHas(builtin.cpu.features, .sha))
-    .x86_64_v3
+else if (std.Target.x86.featureSetHasAll(builtin.cpu.features, v3_features))
+    if (std.Target.x86.featureSetHas(builtin.cpu.features, .sha)) .x86_64_v3_sha else .x86_64_v3
+else if (std.Target.x86.featureSetHasAll(builtin.cpu.features, v2_aes_features))
+    .x86_64_v2_aes
 else
-    .x86_64_v3_sha;
+    .target;
 
 /// The build that serves `wanted`: the target's for every level the target
 /// has already.
@@ -59,6 +71,7 @@ fn Kernel(comptime wanted: Level) type {
     if (@backingInt(wanted) <= @backingInt(target_level)) return portable;
     return switch (wanted) {
         .target => portable,
+        .x86_64_v2_aes => x86_64_v2_aes,
         .x86_64_v3 => x86_64_v3,
         .x86_64_v3_sha => x86_64_v3_sha,
     };
@@ -87,22 +100,28 @@ fn detect() Level {
 /// registers the operating system saves, by the bits that std's
 /// `detectNativeFeatures` reads for them.
 fn processorLevel() Level {
-    if (cpuid(0, 0).eax < 7) return .target;
-    // SSE3 0, SSSE3 9, FMA 12, CX16 13, SSE4.1 19, SSE4.2 20, MOVBE 22,
-    // POPCNT 23, AES 25, XSAVE 26, OSXSAVE 27, AVX 28 and F16C 29.
-    const leaf1: u32 = mask(&.{ 0, 9, 12, 13, 19, 20, 22, 23, 25, 26, 27, 28, 29 });
-    if (cpuid(1, 0).ecx & leaf1 != leaf1) return .target;
+    const max_leaf = cpuid(0, 0).eax;
+    if (max_leaf < 1) return .target;
+    if (cpuid(0x80000000, 0).eax < 0x80000001) return .target;
+    const extended_ecx = cpuid(0x80000001, 0).ecx;
+    const leaf1_ecx = cpuid(1, 0).ecx;
+    // SSE3 0, PCLMULQDQ 1, SSSE3 9, CX16 13, SSE4.1 19, SSE4.2 20,
+    // POPCNT 23 and AES 25, and LAHF/SAHF 0 of the extended leaf.
+    const v2_aes: u32 = mask(&.{ 0, 1, 9, 13, 19, 20, 23, 25 });
+    if (leaf1_ecx & v2_aes != v2_aes or extended_ecx & mask(&.{0}) == 0) return .target;
+    if (max_leaf < 7) return .x86_64_v2_aes;
+    // FMA 12, MOVBE 22, XSAVE 26, OSXSAVE 27, AVX 28 and F16C 29.
+    const leaf1: u32 = mask(&.{ 12, 22, 26, 27, 28, 29 });
+    if (leaf1_ecx & leaf1 != leaf1) return .x86_64_v2_aes;
     // The SSE and AVX state in XCR0, which XGETBV may read now that
     // OSXSAVE is known.
-    if (getXcr0() & 0b110 != 0b110) return .target;
+    if (getXcr0() & 0b110 != 0b110) return .x86_64_v2_aes;
     // BMI 3, AVX2 5 and BMI2 8.
     const leaf7: u32 = mask(&.{ 3, 5, 8 });
     const leaf7_ebx = cpuid(7, 0).ebx;
-    if (leaf7_ebx & leaf7 != leaf7) return .target;
-    if (cpuid(0x80000000, 0).eax < 0x80000001) return .target;
-    // LAHF/SAHF 0 and LZCNT 5.
-    const extended: u32 = mask(&.{ 0, 5 });
-    if (cpuid(0x80000001, 0).ecx & extended != extended) return .target;
+    if (leaf7_ebx & leaf7 != leaf7) return .x86_64_v2_aes;
+    // LZCNT 5 of the extended leaf.
+    if (extended_ecx & mask(&.{5}) == 0) return .x86_64_v2_aes;
     // SHA 29.
     if (leaf7_ebx & mask(&.{29}) == 0) return .x86_64_v3;
     return .x86_64_v3_sha;
@@ -189,7 +208,7 @@ pub const batch_key_length = portable.ed25519.batch_key_bytes.length;
 pub const batch_key_alignment = portable.ed25519.batch_key_bytes.alignment;
 
 comptime {
-    for ([_]type{ x86_64_v3, x86_64_v3_sha }) |kernel| {
+    for ([_]type{ x86_64_v2_aes, x86_64_v3, x86_64_v3_sha }) |kernel| {
         std.debug.assert(kernel.ed25519.PublicKey.decoded_length == decoded_key_length);
         std.debug.assert(kernel.hmac.state_bytes.length == hmac_state_length);
         std.debug.assert(kernel.hmac.state_bytes.alignment == hmac_state_alignment);
@@ -343,7 +362,7 @@ pub fn aes256CbcDecrypt(key: [32]u8, dst: []u8, src: []const u8, iv: [16]u8) Aes
 test "each build the processor can run agrees with the target's" {
     if (target_level == .x86_64_v3_sha) return error.SkipZigTest;
     const chosen = level();
-    inline for (.{ Level.x86_64_v3, Level.x86_64_v3_sha }) |l| {
+    inline for (.{ Level.x86_64_v2_aes, Level.x86_64_v3, Level.x86_64_v3_sha }) |l| {
         if (@backingInt(l) > @backingInt(target_level) and @backingInt(l) <= @backingInt(chosen)) {
             try expectSameAsTarget(Kernel(l));
         }

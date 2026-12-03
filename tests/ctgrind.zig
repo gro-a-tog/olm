@@ -1,0 +1,247 @@
+//! The constant-time check, by the ctgrind method: under valgrind's
+//! memcheck, `std.crypto.timing_safe.classify` marks a secret's bytes
+//! undefined, memcheck reports each branch and each address computed from
+//! them, and `declassify` marks an output defined once it is meant to be
+//! public. `zig build ctgrind` builds this program as a release is built,
+//! for the baseline processor and for x86-64-v3 with AES-NI, and runs each
+//! under valgrind, which fails on any report.
+//!
+//! It checks the kernel's builds directly, the target's, x86-64-v2 with
+//! AES-NI and x86-64-v3, whichever the processor would choose, and the
+//! library's API above them: Ed25519 key generation and
+//! signing, X25519 key generation and shared secrets, base64 of a secret
+//! both ways, HMAC-SHA-256 and HKDF, AES-256-CBC, the cipher's MAC check,
+//! and the Megolm ratchet. Each case computes its result from inputs that
+//! are not marked, then again from marked ones, and compares the two.
+//!
+//! valgrind cannot run the SHA extensions, so the kernel's build for them
+//! is not checked here; it is the build for x86-64-v3 with std's SHA-256 in
+//! the processor's instructions. A build without AES-NI computes AES in
+//! software, which reads tables at addresses that depend on the secret
+//! (`std/crypto/aes/soft.zig`); the program says so and checks it only
+//! when given the argument `all`, which shows memcheck's reports.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const olm = @import("olm");
+const portable = @import("kernel");
+const x86_64_v2_aes = if (builtin.cpu.arch == .x86_64) @import("kernel_x86_64_v2_aes") else portable;
+const x86_64_v3 = if (builtin.cpu.arch == .x86_64) @import("kernel_x86_64_v3") else portable;
+const classify = std.crypto.timing_safe.classify;
+const declassify = std.crypto.timing_safe.declassify;
+
+pub fn main(init: std.process.Init) !void {
+    if (std.valgrind.runningOnValgrind() == 0) std.process.fatal("run this under valgrind, as `zig build ctgrind` does", .{});
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const all = args.len > 1 and std.mem.eql(u8, args[1], "all");
+
+    var stdout_buffer: [1024]u8 = undefined;
+    var stdout_writer = std.Io.File.stdout().writer(init.io, &stdout_buffer);
+    const out = &stdout_writer.interface;
+
+    try checkKernel(portable, "the target's kernel", all, out);
+    if (x86_64_v2_aes != portable) {
+        // valgrind's processor runs x86-64-v2 with AES-NI and PCLMUL when
+        // the library chose a build at least that high, or the target has
+        // them already.
+        const target_has_v2_aes = std.Target.x86.featureSetHasAll(builtin.cpu.features, .{ .aes, .pclmul, .sse4_2, .popcnt });
+        if (target_has_v2_aes or !std.mem.eql(u8, olm.kernelBuildName(), "the target's")) {
+            try checkKernel(x86_64_v2_aes, "the x86-64-v2 kernel with AES-NI", all, out);
+        } else {
+            try out.print("skipped the x86-64-v2 kernel with AES-NI: valgrind's processor lacks a feature it needs\n", .{});
+        }
+    }
+    if (x86_64_v3 != portable) {
+        // valgrind's processor runs x86-64-v3 with AES-NI when the library
+        // chose a build at least that high, or the target has it already.
+        const target_has_v3 = std.Target.x86.featureSetHasAll(builtin.cpu.features, .{ .aes, .avx2, .bmi2, .fma, .movbe });
+        if (target_has_v3 or !std.mem.eql(u8, olm.kernelBuildName(), "the target's")) {
+            try checkKernel(x86_64_v3, "the x86-64-v3 kernel", all, out);
+        } else {
+            try out.print("skipped the x86-64-v3 kernel: valgrind's processor lacks a feature it needs\n", .{});
+        }
+    }
+    try checkLibrary(out);
+    try out.flush();
+}
+
+fn expect(ok: bool, comptime what: []const u8) void {
+    if (!ok) std.process.fatal("{s} gave a different result from marked inputs", .{what});
+}
+
+fn checkKernel(comptime kernel: type, comptime name: []const u8, all: bool, out: *std.Io.Writer) !void {
+    var prng: std.Random.DefaultPrng = .init(0xc7);
+    const random = prng.random();
+    const msg = "a message to sign";
+    for (0..4) |_| {
+        // Ed25519: a public key and a signature from an expanded secret.
+        var expanded: [64]u8 = undefined;
+        random.bytes(&expanded);
+        std.crypto.ecc.Edwards25519.scalar.clamp(expanded[0..32]);
+        const public_key = kernel.ed25519.publicKey(expanded[0..32].*);
+        const signature = kernel.ed25519.sign(&expanded, public_key, msg);
+        var marked_expanded = expanded;
+        classify(&marked_expanded);
+        var marked_public_key = kernel.ed25519.publicKey(marked_expanded[0..32].*);
+        declassify(&marked_public_key);
+        expect(std.mem.eql(u8, &public_key, &marked_public_key), "ed25519.publicKey");
+        var marked_signature = kernel.ed25519.sign(&marked_expanded, public_key, msg);
+        declassify(&marked_signature);
+        expect(std.mem.eql(u8, &signature, &marked_signature), "ed25519.sign");
+
+        // X25519: a public key and a shared secret, and a point of small
+        // order, whose error is public.
+        var secret: [32]u8 = undefined;
+        random.bytes(&secret);
+        var peer_secret: [32]u8 = undefined;
+        random.bytes(&peer_secret);
+        const peer = kernel.x25519.recoverPublicKey(peer_secret);
+        const shared = try kernel.x25519.scalarmult(secret, peer);
+        var marked_secret = secret;
+        classify(&marked_secret);
+        var marked_x_public = kernel.x25519.recoverPublicKey(marked_secret);
+        declassify(&marked_x_public);
+        expect(std.mem.eql(u8, &kernel.x25519.recoverPublicKey(secret), &marked_x_public), "x25519.recoverPublicKey");
+        var marked_shared = try kernel.x25519.scalarmult(marked_secret, peer);
+        declassify(&marked_shared);
+        expect(std.mem.eql(u8, &shared, &marked_shared), "x25519.scalarmult");
+        const small_order: [32]u8 = @splat(0);
+        expect(kernel.x25519.scalarmult(marked_secret, small_order) == error.IdentityElement, "x25519.scalarmult of a small order");
+
+        // base64 of a secret, and back, strict and lax.
+        var encoded: [kernel.base64.encodedLength(expanded.len)]u8 = undefined;
+        kernel.base64.encode(&encoded, &expanded);
+        var marked_encoded: [encoded.len]u8 = undefined;
+        kernel.base64.encode(&marked_encoded, &marked_expanded);
+        var decoded: [expanded.len]u8 = undefined;
+        try kernel.base64.decode(&decoded, &marked_encoded);
+        declassify(&decoded);
+        expect(std.mem.eql(u8, &expanded, &decoded), "base64.decode");
+        kernel.base64.decodeLax(&decoded, &marked_encoded);
+        declassify(&decoded);
+        expect(std.mem.eql(u8, &expanded, &decoded), "base64.decodeLax");
+        declassify(&marked_encoded);
+        expect(std.mem.eql(u8, &encoded, &marked_encoded), "base64.encode");
+
+        // HMAC-SHA-256 and HKDF under a secret key.
+        var mac: [32]u8 = undefined;
+        kernel.hmac.HmacSha256.create(&mac, msg, &secret);
+        var marked_mac: [32]u8 = undefined;
+        kernel.hmac.HmacSha256.create(&marked_mac, msg, &marked_secret);
+        declassify(&marked_mac);
+        expect(std.mem.eql(u8, &mac, &marked_mac), "hmac.HmacSha256.create");
+        var okm: [80]u8 = undefined;
+        kernel.hmac.HkdfSha256.derive(&okm, "", &secret, "OLM_KEYS");
+        var marked_okm: [80]u8 = undefined;
+        kernel.hmac.HkdfSha256.derive(&marked_okm, "", &marked_secret, "OLM_KEYS");
+
+        // AES-256-CBC under the derived key, of a secret plaintext.
+        if (kernel.aes_cbc.aes256.has_hardware_support or all) {
+            var ciphertext: [kernel.aes_cbc.paddedLength(expanded.len)]u8 = undefined;
+            kernel.aes_cbc.aes256.encrypt(okm[0..32].*, &ciphertext, &expanded, okm[64..80].*);
+            var marked_ciphertext: [ciphertext.len]u8 = undefined;
+            kernel.aes_cbc.aes256.encrypt(marked_okm[0..32].*, &marked_ciphertext, &marked_expanded, marked_okm[64..80].*);
+            declassify(&marked_ciphertext);
+            expect(std.mem.eql(u8, &ciphertext, &marked_ciphertext), "aes_cbc.aes256.encrypt");
+            var plaintext: [ciphertext.len]u8 = undefined;
+            var length = try kernel.aes_cbc.aes256.decrypt(marked_okm[0..32].*, &plaintext, &ciphertext, marked_okm[64..80].*);
+            declassify(&length);
+            declassify(&plaintext);
+            expect(std.mem.eql(u8, &expanded, plaintext[0..length]), "aes_cbc.aes256.decrypt");
+        }
+    }
+    try out.print("checked {s}: ed25519, x25519, base64, hmac and hkdf{s}\n", .{
+        name,
+        if (kernel.aes_cbc.aes256.has_hardware_support) ", aes-256-cbc with the processor's AES" else if (all) ", aes-256-cbc in software" else
+            \\; not aes-256-cbc, which this build computes in software,
+            \\  whose tables std reads at addresses that depend on the secret
+        ,
+    });
+}
+
+fn checkLibrary(out: *std.Io.Writer) !void {
+    const msg = "a message to sign";
+    var seed: [32]u8 = @splat(0x5e);
+    seed[0] = 0x01;
+
+    // Ed25519 key generation from a seed, and a signature.
+    const key_pair = olm.ed25519.KeyPair.generateDeterministic(seed);
+    const signature = key_pair.sign(msg);
+    var marked_seed = seed;
+    classify(&marked_seed);
+    var marked_pair = olm.ed25519.KeyPair.generateDeterministic(marked_seed);
+    declassify(&marked_pair.public_key);
+    expect(std.mem.eql(u8, &key_pair.public_key, &marked_pair.public_key), "ed25519.KeyPair.generateDeterministic");
+    var marked_signature = marked_pair.sign(msg);
+    declassify(&marked_signature);
+    expect(std.mem.eql(u8, &signature, &marked_signature), "ed25519.KeyPair.sign");
+
+    // X25519 key generation, and a shared secret.
+    const peer = olm.x25519.generateDeterministic(@splat(0x77));
+    const x_pair = olm.x25519.generateDeterministic(seed);
+    var marked_x_pair = olm.x25519.generateDeterministic(marked_seed);
+    declassify(&marked_x_pair.public_key);
+    expect(std.mem.eql(u8, &x_pair.public_key, &marked_x_pair.public_key), "x25519.generateDeterministic");
+    const shared = try olm.x25519.scalarmult(seed, peer.public_key);
+    var marked_shared = try olm.x25519.scalarmult(marked_seed, peer.public_key);
+    declassify(&marked_shared);
+    expect(std.mem.eql(u8, &shared, &marked_shared), "x25519.scalarmult");
+
+    // base64 of a secret key, as the C API and pickles carry it.
+    var encoded: [olm.base64.encodedLength(seed.len)]u8 = undefined;
+    _ = olm.base64.encode(&encoded, &seed);
+    var marked_encoded: [encoded.len]u8 = undefined;
+    _ = olm.base64.encode(&marked_encoded, &marked_seed);
+    var decoded: [seed.len]u8 = undefined;
+    _ = try olm.base64.decode(&decoded, &marked_encoded);
+    declassify(&decoded);
+    expect(std.mem.eql(u8, &seed, &decoded), "base64.decode");
+    _ = try olm.base64.decodeLax(&decoded, &marked_encoded);
+    declassify(&decoded);
+    expect(std.mem.eql(u8, &seed, &decoded), "base64.decodeLax");
+    declassify(&marked_encoded);
+    expect(std.mem.eql(u8, &encoded, &marked_encoded), "base64.encode");
+
+    // The cipher: HKDF, AES-256-CBC, HMAC-SHA-256 and the MAC check.
+    const plaintext = "the plaintext of a message, longer than one block";
+    var marked_plaintext = plaintext.*;
+    classify(&marked_plaintext);
+    var keys = olm.cipher.Keys.derive(&seed, olm.cipher.info.megolm);
+    var marked_keys = olm.cipher.Keys.derive(&marked_seed, olm.cipher.info.megolm);
+    var ciphertext: [olm.cipher.ciphertextLength(plaintext.len)]u8 = undefined;
+    keys.encrypt(&ciphertext, plaintext);
+    var marked_ciphertext: [ciphertext.len]u8 = undefined;
+    marked_keys.encrypt(&marked_ciphertext, &marked_plaintext);
+    declassify(&marked_ciphertext);
+    expect(std.mem.eql(u8, &ciphertext, &marked_ciphertext), "cipher.Keys.encrypt");
+    const mac = keys.authenticate(&ciphertext);
+    var marked_mac = marked_keys.authenticate(&ciphertext);
+    declassify(&marked_mac);
+    expect(std.mem.eql(u8, &mac, &marked_mac), "cipher.Keys.authenticate");
+    var is_authentic = marked_keys.isAuthentic(&ciphertext, &mac);
+    declassify(&is_authentic);
+    expect(is_authentic, "cipher.Keys.isAuthentic");
+    var decrypted: [ciphertext.len]u8 = undefined;
+    var length = try marked_keys.decrypt(&decrypted, &ciphertext);
+    declassify(&length);
+    declassify(&decrypted);
+    expect(std.mem.eql(u8, plaintext, decrypted[0..length]), "cipher.Keys.decrypt");
+    keys.deinit();
+    marked_keys.deinit();
+
+    // The Megolm ratchet, whose counter is public and whose parts are not.
+    var parts: [olm.megolm.Ratchet.length]u8 = undefined;
+    for (&parts, 0..) |*b, i| b.* = @truncate(i *% 13);
+    var ratchet: olm.megolm.Ratchet = .init(&parts, 0x00fe_fffe);
+    ratchet.advanceTo(0x0100_0203);
+    ratchet.advance();
+    var marked_parts = parts;
+    classify(&marked_parts);
+    var marked_ratchet: olm.megolm.Ratchet = .init(&marked_parts, 0x00fe_fffe);
+    marked_ratchet.advanceTo(0x0100_0203);
+    marked_ratchet.advance();
+    declassify(marked_ratchet.bytes());
+    expect(std.mem.eql(u8, ratchet.bytes(), marked_ratchet.bytes()), "megolm.Ratchet.advanceTo");
+
+    try out.print("checked the library, on the kernel build {s}: ed25519, x25519, base64, the cipher and the megolm ratchet\n", .{olm.kernelBuildName()});
+}
