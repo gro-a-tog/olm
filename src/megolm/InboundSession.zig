@@ -198,7 +198,7 @@ pub const BatchItem = struct {
 /// The signatures are checked as a batch (`ed25519.BatchVerifier`), at a
 /// little under half the cost of each alone once there are a few of them,
 /// and a bad one fails its own message and no other. It allocates
-/// nothing: the batch's scratch, about 80 KiB, is on the stack.
+/// nothing: the batch's scratch, about 40 KiB, is on the stack.
 pub fn decryptBatch(session: *InboundSession, items: []BatchItem) void {
     const One = struct {
         session: *InboundSession,
