@@ -3,11 +3,16 @@
 //! This holds the primitives the protocols are built from that std lacks
 //! in the form libolm uses: HMAC and HKDF over SHA-256 that keep their keyed
 //! state, AES-256-CBC with PKCS#7, Ed25519 with libolm's expanded secret
-//! keys, and base64 without padding, strict and as lax as libolm's.
+//! keys, and base64 without padding, strict and as lax as libolm's. On
+//! them sit the formats both protocols share: the cipher that keys AES and
+//! the MAC from one secret, the messages, and the encrypted pickles.
 
 const std = @import("std");
 
 pub const base64 = @import("base64.zig");
+pub const cipher = @import("cipher.zig");
+pub const message = @import("message.zig");
+pub const pickle = @import("pickle.zig");
 pub const ed25519 = @import("crypto/ed25519.zig");
 pub const aes_cbc = @import("crypto/aes_cbc.zig");
 pub const HmacSha256 = @import("crypto/hmac.zig").HmacSha256;
@@ -29,6 +34,9 @@ pub const verifyEd25519 = ed25519.verify;
 
 test {
     _ = base64;
+    _ = cipher;
+    _ = message;
+    _ = pickle;
     _ = ed25519;
     _ = aes_cbc;
     _ = @import("crypto/hmac.zig");
