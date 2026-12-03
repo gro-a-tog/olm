@@ -7,13 +7,16 @@
 //! them sit the formats both protocols share: the cipher that keys AES and
 //! the MAC from one secret, the messages, and the encrypted pickles.
 //!
-//! `Account` holds a device's identity and one-time keys. It has a fixed
-//! size and allocates nothing, and each operation that needs random bytes
-//! takes an `std.Io` or, in its `Deterministic` form, the bytes.
+//! `Account` holds a device's identity and one-time keys, and `Session` is
+//! an Olm session between two devices. Each has a fixed size and allocates
+//! nothing: messages go into buffers the caller provides, and each
+//! operation that needs random bytes takes an `std.Io` or, in its
+//! `Deterministic` form, the bytes.
 
 const std = @import("std");
 
 pub const Account = @import("Account.zig");
+pub const Session = @import("Session.zig");
 pub const base64 = @import("base64.zig");
 pub const cipher = @import("cipher.zig");
 pub const message = @import("message.zig");
@@ -39,6 +42,7 @@ pub const verifyEd25519 = ed25519.verify;
 
 test {
     _ = Account;
+    _ = Session;
     _ = base64;
     _ = cipher;
     _ = message;
