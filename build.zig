@@ -1,0 +1,246 @@
+const std = @import("std");
+
+/// The libolm release whose ABI the C libraries carry. The shared library's
+/// name is libolm.so.3, as libolm's is.
+const libolm_version: std.SemanticVersion = .{ .major = 3, .minor = 2, .patch = 16 };
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // The library, as a project that depends on olm imports it.
+    const olm = b.addModule("olm", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // libolm's C API, as a shared and a static library with its headers
+    // and a pkg-config file. C programs call it, so it runs on their libc:
+    // without it, std would expect the start-up code of a Zig program.
+    const c_api = b.createModule(.{
+        .root_source_file = b.path("src/c.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .pic = true,
+    });
+    const shared = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "olm",
+        .root_module = c_api,
+        .version = libolm_version,
+    });
+    // The library holds no C, so it needs no sanitizer runtime, and one it
+    // exported could clash with the program's own.
+    shared.bundle_ubsan_rt = false;
+    shared.installHeadersDirectory(b.path("include/olm"), "olm", .{});
+    b.installArtifact(shared);
+    const static = b.addLibrary(.{
+        .linkage = .static,
+        .name = "olm",
+        .root_module = c_api,
+    });
+    b.installArtifact(static);
+    // The configurer does not know the install prefix, so the file finds
+    // it from where it lies, as pkg-config's `pcfiledir` allows.
+    const pkg_config = b.addWriteFiles().add("olm.pc", b.fmt(
+        \\prefix=${{pcfiledir}}/../..
+        \\exec_prefix=${{prefix}}
+        \\libdir=${{prefix}}/lib
+        \\includedir=${{prefix}}/include
+        \\
+        \\Name: olm
+        \\Description: Olm and Megolm, Matrix's end-to-end encryption, with libolm's API
+        \\Version: {f}
+        \\Cflags: -I${{includedir}}
+        \\Libs: -L${{libdir}} -lolm
+        \\
+    , .{libolm_version}));
+    b.getInstallStep().dependOn(&b.addInstallFile(pkg_config, "lib/pkgconfig/olm.pc").step);
+
+    // The steps that build the rivals exist only in olm's own build, and
+    // each fetches what it needs only when it runs.
+    if (b.isRoot()) {
+        addLibolmTests(b, target, optimize, shared);
+        addLibolmInterop(b, target, optimize, olm);
+        addVodozemacInterop(b, static);
+        addBenchPrograms(b, target);
+    }
+
+    const test_step = b.step("test", "Run the tests");
+    for ([_]*std.Build.Module{ olm, c_api }, [_][]const u8{ "olm", "c-api" }) |module, name| {
+        const tests = b.addTest(.{ .name = name, .root_module = module });
+        const run_tests = b.addRunArtifact(tests);
+        run_tests.has_side_effects = true;
+        test_step.dependOn(&run_tests.step);
+    }
+}
+
+/// libolm's tests that use only its public API. The others test its
+/// internal C++ classes and primitives through headers that are not part of
+/// the API (base64, crypto, list, megolm, message, ratchet, session), or
+/// SAS and PK encryption, which this library leaves out (pk, sas).
+const libolm_api_tests = [_][]const u8{
+    "group_session",
+    "olm",
+    "olm_decrypt",
+    "olm_sha256",
+    "olm_signature",
+    "olm_using_malloc",
+};
+
+/// Builds libolm's own tests against this library's headers and shared
+/// library, and runs each.
+fn addLibolmTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, shared: *std.Build.Step.Compile) void {
+    const step = b.step("libolm-tests", "Run libolm 3.2.16's own API tests against this library");
+    const libolm = b.dependencyStep(step, "libolm", .{}) orelse return;
+    for (libolm_api_tests) |name| {
+        const module = b.createModule(.{ .target = target, .optimize = optimize, .link_libcpp = true });
+        // This library's headers come with `shared`; libolm's own stay out.
+        module.addIncludePath(libolm.path("tests/include"));
+        module.addCSourceFile(.{ .file = libolm.path(b.fmt("tests/test_{s}.cpp", .{name})), .flags = &.{"-std=c++11"} });
+        module.linkLibrary(shared);
+        const exe = b.addExecutable(.{ .name = b.fmt("test_{s}", .{name}), .root_module = module });
+        const run = b.addRunArtifact(exe);
+        run.has_side_effects = true;
+        step.dependOn(&run.step);
+    }
+}
+
+/// Tests that messages, keys and pickles cross between this library's Zig
+/// API and libolm's C API each way, and match byte for byte.
+fn addLibolmInterop(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, olm: *std.Build.Module) void {
+    const step = b.step("interop-libolm", "Check that this library and libolm 3.2.16 read what each other writes");
+    const libolm = addLibolm(b, step, target) orelse return;
+    const header = b.addTranslateC(.{
+        .root_source_file = libolm.source.path("include/olm/olm.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    header.addIncludePath(libolm.source.path("include"));
+    const module = b.createModule(.{
+        .root_source_file = b.path("tests/interop/libolm.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "olm", .module = olm },
+            .{ .name = "libolm", .module = header.createModule() },
+        },
+    });
+    module.linkLibrary(libolm.library);
+    const tests = b.addTest(.{ .name = "interop-libolm", .root_module = module });
+    const run = b.addRunArtifact(tests);
+    run.has_side_effects = true;
+    step.dependOn(&run.step);
+}
+
+/// Tests that messages, keys and pickles cross between this library's C API
+/// and vodozemac each way, and match byte for byte where both hold the same
+/// state. Cargo builds vodozemac in its own harness and target directory.
+fn addVodozemacInterop(b: *std.Build, static: *std.Build.Step.Compile) void {
+    const step = b.step("interop-vodozemac", "Check that this library and vodozemac 0.12.0 read what each other writes");
+    // Cargo takes the library's path from the environment, which a run step
+    // cannot fill from a lazy path, so a shell passes it on, made absolute
+    // since the linker runs in another directory.
+    const script = "OLM_STATIC_LIB=\"$(realpath \"$1\")\" exec cargo run --quiet --release --locked " ++
+        "--features interop --manifest-path \"$2\" --bin interop";
+    const run = b.addSystemCommand(&.{ "sh", "-c", script, "sh" });
+    run.addArtifactArg(static);
+    run.addFileArg(b.path("bench/vodozemac/Cargo.toml"));
+    run.has_side_effects = true;
+    step.dependOn(&run.step);
+}
+
+/// The benchmark's programs, each built for speed: `bench-olm` on this
+/// library's Zig API, `bench-olm-c` and `bench-libolm` on the C API of this
+/// library and of libolm, and vodozemac's, which cargo builds in its harness.
+/// `bench/run.sh` builds them and runs them.
+fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
+    const step = b.step("bench-programs", "Build the benchmark's programs for this library, libolm 3.2.16 and vodozemac 0.12.0");
+    const libolm = addLibolm(b, step, target) orelse return;
+
+    const olm = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = .fast });
+    const zig_api = b.addExecutable(.{ .name = "bench-olm", .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/olm.zig"),
+        .target = target,
+        .optimize = .fast,
+        .imports = &.{.{ .name = "olm", .module = olm }},
+    }) });
+    step.dependOn(&b.addInstallArtifact(zig_api, .{}).step);
+
+    // One program on libolm's header, linked to either C library.
+    const header = b.addTranslateC(.{
+        .root_source_file = libolm.source.path("include/olm/olm.h"),
+        .target = target,
+        .optimize = .fast,
+    });
+    header.addIncludePath(libolm.source.path("include"));
+    const ours = b.addLibrary(.{ .linkage = .static, .name = "olm", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/c.zig"),
+        .target = target,
+        .optimize = .fast,
+        .link_libc = true,
+    }) });
+    for ([_][]const u8{ "bench-olm-c", "bench-libolm" }, [_]*std.Build.Step.Compile{ ours, libolm.library }) |name, library| {
+        const module = b.createModule(.{
+            .root_source_file = b.path("bench/c_api.zig"),
+            .target = target,
+            .optimize = .fast,
+            .imports = &.{.{ .name = "libolm", .module = header.createModule() }},
+        });
+        module.linkLibrary(library);
+        step.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = name, .root_module = module }), .{}).step);
+    }
+
+    const cargo = b.addSystemCommand(&.{ "cargo", "build", "--quiet", "--release", "--locked", "--bin", "bench", "--manifest-path" });
+    cargo.addFileArg(b.path("bench/vodozemac/Cargo.toml"));
+    cargo.has_side_effects = true;
+    step.dependOn(&cargo.step);
+}
+
+/// libolm 3.2.16, built from its sources as its CMake build lists them, with
+/// its release flags. Only the steps that measure against libolm or check
+/// against it use it.
+const Libolm = struct {
+    /// The release's source tree.
+    source: *std.Build.Dependency,
+    library: *std.Build.Step.Compile,
+};
+
+fn addLibolm(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTarget) ?Libolm {
+    const libolm = b.dependencyStep(step, "libolm", .{}) orelse return null;
+    const module = b.createModule(.{ .target = target, .optimize = .fast, .link_libcpp = true });
+    module.addIncludePath(libolm.path("include"));
+    module.addIncludePath(libolm.path("lib"));
+    module.addCMacro("OLMLIB_VERSION_MAJOR", "3");
+    module.addCMacro("OLMLIB_VERSION_MINOR", "2");
+    module.addCMacro("OLMLIB_VERSION_PATCH", "16");
+    module.addCMacro("NDEBUG", "1");
+    module.addCSourceFiles(.{
+        .root = libolm.path(""),
+        .files = &.{
+            "src/account.cpp", "src/base64.cpp",  "src/cipher.cpp", "src/crypto.cpp",
+            "src/memory.cpp",  "src/message.cpp", "src/pickle.cpp", "src/ratchet.cpp",
+            "src/session.cpp", "src/utility.cpp", "src/pk.cpp",     "src/olm.cpp",
+        },
+        // libolm's list.hh defines an assignment it never uses that today's
+        // clang rejects; delayed parsing leaves it unread, as it is unused.
+        .flags = &.{ "-std=c++11", "-O3", "-fdelayed-template-parsing" },
+    });
+    module.addCSourceFiles(.{
+        .root = libolm.path(""),
+        .files = &.{
+            "src/sas.c",                      "src/ed25519.c",
+            "src/error.c",                    "src/inbound_group_session.c",
+            "src/megolm.c",                   "src/outbound_group_session.c",
+            "src/pickle_encoding.c",          "lib/crypto-algorithms/aes.c",
+            "lib/crypto-algorithms/sha256.c", "lib/curve25519-donna/curve25519-donna.c",
+        },
+        .flags = &.{ "-std=c99", "-O3" },
+    });
+    return .{
+        .source = libolm,
+        .library = b.addLibrary(.{ .linkage = .static, .name = "libolm", .root_module = module }),
+    };
+}

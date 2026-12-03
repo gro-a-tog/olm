@@ -1,0 +1,56 @@
+//! Olm and Megolm, Matrix's end-to-end encryption, on `std.crypto`.
+//!
+//! `Account` holds a device's identity and one-time keys, `Session` is an
+//! Olm session between two devices, and `megolm` has the group sessions of
+//! a room. Each has a fixed size and allocates nothing: messages go into
+//! buffers the caller provides, and each operation that needs random bytes
+//! takes an `std.Io` or, in its `Deterministic` form, the bytes.
+//!
+//! Beneath them are the primitives std lacks in the form libolm uses (HMAC
+//! and HKDF over SHA-256 that keep their keyed state, AES-256-CBC with
+//! PKCS#7, Ed25519 with libolm's expanded secret keys, and unpadded base64,
+//! strict and as lax as libolm's) and the formats both protocols share: the
+//! cipher, the messages and the encrypted pickles, byte for byte as the
+//! specification and libolm have them.
+
+const std = @import("std");
+
+pub const Account = @import("Account.zig");
+pub const Session = @import("Session.zig");
+pub const megolm = @import("megolm.zig");
+pub const base64 = @import("base64.zig");
+pub const cipher = @import("cipher.zig");
+pub const message = @import("message.zig");
+pub const pickle = @import("pickle.zig");
+pub const ed25519 = @import("crypto/ed25519.zig");
+pub const aes_cbc = @import("crypto/aes_cbc.zig");
+pub const HmacSha256 = @import("crypto/hmac.zig").HmacSha256;
+pub const HkdfSha256 = @import("crypto/hmac.zig").HkdfSha256;
+
+/// The libolm release whose API and formats this library reproduces, which
+/// `olm_get_library_version` reports.
+pub const libolm_version: std.SemanticVersion = .{ .major = 3, .minor = 2, .patch = 16 };
+
+/// SHA-256 of `input`, as libolm's `olm_sha256` computes before base64.
+pub fn sha256(input: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(input, &out, .{});
+    return out;
+}
+
+/// Checks an Ed25519 signature, as libolm's `olm_ed25519_verify` does.
+pub const verifyEd25519 = ed25519.verify;
+
+test {
+    _ = Account;
+    _ = Session;
+    _ = megolm;
+    _ = base64;
+    _ = cipher;
+    _ = message;
+    _ = pickle;
+    _ = ed25519;
+    _ = aes_cbc;
+    _ = @import("crypto/x25519.zig");
+    _ = @import("crypto/hmac.zig");
+}

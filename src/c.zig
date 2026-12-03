@@ -1,0 +1,1043 @@
+//! libolm's C API, as its last release, 3.2.16, has it: the same function
+//! names, arguments, errors and formats, over this library, so that a
+//! program built on libolm runs on this one unchanged. The headers are in
+//! `include/olm/`. This file is the root of the shared and static
+//! libraries; Zig programs use `root.zig` and see none of it.
+//!
+//! Each object lives in memory its caller provides, `olm_account_size()`
+//! bytes for an account, and keeps the error of its last failed call. A
+//! function that fails returns `olm_error()`, the largest `size_t`. Keys,
+//! messages and pickles cross the API in base64: input is decoded in place
+//! and as laxly as libolm decodes it, and output is written raw at the end
+//! of the caller's buffer and encoded in place from its start, as libolm
+//! does.
+//!
+//! The exports are written as Zig's own libc writes its functions
+//! (lib/c/string.zig): Zig types for C's, a pointer and a length made into
+//! a slice at the edge, and the library's errors turned into libolm's codes
+//! in one switch for each kind of call. libolm's SAS and PK encryption are
+//! left out.
+
+const std = @import("std");
+const x25519 = @import("crypto/x25519.zig");
+const olm = @import("root.zig");
+const Account = olm.Account;
+const Session = olm.Session;
+const OutboundGroupSession = olm.megolm.OutboundSession;
+const InboundGroupSession = olm.megolm.InboundSession;
+const base64 = olm.base64;
+const cipher = olm.cipher;
+const ed25519 = olm.ed25519;
+const message = olm.message;
+const pickling = olm.pickle;
+
+/// libolm's `enum OlmErrorCode`.
+pub const ErrorCode = enum(c_uint) {
+    success = 0,
+    not_enough_random = 1,
+    output_buffer_too_small = 2,
+    bad_message_version = 3,
+    bad_message_format = 4,
+    bad_message_mac = 5,
+    bad_message_key_id = 6,
+    invalid_base64 = 7,
+    bad_account_key = 8,
+    unknown_pickle_version = 9,
+    corrupted_pickle = 10,
+    bad_session_key = 11,
+    unknown_message_index = 12,
+    bad_legacy_account_pickle = 13,
+    bad_signature = 14,
+    input_buffer_too_small = 15,
+    sas_their_key_not_set = 16,
+    pickle_extra_data = 17,
+    _,
+
+    /// libolm's string for the code: its name without `OLM_`, but for the
+    /// last three, which kept it.
+    pub fn toString(code: ErrorCode) [*:0]const u8 {
+        return switch (code) {
+            .success => "SUCCESS",
+            .not_enough_random => "NOT_ENOUGH_RANDOM",
+            .output_buffer_too_small => "OUTPUT_BUFFER_TOO_SMALL",
+            .bad_message_version => "BAD_MESSAGE_VERSION",
+            .bad_message_format => "BAD_MESSAGE_FORMAT",
+            .bad_message_mac => "BAD_MESSAGE_MAC",
+            .bad_message_key_id => "BAD_MESSAGE_KEY_ID",
+            .invalid_base64 => "INVALID_BASE64",
+            .bad_account_key => "BAD_ACCOUNT_KEY",
+            .unknown_pickle_version => "UNKNOWN_PICKLE_VERSION",
+            .corrupted_pickle => "CORRUPTED_PICKLE",
+            .bad_session_key => "BAD_SESSION_KEY",
+            .unknown_message_index => "UNKNOWN_MESSAGE_INDEX",
+            .bad_legacy_account_pickle => "BAD_LEGACY_ACCOUNT_PICKLE",
+            .bad_signature => "BAD_SIGNATURE",
+            .input_buffer_too_small => "OLM_INPUT_BUFFER_TOO_SMALL",
+            .sas_their_key_not_set => "OLM_SAS_THEIR_KEY_NOT_SET",
+            .pickle_extra_data => "OLM_PICKLE_EXTRA_DATA",
+            _ => "UNKNOWN_ERROR",
+        };
+    }
+};
+
+/// What every function returns on failure, libolm's `(size_t)-1`.
+const failure = std.math.maxInt(usize);
+
+pub const OlmAccount = struct {
+    last_error: ErrorCode,
+    value: Account,
+};
+
+pub const OlmSession = struct {
+    last_error: ErrorCode,
+    value: Session,
+};
+
+pub const OlmUtility = struct {
+    last_error: ErrorCode,
+};
+
+pub const OlmOutboundGroupSession = struct {
+    last_error: ErrorCode,
+    value: OutboundGroupSession,
+};
+
+pub const OlmInboundGroupSession = struct {
+    last_error: ErrorCode,
+    value: InboundGroupSession,
+};
+
+// Helpers at the edge.
+
+fn fail(object: anytype, code: ErrorCode) usize {
+    object.last_error = code;
+    return failure;
+}
+
+/// The `len` bytes at `ptr`, which C may pass as NULL when `len` is zero.
+fn constBytes(ptr: ?[*]const u8, len: usize) []const u8 {
+    return if (len == 0) &.{} else ptr.?[0..len];
+}
+
+fn bytes(ptr: ?[*]u8, len: usize) []u8 {
+    return if (len == 0) &.{} else ptr.?[0..len];
+}
+
+/// Places a new object in `memory`, zeroed first as libolm zeroes it.
+fn place(comptime T: type, memory: *anyopaque) *T {
+    const object: *T = @ptrCast(@alignCast(memory));
+    clear(object);
+    return object;
+}
+
+/// Overwrites an object and leaves a fresh one, as libolm's `olm_clear_*`
+/// functions do.
+fn clear(object: anytype) void {
+    std.crypto.secureZero(u8, std.mem.asBytes(object));
+    object.* = std.mem.zeroes(@TypeOf(object.*));
+}
+
+/// Where in `out` to write `raw_length` bytes that `encodeInPlace` encodes:
+/// the end of the first `base64.encodedLength(raw_length)` bytes.
+fn rawSlot(out: []u8, raw_length: usize) []u8 {
+    const encoded_length = base64.encodedLength(raw_length);
+    return out[encoded_length - raw_length .. encoded_length];
+}
+
+fn encodeInPlace(out: []u8, raw_length: usize) usize {
+    return base64.encode(out, rawSlot(out, raw_length)).len;
+}
+
+/// Decodes `input` in place as libolm does; null when no encoding has its
+/// length.
+fn decodeInPlace(input: []u8) ?[]u8 {
+    return base64.decodeLax(input, input) catch null;
+}
+
+/// Decodes a public key, whose encoding must be of 32 bytes.
+fn decodeKey(input: []const u8) ?[32]u8 {
+    const length = base64.decodedLength(input.len) catch return null;
+    if (length != 32) return null;
+    var key: [32]u8 = undefined;
+    _ = base64.decodeLax(&key, input) catch unreachable;
+    return key;
+}
+
+fn unpickleErrorCode(err: anyerror) ErrorCode {
+    return switch (err) {
+        error.InvalidBase64 => .invalid_base64,
+        error.AuthenticationFailed => .bad_account_key,
+        error.UnknownPickleVersion => .unknown_pickle_version,
+        error.PickleExtraData => .pickle_extra_data,
+        error.BadLegacyAccountPickle => .bad_legacy_account_pickle,
+        else => .corrupted_pickle,
+    };
+}
+
+/// Reads `T` from a pickle, decoding the caller's buffer in place, and
+/// replaces the object's value only when the whole pickle reads.
+fn unpickle(object: anytype, key: ?[*]const u8, key_length: usize, pickled: ?[*]u8, pickled_length: usize) usize {
+    const T = @TypeOf(object.value);
+    const value = T.unpickleMode(constBytes(key, key_length), bytes(pickled, pickled_length), .lax) catch |err|
+        return fail(object, unpickleErrorCode(err));
+    object.value.deinit();
+    object.value = value;
+    return pickled_length;
+}
+
+fn pickle(object: anytype, key: ?[*]const u8, key_length: usize, pickled: ?[*]u8, pickled_length: usize) usize {
+    const encoded = object.value.pickle(constBytes(key, key_length), bytes(pickled, pickled_length)) catch
+        return fail(object, .output_buffer_too_small);
+    return encoded.len;
+}
+
+// error.h and the library's version.
+
+export fn _olm_error_to_string(code: ErrorCode) [*:0]const u8 {
+    return code.toString();
+}
+
+export fn olm_get_library_version(major: ?*u8, minor: ?*u8, patch: ?*u8) void {
+    if (major) |p| p.* = olm.libolm_version.major;
+    if (minor) |p| p.* = olm.libolm_version.minor;
+    if (patch) |p| p.* = olm.libolm_version.patch;
+}
+
+export fn olm_error() usize {
+    return failure;
+}
+
+// Accounts.
+
+export fn olm_account_size() usize {
+    return @sizeOf(OlmAccount);
+}
+
+export fn olm_account(memory: *anyopaque) *OlmAccount {
+    return place(OlmAccount, memory);
+}
+
+export fn olm_account_last_error(account: *const OlmAccount) [*:0]const u8 {
+    return account.last_error.toString();
+}
+
+export fn olm_account_last_error_code(account: *const OlmAccount) ErrorCode {
+    return account.last_error;
+}
+
+export fn olm_clear_account(account: *OlmAccount) usize {
+    clear(account);
+    return @sizeOf(OlmAccount);
+}
+
+export fn olm_pickle_account_length(account: *const OlmAccount) usize {
+    return account.value.pickledLength();
+}
+
+export fn olm_pickle_account(account: *OlmAccount, key: ?[*]const u8, key_length: usize, pickled: ?[*]u8, pickled_length: usize) usize {
+    return pickle(account, key, key_length, pickled, pickled_length);
+}
+
+export fn olm_unpickle_account(account: *OlmAccount, key: ?[*]const u8, key_length: usize, pickled: ?[*]u8, pickled_length: usize) usize {
+    return unpickle(account, key, key_length, pickled, pickled_length);
+}
+
+export fn olm_create_account_random_length(_: *const OlmAccount) usize {
+    return Account.seed_length;
+}
+
+/// Sets the account's identity keys from the random bytes, which it then
+/// zeroes, as libolm does; its one-time keys stay.
+export fn olm_create_account(account: *OlmAccount, random: ?[*]u8, random_length: usize) usize {
+    const seed = bytes(random, random_length);
+    defer std.crypto.secureZero(u8, seed);
+    if (seed.len < Account.seed_length) return fail(account, .not_enough_random);
+    account.value.ed25519_key = .generateDeterministic(seed[0..ed25519.seed_length].*);
+    account.value.curve25519_key = x25519.generateDeterministic(seed[ed25519.seed_length..][0..x25519.secret_length].*);
+    return 0;
+}
+
+export fn olm_account_identity_keys_length(_: *const OlmAccount) usize {
+    return Account.identity_keys_json_length;
+}
+
+export fn olm_account_identity_keys(account: *OlmAccount, identity_keys: ?[*]u8, identity_key_length: usize) usize {
+    const json = account.value.identityKeysJson(bytes(identity_keys, identity_key_length)) catch
+        return fail(account, .output_buffer_too_small);
+    return json.len;
+}
+
+export fn olm_account_signature_length(_: *const OlmAccount) usize {
+    return base64.encodedLength(ed25519.signature_length);
+}
+
+export fn olm_account_sign(
+    account: *OlmAccount,
+    msg: ?[*]const u8,
+    message_length: usize,
+    signature: ?[*]u8,
+    signature_length: usize,
+) usize {
+    const out = bytes(signature, signature_length);
+    if (out.len < base64.encodedLength(ed25519.signature_length)) return fail(account, .output_buffer_too_small);
+    rawSlot(out, ed25519.signature_length)[0..ed25519.signature_length].* = account.value.sign(constBytes(msg, message_length));
+    return encodeInPlace(out, ed25519.signature_length);
+}
+
+export fn olm_account_one_time_keys_length(account: *const OlmAccount) usize {
+    return account.value.oneTimeKeysJsonLength();
+}
+
+export fn olm_account_one_time_keys(account: *OlmAccount, one_time_keys: ?[*]u8, one_time_keys_length: usize) usize {
+    const json = account.value.oneTimeKeysJson(bytes(one_time_keys, one_time_keys_length)) catch
+        return fail(account, .output_buffer_too_small);
+    return json.len;
+}
+
+export fn olm_account_mark_keys_as_published(account: *OlmAccount) usize {
+    return account.value.markKeysAsPublished();
+}
+
+export fn olm_account_max_number_of_one_time_keys(_: *const OlmAccount) usize {
+    return Account.max_one_time_keys;
+}
+
+export fn olm_account_generate_one_time_keys_random_length(_: *const OlmAccount, number_of_keys: usize) usize {
+    return Account.key_seed_length *% number_of_keys;
+}
+
+export fn olm_account_generate_one_time_keys(
+    account: *OlmAccount,
+    number_of_keys: usize,
+    random: ?[*]u8,
+    random_length: usize,
+) usize {
+    const seed = bytes(random, random_length);
+    defer std.crypto.secureZero(u8, seed);
+    // libolm's product wraps and then reads past the buffer; this refuses.
+    const needed = std.math.mul(usize, Account.key_seed_length, number_of_keys) catch
+        return fail(account, .not_enough_random);
+    if (seed.len < needed) return fail(account, .not_enough_random);
+    account.value.generateOneTimeKeysDeterministic(std.mem.bytesAsSlice([Account.key_seed_length]u8, seed[0..needed]));
+    return number_of_keys;
+}
+
+export fn olm_account_generate_fallback_key_random_length(_: *const OlmAccount) usize {
+    return Account.key_seed_length;
+}
+
+export fn olm_account_generate_fallback_key(account: *OlmAccount, random: ?[*]u8, random_length: usize) usize {
+    const seed = bytes(random, random_length);
+    defer std.crypto.secureZero(u8, seed);
+    if (seed.len < Account.key_seed_length) return fail(account, .not_enough_random);
+    account.value.generateFallbackKeyDeterministic(seed[0..Account.key_seed_length].*);
+    return 1;
+}
+
+export fn olm_account_fallback_key_length(account: *const OlmAccount) usize {
+    return Account.fallbackKeyJsonLength(account.value.fallbackKey());
+}
+
+export fn olm_account_fallback_key(account: *OlmAccount, fallback_key: ?[*]u8, fallback_key_size: usize) usize {
+    const json = Account.fallbackKeyJson(account.value.fallbackKey(), bytes(fallback_key, fallback_key_size)) catch
+        return fail(account, .output_buffer_too_small);
+    return json.len;
+}
+
+export fn olm_account_unpublished_fallback_key_length(account: *const OlmAccount) usize {
+    return Account.fallbackKeyJsonLength(account.value.unpublishedFallbackKey());
+}
+
+export fn olm_account_unpublished_fallback_key(account: *OlmAccount, fallback_key: ?[*]u8, fallback_key_size: usize) usize {
+    const json = Account.fallbackKeyJson(account.value.unpublishedFallbackKey(), bytes(fallback_key, fallback_key_size)) catch
+        return fail(account, .output_buffer_too_small);
+    return json.len;
+}
+
+export fn olm_account_forget_old_fallback_key(account: *OlmAccount) void {
+    account.value.forgetOldFallbackKey();
+}
+
+/// Removes the one-time key that `session` was started with and returns its
+/// ID. A fallback key stays, but the call succeeds.
+export fn olm_remove_one_time_keys(account: *OlmAccount, session: *OlmSession) usize {
+    return account.value.removeOneTimeKey(session.value.bob_one_time_key) orelse
+        fail(account, .bad_message_key_id);
+}
+
+// Olm sessions.
+
+export fn olm_session_size() usize {
+    return @sizeOf(OlmSession);
+}
+
+export fn olm_session(memory: *anyopaque) *OlmSession {
+    return place(OlmSession, memory);
+}
+
+export fn olm_session_last_error(session: *const OlmSession) [*:0]const u8 {
+    return session.last_error.toString();
+}
+
+export fn olm_session_last_error_code(session: *const OlmSession) ErrorCode {
+    return session.last_error;
+}
+
+export fn olm_clear_session(session: *OlmSession) usize {
+    clear(session);
+    return @sizeOf(OlmSession);
+}
+
+export fn olm_pickle_session_length(session: *const OlmSession) usize {
+    return session.value.pickledLength();
+}
+
+export fn olm_pickle_session(session: *OlmSession, key: ?[*]const u8, key_length: usize, pickled: ?[*]u8, pickled_length: usize) usize {
+    return pickle(session, key, key_length, pickled, pickled_length);
+}
+
+export fn olm_unpickle_session(session: *OlmSession, key: ?[*]const u8, key_length: usize, pickled: ?[*]u8, pickled_length: usize) usize {
+    return unpickle(session, key, key_length, pickled, pickled_length);
+}
+
+export fn olm_create_outbound_session_random_length(_: *const OlmSession) usize {
+    return Session.outbound_seed_length;
+}
+
+/// Starts a session. A key of small order, which libolm accepts and which
+/// leaves the shared secret known to anyone, fails with
+/// `OLM_BAD_MESSAGE_KEY_ID`.
+export fn olm_create_outbound_session(
+    session: *OlmSession,
+    account: *const OlmAccount,
+    their_identity_key: ?[*]const u8,
+    their_identity_key_length: usize,
+    their_one_time_key: ?[*]const u8,
+    their_one_time_key_length: usize,
+    random: ?[*]u8,
+    random_length: usize,
+) usize {
+    const identity_key = decodeKey(constBytes(their_identity_key, their_identity_key_length)) orelse
+        return fail(session, .invalid_base64);
+    const one_time_key = decodeKey(constBytes(their_one_time_key, their_one_time_key_length)) orelse
+        return fail(session, .invalid_base64);
+    const seed = bytes(random, random_length);
+    defer std.crypto.secureZero(u8, seed);
+    if (seed.len < Session.outbound_seed_length) return fail(session, .not_enough_random);
+    const created = Session.createOutboundDeterministic(&account.value, identity_key, one_time_key, seed[0..Session.outbound_seed_length].*) catch
+        return fail(session, .bad_message_key_id);
+    session.value.deinit();
+    session.value = created;
+    return 0;
+}
+
+fn createInbound(session: *OlmSession, account: *OlmAccount, their_identity_key: ?[32]u8, raw: []const u8) usize {
+    const created = Session.createInbound(&account.value, their_identity_key, raw) catch |err| return fail(session, switch (err) {
+        error.BadMessageFormat => .bad_message_format,
+        error.BadMessageKeyId, error.IdentityElement => .bad_message_key_id,
+    });
+    session.value.deinit();
+    session.value = created;
+    return 0;
+}
+
+export fn olm_create_inbound_session(
+    session: *OlmSession,
+    account: *OlmAccount,
+    one_time_key_message: ?[*]u8,
+    message_length: usize,
+) usize {
+    const raw = decodeInPlace(bytes(one_time_key_message, message_length)) orelse return fail(session, .invalid_base64);
+    return createInbound(session, account, null, raw);
+}
+
+export fn olm_create_inbound_session_from(
+    session: *OlmSession,
+    account: *OlmAccount,
+    their_identity_key: ?[*]const u8,
+    their_identity_key_length: usize,
+    one_time_key_message: ?[*]u8,
+    message_length: usize,
+) usize {
+    const identity_key = decodeKey(constBytes(their_identity_key, their_identity_key_length)) orelse
+        return fail(session, .invalid_base64);
+    const raw = decodeInPlace(bytes(one_time_key_message, message_length)) orelse return fail(session, .invalid_base64);
+    return createInbound(session, account, identity_key, raw);
+}
+
+export fn olm_session_id_length(_: *const OlmSession) usize {
+    return base64.encodedLength(32);
+}
+
+export fn olm_session_id(session: *OlmSession, id: ?[*]u8, id_length: usize) usize {
+    const out = bytes(id, id_length);
+    if (out.len < base64.encodedLength(32)) return fail(session, .output_buffer_too_small);
+    rawSlot(out, 32)[0..32].* = session.value.id();
+    return encodeInPlace(out, 32);
+}
+
+export fn olm_session_has_received_message(session: *const OlmSession) c_int {
+    return @intFromBool(session.value.has_received_message);
+}
+
+/// Writes the chain indexes and skipped message keys of the session, as
+/// libolm's `Session::describe` does, ending in "..." when they do not fit.
+export fn olm_session_describe(session: *OlmSession, buf: ?[*]u8, buflen: usize) void {
+    if (buflen == 0 or buflen > std.math.maxInt(c_int)) return;
+    const out = buf.?[0..buflen];
+    out[0] = 0;
+    // libolm needs room for any of it to mean something.
+    if (buflen < 23) return;
+    var d: Description = .{ .out = out };
+    describe(&session.value, &d) catch {};
+}
+
+fn describe(session: *const Session, d: *Description) error{Full}!void {
+    try d.print("sender chain index: {d} ", .{signed(session.sender_chain.chain_key.index)});
+    try d.print("receiver chain indices:", .{});
+    const chains = session.receiver_chains[0..session.receiver_chain_count];
+    for (chains) |*chain| try d.print(" {d}", .{signed(chain.chain_key.index)});
+    try d.print(" skipped message keys:", .{});
+    // libolm lists the newest first; the session keeps the oldest first.
+    var i: usize = session.skipped_count;
+    while (i > 0) {
+        i -= 1;
+        try d.print(" {d}", .{signed(session.skipped[i].message_key.index)});
+    }
+}
+
+/// libolm prints an index with `%d`.
+fn signed(index: u32) i32 {
+    return @bitCast(index);
+}
+
+/// Appends to a buffer as libolm's `snprintf` and its
+/// `CHECK_SIZE_AND_ADVANCE` do.
+const Description = struct {
+    out: []u8,
+    used: usize = 0,
+
+    fn print(d: *Description, comptime fmt: []const u8, args: anytype) error{Full}!void {
+        var piece_buffer: [32]u8 = undefined;
+        const piece = std.fmt.bufPrint(&piece_buffer, fmt, args) catch unreachable;
+        const remaining = d.out.len - d.used;
+        // snprintf writes what fits before its terminating zero.
+        if (remaining > 0) {
+            const n = @min(piece.len, remaining - 1);
+            @memcpy(d.out[d.used..][0..n], piece[0..n]);
+            d.out[d.used + n] = 0;
+        }
+        if (piece.len > remaining) {
+            @memcpy(d.out[d.out.len - 4 ..], "...\x00");
+            return error.Full;
+        }
+        d.used += piece.len;
+    }
+};
+
+export fn olm_matches_inbound_session(session: *OlmSession, one_time_key_message: ?[*]u8, message_length: usize) usize {
+    const raw = decodeInPlace(bytes(one_time_key_message, message_length)) orelse return fail(session, .invalid_base64);
+    return @intFromBool(session.value.matchesInbound(null, raw));
+}
+
+export fn olm_matches_inbound_session_from(
+    session: *OlmSession,
+    their_identity_key: ?[*]const u8,
+    their_identity_key_length: usize,
+    one_time_key_message: ?[*]u8,
+    message_length: usize,
+) usize {
+    const identity_key = decodeKey(constBytes(their_identity_key, their_identity_key_length)) orelse
+        return fail(session, .invalid_base64);
+    const raw = decodeInPlace(bytes(one_time_key_message, message_length)) orelse return fail(session, .invalid_base64);
+    return @intFromBool(session.value.matchesInbound(identity_key, raw));
+}
+
+export fn olm_encrypt_message_type(session: *const OlmSession) usize {
+    return @backingInt(session.value.messageType());
+}
+
+export fn olm_encrypt_random_length(session: *const OlmSession) usize {
+    return session.value.encryptRandomLength();
+}
+
+export fn olm_encrypt_message_length(session: *const OlmSession, plaintext_length: usize) usize {
+    return base64.encodedLength(session.value.encryptedLength(plaintext_length));
+}
+
+export fn olm_encrypt(
+    session: *OlmSession,
+    plaintext: ?[*]const u8,
+    plaintext_length: usize,
+    random: ?[*]u8,
+    random_length: usize,
+    msg: ?[*]u8,
+    message_length: usize,
+) usize {
+    const raw_length = session.value.encryptedLength(plaintext_length);
+    const out = bytes(msg, message_length);
+    if (out.len < base64.encodedLength(raw_length)) return fail(session, .output_buffer_too_small);
+    const random_bytes = bytes(random, random_length);
+    defer std.crypto.secureZero(u8, random_bytes);
+    if (random_bytes.len < session.value.encryptRandomLength()) return fail(session, .not_enough_random);
+    var seed: [Session.ratchet_seed_length]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &seed);
+    if (random_bytes.len >= seed.len) seed = random_bytes[0..seed.len].*;
+    _ = session.value.encryptDeterministic(constBytes(plaintext, plaintext_length), seed, rawSlot(out, raw_length)) catch |err|
+        return fail(session, switch (err) {
+            error.NoSpaceLeft => .output_buffer_too_small,
+            error.IdentityElement => .bad_message_key_id,
+        });
+    return encodeInPlace(out, raw_length);
+}
+
+/// libolm reads any type but `OLM_MESSAGE_TYPE_MESSAGE` as a pre-key
+/// message.
+fn messageType(message_type: usize) Session.MessageType {
+    return if (message_type == @backingInt(Session.MessageType.message)) .message else .pre_key;
+}
+
+fn decryptErrorCode(err: Session.DecryptError) ErrorCode {
+    return switch (err) {
+        error.BadMessageVersion => .bad_message_version,
+        error.BadMessageFormat => .bad_message_format,
+        error.AuthenticationFailed => .bad_message_mac,
+        error.NoSpaceLeft => .output_buffer_too_small,
+    };
+}
+
+export fn olm_decrypt_max_plaintext_length(session: *OlmSession, message_type: usize, msg: ?[*]u8, message_length: usize) usize {
+    const raw = decodeInPlace(bytes(msg, message_length)) orelse return fail(session, .invalid_base64);
+    return Session.maxPlaintextLength(messageType(message_type), raw) catch |err| fail(session, decryptErrorCode(err));
+}
+
+export fn olm_decrypt(
+    session: *OlmSession,
+    message_type: usize,
+    msg: ?[*]u8,
+    message_length: usize,
+    plaintext: ?[*]u8,
+    max_plaintext_length: usize,
+) usize {
+    const raw = decodeInPlace(bytes(msg, message_length)) orelse return fail(session, .invalid_base64);
+    const decrypted = session.value.decrypt(messageType(message_type), raw, bytes(plaintext, max_plaintext_length)) catch |err|
+        return fail(session, decryptErrorCode(err));
+    return decrypted.len;
+}
+
+// The utility.
+
+export fn olm_utility_size() usize {
+    return @sizeOf(OlmUtility);
+}
+
+export fn olm_utility(memory: *anyopaque) *OlmUtility {
+    return place(OlmUtility, memory);
+}
+
+export fn olm_utility_last_error(utility: *const OlmUtility) [*:0]const u8 {
+    return utility.last_error.toString();
+}
+
+export fn olm_utility_last_error_code(utility: *const OlmUtility) ErrorCode {
+    return utility.last_error;
+}
+
+export fn olm_clear_utility(utility: *OlmUtility) usize {
+    clear(utility);
+    return @sizeOf(OlmUtility);
+}
+
+export fn olm_sha256_length(_: *const OlmUtility) usize {
+    return base64.encodedLength(32);
+}
+
+export fn olm_sha256(utility: *OlmUtility, input: ?[*]const u8, input_length: usize, output: ?[*]u8, output_length: usize) usize {
+    const out = bytes(output, output_length);
+    if (out.len < base64.encodedLength(32)) return fail(utility, .output_buffer_too_small);
+    rawSlot(out, 32)[0..32].* = olm.sha256(constBytes(input, input_length));
+    return encodeInPlace(out, 32);
+}
+
+/// Checks a signature strictly, as vodozemac does; libolm also accepts a
+/// key of small order and some encodings that are not canonical.
+export fn olm_ed25519_verify(
+    utility: *OlmUtility,
+    key: ?[*]const u8,
+    key_length: usize,
+    msg: ?[*]const u8,
+    message_length: usize,
+    signature: ?[*]u8,
+    signature_length: usize,
+) usize {
+    const public_key = decodeKey(constBytes(key, key_length)) orelse return fail(utility, .invalid_base64);
+    const raw = decodeInPlace(bytes(signature, signature_length)) orelse return fail(utility, .invalid_base64);
+    if (raw.len < ed25519.signature_length) return fail(utility, .bad_message_mac);
+    ed25519.verify(public_key, constBytes(msg, message_length), raw[0..ed25519.signature_length].*) catch
+        return fail(utility, .bad_message_mac);
+    return 0;
+}
+
+// Outbound group sessions.
+
+export fn olm_outbound_group_session_size() usize {
+    return @sizeOf(OlmOutboundGroupSession);
+}
+
+export fn olm_outbound_group_session(memory: *anyopaque) *OlmOutboundGroupSession {
+    return place(OlmOutboundGroupSession, memory);
+}
+
+export fn olm_outbound_group_session_last_error(session: *const OlmOutboundGroupSession) [*:0]const u8 {
+    return session.last_error.toString();
+}
+
+export fn olm_outbound_group_session_last_error_code(session: *const OlmOutboundGroupSession) ErrorCode {
+    return session.last_error;
+}
+
+export fn olm_clear_outbound_group_session(session: *OlmOutboundGroupSession) usize {
+    clear(session);
+    return @sizeOf(OlmOutboundGroupSession);
+}
+
+export fn olm_pickle_outbound_group_session_length(_: *const OlmOutboundGroupSession) usize {
+    return OutboundGroupSession.pickled_length;
+}
+
+export fn olm_pickle_outbound_group_session(
+    session: *OlmOutboundGroupSession,
+    key: ?[*]const u8,
+    key_length: usize,
+    pickled: ?[*]u8,
+    pickled_length: usize,
+) usize {
+    return pickle(session, key, key_length, pickled, pickled_length);
+}
+
+export fn olm_unpickle_outbound_group_session(
+    session: *OlmOutboundGroupSession,
+    key: ?[*]const u8,
+    key_length: usize,
+    pickled: ?[*]u8,
+    pickled_length: usize,
+) usize {
+    return unpickle(session, key, key_length, pickled, pickled_length);
+}
+
+export fn olm_init_outbound_group_session_random_length(_: *const OlmOutboundGroupSession) usize {
+    return OutboundGroupSession.seed_length;
+}
+
+export fn olm_init_outbound_group_session(session: *OlmOutboundGroupSession, random: ?[*]u8, random_length: usize) usize {
+    const seed = bytes(random, random_length);
+    // libolm leaves the random bytes as they were when there are too few.
+    if (seed.len < OutboundGroupSession.seed_length) return fail(session, .not_enough_random);
+    defer std.crypto.secureZero(u8, seed);
+    session.value.deinit();
+    session.value = .generateDeterministic(seed[0..OutboundGroupSession.seed_length].*);
+    return 0;
+}
+
+export fn olm_group_encrypt_message_length(session: *OlmOutboundGroupSession, plaintext_length: usize) usize {
+    return base64.encodedLength(session.value.encryptedLength(plaintext_length));
+}
+
+export fn olm_group_encrypt(
+    session: *OlmOutboundGroupSession,
+    plaintext: ?[*]const u8,
+    plaintext_length: usize,
+    msg: ?[*]u8,
+    max_message_length: usize,
+) usize {
+    const raw_length = session.value.encryptedLength(plaintext_length);
+    const out = bytes(msg, max_message_length);
+    if (out.len < base64.encodedLength(raw_length)) return fail(session, .output_buffer_too_small);
+    _ = session.value.encrypt(constBytes(plaintext, plaintext_length), rawSlot(out, raw_length)) catch
+        return fail(session, .output_buffer_too_small);
+    return encodeInPlace(out, raw_length);
+}
+
+export fn olm_outbound_group_session_id_length(_: *const OlmOutboundGroupSession) usize {
+    return base64.encodedLength(ed25519.public_length);
+}
+
+export fn olm_outbound_group_session_id(session: *OlmOutboundGroupSession, id: ?[*]u8, id_length: usize) usize {
+    const out = bytes(id, id_length);
+    if (out.len < base64.encodedLength(ed25519.public_length)) return fail(session, .output_buffer_too_small);
+    return base64.encode(out, &session.value.id()).len;
+}
+
+export fn olm_outbound_group_session_message_index(session: *OlmOutboundGroupSession) u32 {
+    return session.value.messageIndex();
+}
+
+export fn olm_outbound_group_session_key_length(_: *const OlmOutboundGroupSession) usize {
+    return base64.encodedLength(OutboundGroupSession.session_key_length);
+}
+
+export fn olm_outbound_group_session_key(session: *OlmOutboundGroupSession, key: ?[*]u8, key_length: usize) usize {
+    const out = bytes(key, key_length);
+    const raw_length = OutboundGroupSession.session_key_length;
+    if (out.len < base64.encodedLength(raw_length)) return fail(session, .output_buffer_too_small);
+    rawSlot(out, raw_length)[0..raw_length].* = session.value.sessionKey();
+    return encodeInPlace(out, raw_length);
+}
+
+// Inbound group sessions.
+
+export fn olm_inbound_group_session_size() usize {
+    return @sizeOf(OlmInboundGroupSession);
+}
+
+export fn olm_inbound_group_session(memory: *anyopaque) *OlmInboundGroupSession {
+    return place(OlmInboundGroupSession, memory);
+}
+
+export fn olm_inbound_group_session_last_error(session: *const OlmInboundGroupSession) [*:0]const u8 {
+    return session.last_error.toString();
+}
+
+export fn olm_inbound_group_session_last_error_code(session: *const OlmInboundGroupSession) ErrorCode {
+    return session.last_error;
+}
+
+export fn olm_clear_inbound_group_session(session: *OlmInboundGroupSession) usize {
+    clear(session);
+    return @sizeOf(OlmInboundGroupSession);
+}
+
+export fn olm_pickle_inbound_group_session_length(_: *const OlmInboundGroupSession) usize {
+    return InboundGroupSession.pickled_length;
+}
+
+export fn olm_pickle_inbound_group_session(
+    session: *OlmInboundGroupSession,
+    key: ?[*]const u8,
+    key_length: usize,
+    pickled: ?[*]u8,
+    pickled_length: usize,
+) usize {
+    return pickle(session, key, key_length, pickled, pickled_length);
+}
+
+export fn olm_unpickle_inbound_group_session(
+    session: *OlmInboundGroupSession,
+    key: ?[*]const u8,
+    key_length: usize,
+    pickled: ?[*]u8,
+    pickled_length: usize,
+) usize {
+    return unpickle(session, key, key_length, pickled, pickled_length);
+}
+
+/// Decodes a session key or an exported key of `raw_length` bytes.
+fn decodeGroupKey(comptime raw_length: usize, input: []const u8) error{ InvalidBase64, BadSessionKey }![raw_length]u8 {
+    const length = base64.decodedLength(input.len) catch return error.InvalidBase64;
+    if (length != raw_length) return error.BadSessionKey;
+    var key: [raw_length]u8 = undefined;
+    _ = base64.decodeLax(&key, input) catch unreachable;
+    return key;
+}
+
+export fn olm_init_inbound_group_session(session: *OlmInboundGroupSession, session_key: ?[*]const u8, session_key_length: usize) usize {
+    var key = decodeGroupKey(InboundGroupSession.session_key_length, constBytes(session_key, session_key_length)) catch |err|
+        return fail(session, switch (err) {
+            error.InvalidBase64 => .invalid_base64,
+            error.BadSessionKey => .bad_session_key,
+        });
+    defer std.crypto.secureZero(u8, &key);
+    const value = InboundGroupSession.init(&key) catch |err| return fail(session, switch (err) {
+        error.BadSessionKey => .bad_session_key,
+        error.SignatureVerificationFailed => .bad_signature,
+    });
+    session.value.deinit();
+    session.value = value;
+    return 0;
+}
+
+export fn olm_import_inbound_group_session(session: *OlmInboundGroupSession, session_key: ?[*]const u8, session_key_length: usize) usize {
+    var key = decodeGroupKey(InboundGroupSession.export_length, constBytes(session_key, session_key_length)) catch |err|
+        return fail(session, switch (err) {
+            error.InvalidBase64 => .invalid_base64,
+            error.BadSessionKey => .bad_session_key,
+        });
+    defer std.crypto.secureZero(u8, &key);
+    const value = InboundGroupSession.import(&key) catch return fail(session, .bad_session_key);
+    session.value.deinit();
+    session.value = value;
+    return 0;
+}
+
+fn groupDecryptErrorCode(err: InboundGroupSession.DecryptError) ErrorCode {
+    return switch (err) {
+        error.BadMessageVersion => .bad_message_version,
+        error.BadMessageFormat => .bad_message_format,
+        error.SignatureVerificationFailed => .bad_signature,
+        error.UnknownMessageIndex => .unknown_message_index,
+        error.AuthenticationFailed => .bad_message_mac,
+        error.NoSpaceLeft => .output_buffer_too_small,
+    };
+}
+
+export fn olm_group_decrypt_max_plaintext_length(session: *OlmInboundGroupSession, msg: ?[*]u8, message_length: usize) usize {
+    const raw = decodeInPlace(bytes(msg, message_length)) orelse return fail(session, .invalid_base64);
+    return InboundGroupSession.maxPlaintextLength(raw) catch |err| fail(session, groupDecryptErrorCode(err));
+}
+
+/// Decrypts a message, setting `*message_index` once the message's format
+/// has proved good, before its signature is checked, as libolm does.
+export fn olm_group_decrypt(
+    session: *OlmInboundGroupSession,
+    msg: ?[*]u8,
+    message_length: usize,
+    plaintext: ?[*]u8,
+    max_plaintext_length: usize,
+    message_index: ?*u32,
+) usize {
+    const raw = decodeInPlace(bytes(msg, message_length)) orelse return fail(session, .invalid_base64);
+    if (message_index) |index| {
+        const decoded = message.GroupMessage.decode(raw, cipher.mac_length + ed25519.signature_length);
+        if (decoded.version == message.version and decoded.ciphertext != null) {
+            if (decoded.message_index) |i| index.* = i;
+        }
+    }
+    const decrypted = session.value.decrypt(raw, bytes(plaintext, max_plaintext_length)) catch |err|
+        return fail(session, groupDecryptErrorCode(err));
+    return decrypted.plaintext.len;
+}
+
+export fn olm_inbound_group_session_id_length(_: *const OlmInboundGroupSession) usize {
+    return base64.encodedLength(ed25519.public_length);
+}
+
+export fn olm_inbound_group_session_id(session: *OlmInboundGroupSession, id: ?[*]u8, id_length: usize) usize {
+    const out = bytes(id, id_length);
+    if (out.len < base64.encodedLength(ed25519.public_length)) return fail(session, .output_buffer_too_small);
+    return base64.encode(out, &session.value.id()).len;
+}
+
+export fn olm_inbound_group_session_first_known_index(session: *const OlmInboundGroupSession) u32 {
+    return session.value.firstKnownIndex();
+}
+
+export fn olm_inbound_group_session_is_verified(session: *const OlmInboundGroupSession) c_int {
+    return @intFromBool(session.value.is_verified);
+}
+
+export fn olm_export_inbound_group_session_length(_: *const OlmInboundGroupSession) usize {
+    return base64.encodedLength(InboundGroupSession.export_length);
+}
+
+export fn olm_export_inbound_group_session(
+    session: *OlmInboundGroupSession,
+    key: ?[*]u8,
+    key_length: usize,
+    message_index: u32,
+) usize {
+    const out = bytes(key, key_length);
+    const raw_length = InboundGroupSession.export_length;
+    if (out.len < base64.encodedLength(raw_length)) return fail(session, .output_buffer_too_small);
+    var exported = session.value.exportAt(message_index) catch return fail(session, .unknown_message_index);
+    defer std.crypto.secureZero(u8, &exported);
+    rawSlot(out, raw_length)[0..raw_length].* = exported;
+    return encodeInPlace(out, raw_length);
+}
+
+// pickle_encoding.h, which libolm exports for its tests.
+
+export fn _olm_enc_output_length(raw_length: usize) usize {
+    return pickling.encodedLength(raw_length);
+}
+
+export fn _olm_enc_output_pos(output: [*]u8, raw_length: usize) [*]u8 {
+    return output + pickling.rawOffset(raw_length);
+}
+
+export fn _olm_enc_output(key: ?[*]const u8, key_length: usize, pickled: [*]u8, raw_length: usize) usize {
+    return pickling.seal(constBytes(key, key_length), pickled[0..pickling.encodedLength(raw_length)], raw_length).len;
+}
+
+export fn _olm_enc_input(key: ?[*]const u8, key_length: usize, input: ?[*]u8, b64_length: usize, last_error: ?*ErrorCode) usize {
+    const raw = pickling.open(constBytes(key, key_length), bytes(input, b64_length), .lax) catch |err| {
+        if (last_error) |code| code.* = switch (err) {
+            error.InvalidBase64 => .invalid_base64,
+            error.AuthenticationFailed => .bad_account_key,
+        };
+        return failure;
+    };
+    return raw.len;
+}
+
+const testing = std.testing;
+
+test "error strings are libolm's" {
+    try testing.expectEqualStrings("SUCCESS", std.mem.span(_olm_error_to_string(.success)));
+    try testing.expectEqualStrings("BAD_MESSAGE_MAC", std.mem.span(_olm_error_to_string(.bad_message_mac)));
+    try testing.expectEqualStrings("OLM_PICKLE_EXTRA_DATA", std.mem.span(_olm_error_to_string(.pickle_extra_data)));
+    try testing.expectEqualStrings("UNKNOWN_ERROR", std.mem.span(_olm_error_to_string(@fromBackingInt(18))));
+}
+
+/// An object of type `T` in memory of its own, as a C caller makes one.
+fn Placed(comptime T: type) type {
+    return struct {
+        memory: [@sizeOf(T)]u8 align(@alignOf(T)) = undefined,
+
+        fn get(placed: *@This(), comptime make: fn (*anyopaque) callconv(.c) *T) *T {
+            return make(&placed.memory);
+        }
+    };
+}
+
+test "a session through the C API carries a message and describes itself" {
+    var alice_memory: Placed(OlmAccount) = .{};
+    var bob_memory: Placed(OlmAccount) = .{};
+    const alice = alice_memory.get(olm_account);
+    const bob = bob_memory.get(olm_account);
+    var random: [64]u8 = @splat(1);
+    try testing.expectEqual(0, olm_create_account(alice, &random, random.len));
+    try testing.expectEqualSlices(u8, &@as([64]u8, @splat(0)), &random);
+    random = @splat(2);
+    _ = olm_create_account(bob, &random, random.len);
+    random = @splat(3);
+    try testing.expectEqual(1, olm_account_generate_one_time_keys(bob, 1, &random, 32));
+    try testing.expectEqual(failure, olm_account_generate_one_time_keys(bob, 2, &random, 32));
+    try testing.expectEqual(.not_enough_random, olm_account_last_error_code(bob));
+
+    var bob_keys: [128]u8 = undefined;
+    const identity = bob_keys[0..olm_account_identity_keys(bob, &bob_keys, bob_keys.len)];
+    try testing.expectEqualStrings("{\"curve25519\":\"", identity[0..15]);
+    var otk_json: [128]u8 = undefined;
+    _ = olm_account_one_time_keys(bob, &otk_json, otk_json.len);
+
+    var session_memory: Placed(OlmSession) = .{};
+    const session = session_memory.get(olm_session);
+    random = @splat(4);
+    try testing.expectEqual(0, olm_create_outbound_session(session, alice, identity[15..].ptr, 43, otk_json[25..].ptr, 43, &random, 64));
+    var msg: [256]u8 = undefined;
+    const length = olm_encrypt(session, "hello", 5, null, 0, &msg, msg.len);
+    try testing.expectEqual(olm_encrypt_message_length(session, 5), length);
+
+    var bob_session_memory: Placed(OlmSession) = .{};
+    const bob_session = bob_session_memory.get(olm_session);
+    var copy = msg;
+    try testing.expectEqual(0, olm_create_inbound_session(bob_session, bob, &copy, length));
+    copy = msg;
+    var plaintext: [256]u8 = undefined;
+    try testing.expectEqual(5, olm_decrypt(bob_session, 0, &copy, length, &plaintext, plaintext.len));
+    try testing.expectEqualStrings("hello", plaintext[0..5]);
+    copy = msg;
+    try testing.expectEqual(failure, olm_decrypt(bob_session, 0, &copy, length, &plaintext, plaintext.len));
+    try testing.expectEqualStrings("BAD_MESSAGE_MAC", std.mem.span(olm_session_last_error(bob_session)));
+
+    var description: [128]u8 = undefined;
+    olm_session_describe(bob_session, &description, description.len);
+    try testing.expectEqualStrings(
+        "sender chain index: 0 receiver chain indices: 1 skipped message keys:",
+        std.mem.sliceTo(&description, 0),
+    );
+    olm_session_describe(bob_session, &description, 30);
+    try testing.expectEqualStrings("sender chain index: 0 rece...", std.mem.sliceTo(&description, 0));
+    olm_session_describe(bob_session, &description, 22);
+    try testing.expectEqualStrings("", std.mem.sliceTo(&description, 0));
+}

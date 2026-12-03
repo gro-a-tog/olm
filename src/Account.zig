@@ -1,0 +1,560 @@
+//! An Olm account: a device's long-term identity and the one-time keys it
+//! publishes so that others can start sessions with it.
+//!
+//! The identity is a Curve25519 key, which takes part in every session's
+//! key agreement, and an Ed25519 key, which signs the device's keys for the
+//! server. The account holds up to `max_one_time_keys` one-time keys and up
+//! to two fallback keys, the current one and the one before, as libolm's
+//! does, and its pickle is libolm's, version 4.
+//!
+//! The account has a fixed size and allocates nothing, so the C API can
+//! place one in memory its caller provides, as libolm's does.
+
+const std = @import("std");
+const x25519 = @import("crypto/x25519.zig");
+const ed25519 = @import("crypto/ed25519.zig");
+const base64 = @import("base64.zig");
+const pickling = @import("pickle.zig");
+
+const Account = @This();
+
+ed25519_key: ed25519.KeyPair,
+curve25519_key: x25519.KeyPair,
+/// The one-time keys, the newest first, as libolm orders them.
+one_time_keys: [max_one_time_keys]OneTimeKey,
+one_time_key_count: u8,
+/// How many fallback keys the account holds: 0, 1 or 2.
+fallback_key_count: u8,
+fallback_key: OneTimeKey,
+previous_fallback_key: OneTimeKey,
+next_one_time_key_id: u32,
+
+/// The most one-time keys an account keeps, as libolm keeps. Making more
+/// drops the oldest.
+pub const max_one_time_keys = 100;
+
+/// The random bytes an account is made from: an Ed25519 seed, then a
+/// Curve25519 secret.
+pub const seed_length = ed25519.seed_length + x25519.secret_length;
+
+/// The random bytes each one-time or fallback key is made from.
+pub const key_seed_length = x25519.secret_length;
+
+pub const OneTimeKey = struct {
+    id: u32,
+    is_published: bool,
+    key_pair: x25519.KeyPair,
+};
+
+/// A one-time key's public half and the ID it is published under.
+pub const PublicOneTimeKey = struct {
+    id: u32,
+    public_key: [x25519.public_length]u8,
+
+    /// The key's ID as the server sees it: its four bytes big-endian, in
+    /// base64.
+    pub fn keyId(key: PublicOneTimeKey) [key_id_length]u8 {
+        return encodeKeyId(key.id);
+    }
+};
+
+pub const key_id_length = base64.encodedLength(4);
+
+/// The public keys of the account's identity.
+pub const IdentityKeys = struct {
+    curve25519: [x25519.public_length]u8,
+    ed25519: [ed25519.public_length]u8,
+};
+
+/// An account with no keys, as `olm_account` makes one.
+pub const empty: Account = std.mem.zeroes(Account);
+
+/// Makes an account from `seed_length` random bytes, as libolm's
+/// `olm_create_account` does.
+pub fn generateDeterministic(seed: [seed_length]u8) Account {
+    var account: Account = .empty;
+    account.ed25519_key = .generateDeterministic(seed[0..ed25519.seed_length].*);
+    account.curve25519_key = x25519.generateDeterministic(seed[ed25519.seed_length..].*);
+    return account;
+}
+
+/// Makes an account with random keys from `io`.
+pub fn generate(io: std.Io) Account {
+    var seed: [seed_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
+    io.random(&seed);
+    return generateDeterministic(seed);
+}
+
+/// Overwrites every secret the account holds.
+pub fn deinit(account: *Account) void {
+    std.crypto.secureZero(u8, std.mem.asBytes(account));
+}
+
+pub fn identityKeys(account: *const Account) IdentityKeys {
+    return .{ .curve25519 = account.curve25519_key.public_key, .ed25519 = account.ed25519_key.public_key };
+}
+
+/// Signs `message` with the account's Ed25519 key.
+pub fn sign(account: *const Account, message: []const u8) [ed25519.signature_length]u8 {
+    return account.ed25519_key.sign(message);
+}
+
+/// The length of `identityKeysJson`'s output.
+pub const identity_keys_json_length = "{\"curve25519\":\"\",\"ed25519\":\"\"}".len + 2 * base64.encodedLength(32);
+
+/// Writes `{"curve25519":"…","ed25519":"…"}`, as libolm writes it.
+pub fn identityKeysJson(account: *const Account, out: []u8) error{NoSpaceLeft}![]u8 {
+    if (out.len < identity_keys_json_length) return error.NoSpaceLeft;
+    var w: std.Io.Writer = .fixed(out);
+    w.writeAll("{\"curve25519\":\"") catch unreachable;
+    writeBase64(&w, &account.curve25519_key.public_key);
+    w.writeAll("\",\"ed25519\":\"") catch unreachable;
+    writeBase64(&w, &account.ed25519_key.public_key);
+    w.writeAll("\"}") catch unreachable;
+    return w.buffered();
+}
+
+/// Makes one one-time key from each seed of `key_seed_length` random
+/// bytes, the newest first, as libolm's `olm_account_generate_one_time_keys`
+/// does. When the account then holds more than `max_one_time_keys`, the
+/// oldest go.
+pub fn generateOneTimeKeysDeterministic(account: *Account, seeds: []const [key_seed_length]u8) void {
+    for (seeds) |seed| {
+        account.next_one_time_key_id +%= 1;
+        account.insertOneTimeKey(.{
+            .id = account.next_one_time_key_id,
+            .is_published = false,
+            .key_pair = x25519.generateDeterministic(seed),
+        });
+    }
+}
+
+/// Makes `count` one-time keys with random bytes from `io`.
+pub fn generateOneTimeKeys(account: *Account, io: std.Io, count: usize) void {
+    for (0..count) |_| {
+        var seed: [key_seed_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
+        io.random(&seed);
+        account.generateOneTimeKeysDeterministic(&.{seed});
+    }
+}
+
+/// Puts `key` first, shifting the others down and dropping the last when
+/// the list is full, as libolm's `List::insert` does.
+fn insertOneTimeKey(account: *Account, key: OneTimeKey) void {
+    if (account.one_time_key_count < max_one_time_keys) account.one_time_key_count += 1;
+    const keys = account.one_time_keys[0..account.one_time_key_count];
+    var i = keys.len - 1;
+    while (i > 0) : (i -= 1) keys[i] = keys[i - 1];
+    keys[0] = key;
+}
+
+/// The one-time keys not yet marked as published, the newest first.
+pub fn unpublishedOneTimeKeys(account: *const Account) UnpublishedIterator {
+    return .{ .keys = account.one_time_keys[0..account.one_time_key_count] };
+}
+
+pub const UnpublishedIterator = struct {
+    keys: []const OneTimeKey,
+    index: usize = 0,
+
+    pub fn next(it: *UnpublishedIterator) ?PublicOneTimeKey {
+        while (it.index < it.keys.len) {
+            const key = &it.keys[it.index];
+            it.index += 1;
+            if (!key.is_published) return .{ .id = key.id, .public_key = key.key_pair.public_key };
+        }
+        return null;
+    }
+};
+
+/// The length of `oneTimeKeysJson`'s output.
+pub fn oneTimeKeysJsonLength(account: *const Account) usize {
+    var count: usize = 0;
+    var it = account.unpublishedOneTimeKeys();
+    while (it.next()) |_| count += 1;
+    return keysJsonLength(count);
+}
+
+/// Writes the unpublished one-time keys as
+/// `{"curve25519":{"<id>":"<key>",…}}`, as libolm writes them.
+pub fn oneTimeKeysJson(account: *const Account, out: []u8) error{NoSpaceLeft}![]u8 {
+    if (out.len < account.oneTimeKeysJsonLength()) return error.NoSpaceLeft;
+    var w: std.Io.Writer = .fixed(out);
+    var it = account.unpublishedOneTimeKeys();
+    writeKeysJson(&w, &it);
+    return w.buffered();
+}
+
+/// Marks every one-time key and the fallback key as published, and returns
+/// how many one-time keys were not yet.
+pub fn markKeysAsPublished(account: *Account) usize {
+    var count: usize = 0;
+    for (account.one_time_keys[0..account.one_time_key_count]) |*key| {
+        if (!key.is_published) {
+            key.is_published = true;
+            count += 1;
+        }
+    }
+    account.fallback_key.is_published = true;
+    return count;
+}
+
+/// Makes a new fallback key from `key_seed_length` random bytes. The
+/// current one becomes the previous one, which a session may still use.
+pub fn generateFallbackKeyDeterministic(account: *Account, seed: [key_seed_length]u8) void {
+    if (account.fallback_key_count < 2) account.fallback_key_count += 1;
+    account.previous_fallback_key = account.fallback_key;
+    account.next_one_time_key_id +%= 1;
+    account.fallback_key = .{
+        .id = account.next_one_time_key_id,
+        .is_published = false,
+        .key_pair = x25519.generateDeterministic(seed),
+    };
+}
+
+pub fn generateFallbackKey(account: *Account, io: std.Io) void {
+    var seed: [key_seed_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
+    io.random(&seed);
+    account.generateFallbackKeyDeterministic(seed);
+}
+
+/// The current fallback key, if the account has made one.
+pub fn fallbackKey(account: *const Account) ?PublicOneTimeKey {
+    if (account.fallback_key_count == 0) return null;
+    return .{ .id = account.fallback_key.id, .public_key = account.fallback_key.key_pair.public_key };
+}
+
+/// The current fallback key, if it has not been published.
+pub fn unpublishedFallbackKey(account: *const Account) ?PublicOneTimeKey {
+    if (account.fallback_key.is_published) return null;
+    return account.fallbackKey();
+}
+
+/// The length of `fallbackKeyJson`'s and `unpublishedFallbackKeyJson`'s
+/// output for `key`.
+pub fn fallbackKeyJsonLength(key: ?PublicOneTimeKey) usize {
+    return keysJsonLength(@intFromBool(key != null));
+}
+
+/// Writes `key` in the form of `oneTimeKeysJson`, or `{"curve25519":{}}`.
+pub fn fallbackKeyJson(key: ?PublicOneTimeKey, out: []u8) error{NoSpaceLeft}![]u8 {
+    if (out.len < fallbackKeyJsonLength(key)) return error.NoSpaceLeft;
+    var w: std.Io.Writer = .fixed(out);
+    var it: SingleIterator = .{ .key = key };
+    writeKeysJson(&w, &it);
+    return w.buffered();
+}
+
+/// Forgets the previous fallback key, once no session can need it.
+pub fn forgetOldFallbackKey(account: *Account) void {
+    if (account.fallback_key_count >= 2) {
+        account.fallback_key_count = 1;
+        std.crypto.secureZero(u8, std.mem.asBytes(&account.previous_fallback_key));
+    }
+}
+
+/// The one-time or fallback key whose public half is `public_key`.
+pub fn findOneTimeKey(account: *const Account, public_key: [x25519.public_length]u8) ?*const OneTimeKey {
+    for (account.one_time_keys[0..account.one_time_key_count]) |*key| {
+        if (std.mem.eql(u8, &key.key_pair.public_key, &public_key)) return key;
+    }
+    if (account.fallback_key_count >= 1 and std.mem.eql(u8, &account.fallback_key.key_pair.public_key, &public_key))
+        return &account.fallback_key;
+    if (account.fallback_key_count >= 2 and std.mem.eql(u8, &account.previous_fallback_key.key_pair.public_key, &public_key))
+        return &account.previous_fallback_key;
+    return null;
+}
+
+/// Removes the one-time key whose public half is `public_key`, once a
+/// session has used it, and returns its ID. A fallback key stays, but its
+/// ID is returned. Returns null when no key matches.
+pub fn removeOneTimeKey(account: *Account, public_key: [x25519.public_length]u8) ?u32 {
+    const keys = account.one_time_keys[0..account.one_time_key_count];
+    for (keys, 0..) |*key, i| {
+        if (std.mem.eql(u8, &key.key_pair.public_key, &public_key)) {
+            const id = key.id;
+            std.mem.copyForwards(OneTimeKey, keys[i .. keys.len - 1], keys[i + 1 ..]);
+            std.crypto.secureZero(u8, std.mem.asBytes(&keys[keys.len - 1]));
+            account.one_time_key_count -= 1;
+            return id;
+        }
+    }
+    if (account.fallback_key_count >= 1 and std.mem.eql(u8, &account.fallback_key.key_pair.public_key, &public_key))
+        return account.fallback_key.id;
+    if (account.fallback_key_count >= 2 and std.mem.eql(u8, &account.previous_fallback_key.key_pair.public_key, &public_key))
+        return account.previous_fallback_key.id;
+    return null;
+}
+
+// Pickling.
+
+/// libolm's account pickle versions: 1 kept too little of the Ed25519
+/// key, 2 had no fallback keys, 3 counted them by their published flags.
+const pickle_version = 4;
+
+fn oneTimeKeyPickleLength() usize {
+    return 4 + 1 + 64;
+}
+
+/// The length of the raw pickle, before encryption.
+pub fn rawPickleLength(account: *const Account) usize {
+    return 4 + 32 + 64 + 32 + 32 + 4 + @as(usize, account.one_time_key_count) * oneTimeKeyPickleLength() +
+        1 + @as(usize, account.fallback_key_count) * oneTimeKeyPickleLength() + 4;
+}
+
+pub fn writePickle(account: *const Account, w: *pickling.Writer) void {
+    w.writeU32(pickle_version);
+    w.writeBytes(&account.ed25519_key.public_key);
+    w.writeBytes(&account.ed25519_key.secret_key);
+    w.writeBytes(&account.curve25519_key.public_key);
+    w.writeBytes(&account.curve25519_key.secret_key);
+    w.writeU32(account.one_time_key_count);
+    for (account.one_time_keys[0..account.one_time_key_count]) |*key| writeOneTimeKey(w, key);
+    w.writeU8(account.fallback_key_count);
+    if (account.fallback_key_count >= 1) writeOneTimeKey(w, &account.fallback_key);
+    if (account.fallback_key_count >= 2) writeOneTimeKey(w, &account.previous_fallback_key);
+    w.writeU32(account.next_one_time_key_id);
+}
+
+fn writeOneTimeKey(w: *pickling.Writer, key: *const OneTimeKey) void {
+    w.writeU32(key.id);
+    w.writeBool(key.is_published);
+    w.writeBytes(&key.key_pair.public_key);
+    w.writeBytes(&key.key_pair.secret_key);
+}
+
+pub const ReadPickleError = pickling.Error || error{
+    /// A version 1 pickle, which kept half of the Ed25519 secret; libolm
+    /// refuses it, as the key must be taken to be compromised.
+    BadLegacyAccountPickle,
+};
+
+/// Reads a raw pickle of versions 2 to 4, as libolm reads them. Stops
+/// where the account ends; the caller checks for bytes left over.
+pub fn readPickle(r: *pickling.Reader) ReadPickleError!Account {
+    var account: Account = .empty;
+    errdefer account.deinit();
+    const version = try r.readU32();
+    switch (version) {
+        2, 3, 4 => {},
+        1 => return error.BadLegacyAccountPickle,
+        else => return error.UnknownPickleVersion,
+    }
+    account.ed25519_key.public_key = try r.readArray(32);
+    account.ed25519_key.secret_key = try r.readArray(64);
+    account.curve25519_key.public_key = try r.readArray(32);
+    account.curve25519_key.secret_key = try r.readArray(32);
+    const count = try r.readU32();
+    var i: u32 = 0;
+    // libolm stops at the end of the input, and past its hundredth key
+    // overwrites the last one; a pickle of its own never has more.
+    while (i < count and !r.isAtEnd()) : (i += 1) {
+        const key = try readOneTimeKey(r);
+        if (account.one_time_key_count < max_one_time_keys) {
+            account.one_time_keys[account.one_time_key_count] = key;
+            account.one_time_key_count += 1;
+        } else {
+            account.one_time_keys[max_one_time_keys - 1] = key;
+        }
+    }
+    switch (version) {
+        2 => account.fallback_key_count = 0,
+        3 => {
+            // Version 3 always kept two keys and told by their published
+            // flags how many were real.
+            account.fallback_key = try readOneTimeKey(r);
+            account.previous_fallback_key = try readOneTimeKey(r);
+            account.fallback_key_count = if (!account.fallback_key.is_published)
+                0
+            else if (account.previous_fallback_key.is_published) 2 else 1;
+        },
+        else => {
+            account.fallback_key_count = try r.readU8();
+            if (account.fallback_key_count >= 1) account.fallback_key = try readOneTimeKey(r);
+            if (account.fallback_key_count >= 2) {
+                account.previous_fallback_key = try readOneTimeKey(r);
+                if (account.fallback_key_count >= 3) return error.CorruptedPickle;
+            }
+        },
+    }
+    account.next_one_time_key_id = try r.readU32();
+    return account;
+}
+
+fn readOneTimeKey(r: *pickling.Reader) pickling.Error!OneTimeKey {
+    return .{
+        .id = try r.readU32(),
+        .is_published = try r.readBool(),
+        .key_pair = .{ .public_key = try r.readArray(32), .secret_key = try r.readArray(32) },
+    };
+}
+
+/// The length of `pickle`'s output.
+pub fn pickledLength(account: *const Account) usize {
+    return pickling.encodedLength(account.rawPickleLength());
+}
+
+/// Writes the account's pickle, encrypted under `key`, into `out`.
+pub fn pickle(account: *const Account, key: []const u8, out: []u8) error{NoSpaceLeft}![]u8 {
+    const raw_length = account.rawPickleLength();
+    if (out.len < pickling.encodedLength(raw_length)) return error.NoSpaceLeft;
+    var w: pickling.Writer = .fixed(out[pickling.rawOffset(raw_length)..][0..raw_length]);
+    account.writePickle(&w);
+    return pickling.seal(key, out, raw_length);
+}
+
+pub const UnpickleError = ReadPickleError || pickling.DecryptError;
+
+/// Reads an account from a pickle encrypted under `key`. Decrypts
+/// `pickled` in place, so its bytes are lost.
+pub fn unpickle(key: []const u8, pickled: []u8) UnpickleError!Account {
+    return unpickleMode(key, pickled, .strict);
+}
+
+/// `unpickle`, decoding base64 as `mode` says.
+pub fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Account {
+    const raw = try pickling.open(key, pickled, mode);
+    defer std.crypto.secureZero(u8, raw);
+    var r: pickling.Reader = .fixed(raw);
+    var account = try readPickle(&r);
+    errdefer account.deinit();
+    try r.finish();
+    return account;
+}
+
+// JSON helpers.
+
+fn writeBase64(w: *std.Io.Writer, bytes: []const u8) void {
+    var buf: [base64.encodedLength(64)]u8 = undefined;
+    w.writeAll(base64.encode(&buf, bytes)) catch unreachable;
+}
+
+fn encodeKeyId(id: u32) [key_id_length]u8 {
+    var raw: [4]u8 = undefined;
+    std.mem.writeInt(u32, &raw, id, .big);
+    var out: [key_id_length]u8 = undefined;
+    _ = base64.encode(&out, &raw);
+    return out;
+}
+
+/// The length of `{"curve25519":{…}}` holding `count` keys.
+fn keysJsonLength(count: usize) usize {
+    // Each key is "<id>":"<key>" and a separator, which the first key's
+    // opening brace stands in for.
+    const per_key = 1 + 1 + key_id_length + 3 + base64.encodedLength(32) + 1;
+    return "{\"curve25519\":}}".len + (if (count == 0) 1 else count * per_key);
+}
+
+fn writeKeysJson(w: *std.Io.Writer, keys: anytype) void {
+    w.writeAll("{\"curve25519\":") catch unreachable;
+    var separator: u8 = '{';
+    while (keys.next()) |key| {
+        w.writeByte(separator) catch unreachable;
+        w.writeByte('"') catch unreachable;
+        w.writeAll(&key.keyId()) catch unreachable;
+        w.writeAll("\":\"") catch unreachable;
+        writeBase64(w, &key.public_key);
+        w.writeByte('"') catch unreachable;
+        separator = ',';
+    }
+    if (separator != ',') w.writeByte(separator) catch unreachable;
+    w.writeAll("}}") catch unreachable;
+}
+
+const SingleIterator = struct {
+    key: ?PublicOneTimeKey,
+
+    fn next(it: *SingleIterator) ?PublicOneTimeKey {
+        defer it.key = null;
+        return it.key;
+    }
+};
+
+const testing = std.testing;
+
+test "an account keeps the newest hundred one-time keys, the newest first" {
+    var account = generateDeterministic(@splat(7));
+    defer account.deinit();
+    var seeds: [120][32]u8 = undefined;
+    for (&seeds, 0..) |*s, i| s.* = @splat(@intCast(i));
+    account.generateOneTimeKeysDeterministic(&seeds);
+    try testing.expectEqual(max_one_time_keys, account.one_time_key_count);
+    try testing.expectEqual(120, account.one_time_keys[0].id);
+    try testing.expectEqual(21, account.one_time_keys[99].id);
+
+    const removed = account.removeOneTimeKey(account.one_time_keys[5].key_pair.public_key);
+    try testing.expectEqual(115, removed.?);
+    try testing.expectEqual(99, account.one_time_key_count);
+    try testing.expectEqual(null, account.removeOneTimeKey(@splat(0)));
+
+    try testing.expectEqual(99, account.markKeysAsPublished());
+    try testing.expectEqual(0, account.markKeysAsPublished());
+    var buffer: [64]u8 = undefined;
+    try testing.expectEqualStrings("{\"curve25519\":{}}", try account.oneTimeKeysJson(&buffer));
+}
+
+test "fallback keys rotate through two" {
+    var account = generateDeterministic(@splat(1));
+    defer account.deinit();
+    try testing.expectEqual(null, account.fallbackKey());
+    var buffer: [128]u8 = undefined;
+    try testing.expectEqualStrings("{\"curve25519\":{}}", try fallbackKeyJson(account.fallbackKey(), &buffer));
+    account.generateFallbackKeyDeterministic(@splat(2));
+    const first = account.fallbackKey().?;
+    account.generateFallbackKeyDeterministic(@splat(3));
+    try testing.expectEqual(2, account.fallback_key_count);
+    try testing.expect(account.findOneTimeKey(first.public_key) != null);
+    try testing.expectEqual(first.id, account.removeOneTimeKey(first.public_key).?);
+    account.forgetOldFallbackKey();
+    try testing.expectEqual(null, account.findOneTimeKey(first.public_key));
+    const json = try fallbackKeyJson(account.fallbackKey(), &buffer);
+    try testing.expectEqual(fallbackKeyJsonLength(account.fallbackKey()), json.len);
+    _ = account.markKeysAsPublished();
+    try testing.expectEqual(null, account.unpublishedFallbackKey());
+}
+
+test "an account survives its pickle" {
+    var account = generateDeterministic(@splat(9));
+    defer account.deinit();
+    var seeds: [3][32]u8 = .{ @splat(1), @splat(2), @splat(3) };
+    account.generateOneTimeKeysDeterministic(&seeds);
+    account.generateFallbackKeyDeterministic(@splat(4));
+    var buffer: [2048]u8 = undefined;
+    const pickled = try account.pickle("key", &buffer);
+    try testing.expectEqual(account.pickledLength(), pickled.len);
+    var copy: [2048]u8 = undefined;
+    @memcpy(copy[0..pickled.len], pickled);
+    var restored = try unpickle("key", copy[0..pickled.len]);
+    defer restored.deinit();
+    // The pickle is deterministic, so equal accounts give equal pickles.
+    var again: [2048]u8 = undefined;
+    try testing.expectEqualStrings(pickled, try restored.pickle("key", &again));
+    try testing.expectEqual(account.identityKeys(), restored.identityKeys());
+    @memcpy(copy[0..pickled.len], pickled);
+    try testing.expectError(error.AuthenticationFailed, unpickle("other", copy[0..pickled.len]));
+}
+
+test "signatures match the Matrix specification's test vectors" {
+    // The appendix "Cryptographic test vectors" of the specification signs
+    // canonical JSON with the key whose seed is SIGNING_KEY_SEED. The seed's
+    // last character carries two bits past its 32 bytes, so only a lax
+    // decoder, such as libolm's, reads it.
+    var seed: [seed_length]u8 = @splat(0);
+    _ = try base64.decodeLax(seed[0..ed25519.seed_length], "YJDBA9Xnr2sVqXD9Vj7XVUnmFZcZrlw8Md7kMW+3XA1");
+    var account = generateDeterministic(seed);
+    defer account.deinit();
+
+    const vectors = [_]struct { json: []const u8, signature: []const u8 }{
+        .{ .json = "{}", .signature = "K8280/U9SSy9IVtjBuVeLr+HpOB4BQFWbg+UZaADMtTdGYI7Geitb76LTrr5QV/7Xg4ahLwYGYZzuHGZKM5ZAQ" },
+        .{ .json = "{\"one\":1,\"two\":\"Two\"}", .signature = "KqmLSbO39/Bzb0QIYE82zqLwsA+PDzYIpIRA2sRQ4sL53+sN6/fpNSoqE7BP7vBZhG6kYdD13EIMJpvhJI+6Bw" },
+    };
+    for (vectors) |vector| {
+        const signature = account.sign(vector.json);
+        var encoded: [base64.encodedLength(ed25519.signature_length)]u8 = undefined;
+        try testing.expectEqualStrings(vector.signature, base64.encode(&encoded, &signature));
+        try ed25519.verify(account.identityKeys().ed25519, vector.json, signature);
+    }
+}

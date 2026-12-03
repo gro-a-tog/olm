@@ -1,0 +1,22 @@
+.{
+    .name = .olm,
+    .version = "0.1.0",
+    .fingerprint = 0x46816c41e980c880, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.18.0-dev.1375+c37d733de",
+    .dependencies = .{
+        .libolm = .{
+            .url = "https://gitlab.matrix.org/matrix-org/olm/-/archive/3.2.16/olm-3.2.16.tar.gz",
+            .hash = "N-V-__8AAEdfYgD5DHyg8CYTzO6QYbgQDc-ICxYoMRKBzSe1",
+            // Only the steps that measure against libolm or check against
+            // it build it; nothing that ships links it.
+            .lazy = true,
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "include",
+        "README.md",
+    },
+}
