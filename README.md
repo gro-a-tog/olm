@@ -10,9 +10,12 @@ with libolm's C API.
   keys, and advancing the ratchet any distance.
 - **Pickles**: libolm's format, so state moves between this library,
   libolm and vodozemac.
+- **SAS**: the short authentication string that device verification
+  compares, with both MAC forms Matrix names and libolm's long-KDF MAC.
+- **PK**: encryption and decryption, which key backup uses, and signing
+  from a seed, which cross-signing uses.
 
-Every object has a fixed size and allocates nothing. SAS verification,
-cross-signing, key backup and PK encryption are not here yet.
+Every object has a fixed size and allocates nothing.
 
 ## From Zig
 

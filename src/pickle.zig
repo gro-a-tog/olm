@@ -152,7 +152,10 @@ pub fn open(key: []const u8, buffer: []u8, mode: Base64Mode) DecryptError![]u8 {
     const ciphertext = sealed[0 .. sealed.len - cipher.mac_length];
     var keys: cipher.Keys = .derive(key, cipher.info.pickle);
     defer keys.deinit();
-    if (!keys.isAuthentic(ciphertext, sealed[ciphertext.len..][0..cipher.mac_length])) return error.AuthenticationFailed;
+    var is_authentic = keys.isAuthentic(ciphertext, sealed[ciphertext.len..][0..cipher.mac_length]);
+    // The caller learns whether the MAC matched, so it is no secret.
+    std.crypto.timing_safe.declassify(&is_authentic);
+    if (!is_authentic) return error.AuthenticationFailed;
     const n = keys.decrypt(buffer, ciphertext) catch return error.AuthenticationFailed;
     return buffer[0..n];
 }
