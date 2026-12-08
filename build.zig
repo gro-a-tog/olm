@@ -227,8 +227,7 @@ fn addCtgrind(b: *std.Build) void {
 
 /// libolm's tests that use only its public API. The others test its
 /// internal C++ classes and primitives through headers that are not part of
-/// the API (base64, crypto, list, megolm, message, ratchet, session), or
-/// SAS and PK encryption, which this library leaves out (pk, sas).
+/// the API (base64, crypto, list, megolm, message, ratchet, session).
 const libolm_api_tests = [_][]const u8{
     "group_session",
     "olm",
@@ -236,6 +235,8 @@ const libolm_api_tests = [_][]const u8{
     "olm_sha256",
     "olm_signature",
     "olm_using_malloc",
+    "pk",
+    "sas",
 };
 
 /// Builds libolm's own tests against this library's headers and shared
@@ -243,10 +244,15 @@ const libolm_api_tests = [_][]const u8{
 fn addLibolmTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, shared: *std.Build.Step.Compile) void {
     const step = b.step("libolm-tests", "Run libolm 3.2.16's own API tests against this library");
     const libolm = b.dependencyStep(step, "libolm", .{}) orelse return;
+    // The tests of SAS and PK include libolm's internal `olm/crypto.h` and
+    // use nothing from it, so an empty one stands in.
+    const internal = b.addWriteFiles();
+    _ = internal.add("olm/crypto.h", "/* Nothing of libolm's internal crypto.h is used by its API tests. */\n");
     for (libolm_api_tests) |name| {
         const module = b.createModule(.{ .target = target, .optimize = optimize, .link_libcpp = true });
         // This library's headers come with `shared`; libolm's own stay out.
         module.addIncludePath(libolm.path("tests/include"));
+        module.addIncludePath(internal.getDirectory());
         module.addCSourceFile(.{ .file = libolm.path(b.fmt("tests/test_{s}.cpp", .{name})), .flags = &.{"-std=c++11"} });
         module.linkLibrary(shared);
         const exe = b.addExecutable(.{ .name = b.fmt("test_{s}", .{name}), .root_module = module });
@@ -261,12 +267,7 @@ fn addLibolmTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
 fn addLibolmInterop(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, olm: *std.Build.Module) void {
     const step = b.step("interop-libolm", "Check that this library and libolm 3.2.16 read what each other writes");
     const libolm = addLibolm(b, step, target) orelse return;
-    const header = b.addTranslateC(.{
-        .root_source_file = libolm.source.path("include/olm/olm.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    header.addIncludePath(libolm.source.path("include"));
+    const header = libolm.translateApi(b, target, optimize);
     const module = b.createModule(.{
         .root_source_file = b.path("tests/interop/libolm.zig"),
         .target = target,
@@ -318,13 +319,8 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
     }) });
     step.dependOn(&b.addInstallArtifact(zig_api, .{}).step);
 
-    // One program on libolm's header, linked to either C library.
-    const header = b.addTranslateC(.{
-        .root_source_file = libolm.source.path("include/olm/olm.h"),
-        .target = target,
-        .optimize = .fast,
-    });
-    header.addIncludePath(libolm.source.path("include"));
+    // One program on libolm's headers, linked to either C library.
+    const header = libolm.translateApi(b, target, .fast);
     const c_api = b.createModule(.{
         .root_source_file = b.path("src/c.zig"),
         .target = target,
@@ -361,6 +357,20 @@ const Libolm = struct {
     /// The release's source tree.
     source: *std.Build.Dependency,
     library: *std.Build.Step.Compile,
+
+    /// libolm's public headers for Zig: its API, SAS and PK, which olm.h
+    /// does not include.
+    fn translateApi(libolm: Libolm, b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Step.TranslateC {
+        const root = b.addWriteFiles().add("libolm.h",
+            \\#include "olm/olm.h"
+            \\#include "olm/sas.h"
+            \\#include "olm/pk.h"
+            \\
+        );
+        const header = b.addTranslateC(.{ .root_source_file = root, .target = target, .optimize = optimize });
+        header.addIncludePath(libolm.source.path("include"));
+        return header;
+    }
 };
 
 fn addLibolm(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTarget) ?Libolm {

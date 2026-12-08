@@ -15,8 +15,8 @@
 //! The exports are written as Zig's own libc writes its functions
 //! (lib/c/string.zig): Zig types for C's, a pointer and a length made into
 //! a slice at the edge, and the library's errors turned into libolm's codes
-//! in one switch for each kind of call. libolm's SAS and PK encryption are
-//! left out.
+//! in one switch for each kind of call. `sas.h` and `pk.h` are here too:
+//! the short authentication string, and PK encryption and signing.
 
 const std = @import("std");
 const x25519 = @import("crypto/x25519.zig");
@@ -30,6 +30,8 @@ const cipher = olm.cipher;
 const ed25519 = olm.ed25519;
 const message = olm.message;
 const pickling = olm.pickle;
+const sas = olm.sas;
+const pk = olm.pk;
 
 /// libolm's `enum OlmErrorCode`.
 pub const ErrorCode = enum(c_uint) {
@@ -105,6 +107,29 @@ pub const OlmOutboundGroupSession = struct {
 pub const OlmInboundGroupSession = struct {
     last_error: ErrorCode,
     value: InboundGroupSession,
+};
+
+pub const OlmSAS = struct {
+    last_error: ErrorCode,
+    key_pair: sas.KeyPair,
+    /// The agreed secret, once `their_key_set`.
+    established: sas.Established,
+    their_key_set: bool,
+};
+
+pub const OlmPkEncryption = struct {
+    last_error: ErrorCode,
+    value: pk.Encryption,
+};
+
+pub const OlmPkDecryption = struct {
+    last_error: ErrorCode,
+    value: pk.Decryption,
+};
+
+pub const OlmPkSigning = struct {
+    last_error: ErrorCode,
+    value: pk.Signing,
 };
 
 // Helpers at the edge.
@@ -1081,6 +1106,448 @@ export fn olm_export_inbound_group_session(
     return encodeInPlace(out, raw_length);
 }
 
+// sas.h.
+
+export fn olm_sas_last_error(sas_object: *const OlmSAS) [*:0]const u8 {
+    return sas_object.last_error.toString();
+}
+
+export fn olm_sas_last_error_code(sas_object: *const OlmSAS) ErrorCode {
+    return sas_object.last_error;
+}
+
+export fn olm_sas_size() usize {
+    return @sizeOf(OlmSAS);
+}
+
+export fn olm_sas(memory: *anyopaque) *OlmSAS {
+    return place(OlmSAS, memory);
+}
+
+export fn olm_clear_sas(sas_object: *OlmSAS) usize {
+    clear(sas_object);
+    return @sizeOf(OlmSAS);
+}
+
+export fn olm_create_sas_random_length(_: *const OlmSAS) usize {
+    return sas.seed_length;
+}
+
+/// Makes the key pair from the random bytes, which it then zeroes, as
+/// libolm's header allows, and forgets their key.
+export fn olm_create_sas(sas_object: *OlmSAS, random: ?[*]u8, random_length: usize) usize {
+    const seed = bytes(random, random_length);
+    if (seed.len < sas.seed_length) return fail(sas_object, .not_enough_random);
+    defer std.crypto.secureZero(u8, seed);
+    sas_object.key_pair.deinit();
+    sas_object.established.deinit();
+    sas_object.key_pair = .generateDeterministic(seed[0..sas.seed_length].*);
+    sas_object.their_key_set = false;
+    return 0;
+}
+
+export fn olm_sas_pubkey_length(_: *const OlmSAS) usize {
+    return sas.public_base64_length;
+}
+
+export fn olm_sas_get_pubkey(sas_object: *OlmSAS, pubkey: ?[*]u8, pubkey_length: usize) usize {
+    const out = bytes(pubkey, pubkey_length);
+    if (out.len < sas.public_base64_length) return fail(sas_object, .output_buffer_too_small);
+    _ = base64.encode(out, &sas_object.key_pair.public_key);
+    return 0;
+}
+
+/// Decodes their key in place, as libolm does, and agrees the secret from
+/// its first 32 bytes. A key of small order, which libolm accepts and
+/// which leaves the secret known to anyone, fails with
+/// `OLM_BAD_MESSAGE_KEY_ID`.
+export fn olm_sas_set_their_key(sas_object: *OlmSAS, their_key: ?[*]u8, their_key_length: usize) usize {
+    const input = bytes(their_key, their_key_length);
+    if (input.len < sas.public_base64_length) return fail(sas_object, .input_buffer_too_small);
+    const raw = decodeInPlace(input) orelse return fail(sas_object, .invalid_base64);
+    const established = sas_object.key_pair.establish(raw[0..sas.public_length].*) catch
+        return fail(sas_object, .bad_message_key_id);
+    sas_object.established.deinit();
+    sas_object.established = established;
+    sas_object.their_key_set = true;
+    return 0;
+}
+
+export fn olm_sas_is_their_key_set(sas_object: *const OlmSAS) c_int {
+    return @intFromBool(sas_object.their_key_set);
+}
+
+export fn olm_sas_generate_bytes(
+    sas_object: *OlmSAS,
+    info: ?[*]const u8,
+    info_length: usize,
+    output: ?[*]u8,
+    output_length: usize,
+) usize {
+    if (!sas_object.their_key_set) return fail(sas_object, .sas_their_key_not_set);
+    sas_object.established.generateBytes(constBytes(info, info_length), bytes(output, output_length));
+    return 0;
+}
+
+export fn olm_sas_mac_length(_: *const OlmSAS) usize {
+    return sas.mac_base64_length;
+}
+
+/// The work of the three MAC calls, which differ in their method.
+fn calculateSasMac(
+    sas_object: *OlmSAS,
+    input: ?[*]const u8,
+    input_length: usize,
+    info: ?[*]const u8,
+    info_length: usize,
+    mac: ?[*]u8,
+    mac_length: usize,
+    method: sas.MacMethod,
+) usize {
+    const out = bytes(mac, mac_length);
+    if (out.len < sas.mac_base64_length) return fail(sas_object, .output_buffer_too_small);
+    if (!sas_object.their_key_set) return fail(sas_object, .sas_their_key_not_set);
+    out[0..sas.mac_base64_length].* = sas_object.established.calculateMacBase64(
+        constBytes(input, input_length),
+        constBytes(info, info_length),
+        method,
+    );
+    return 0;
+}
+
+export fn olm_sas_calculate_mac(
+    sas_object: *OlmSAS,
+    input: ?[*]const u8,
+    input_length: usize,
+    info: ?[*]const u8,
+    info_length: usize,
+    mac: ?[*]u8,
+    mac_length: usize,
+) usize {
+    return calculateSasMac(sas_object, input, input_length, info, info_length, mac, mac_length, .hkdf_hmac_sha256);
+}
+
+export fn olm_sas_calculate_mac_fixed_base64(
+    sas_object: *OlmSAS,
+    input: ?[*]const u8,
+    input_length: usize,
+    info: ?[*]const u8,
+    info_length: usize,
+    mac: ?[*]u8,
+    mac_length: usize,
+) usize {
+    return calculateSasMac(sas_object, input, input_length, info, info_length, mac, mac_length, .hkdf_hmac_sha256_v2);
+}
+
+export fn olm_sas_calculate_mac_long_kdf(
+    sas_object: *OlmSAS,
+    input: ?[*]const u8,
+    input_length: usize,
+    info: ?[*]const u8,
+    info_length: usize,
+    mac: ?[*]u8,
+    mac_length: usize,
+) usize {
+    return calculateSasMac(sas_object, input, input_length, info, info_length, mac, mac_length, .long_kdf);
+}
+
+// pk.h: encryption.
+
+export fn olm_pk_encryption_size() usize {
+    return @sizeOf(OlmPkEncryption);
+}
+
+export fn olm_pk_encryption(memory: *anyopaque) *OlmPkEncryption {
+    return place(OlmPkEncryption, memory);
+}
+
+export fn olm_pk_encryption_last_error(encryption: *const OlmPkEncryption) [*:0]const u8 {
+    return encryption.last_error.toString();
+}
+
+export fn olm_pk_encryption_last_error_code(encryption: *const OlmPkEncryption) ErrorCode {
+    return encryption.last_error;
+}
+
+export fn olm_clear_pk_encryption(encryption: *OlmPkEncryption) usize {
+    clear(encryption);
+    return @sizeOf(OlmPkEncryption);
+}
+
+/// Decodes the first 43 characters of the key as laxly as libolm does,
+/// which never refuses one.
+export fn olm_pk_encryption_set_recipient_key(encryption: *OlmPkEncryption, key: ?[*]const u8, key_length: usize) usize {
+    const input = constBytes(key, key_length);
+    if (input.len < base64.encodedLength(pk.public_length)) return fail(encryption, .input_buffer_too_small);
+    var recipient_key: [pk.public_length]u8 = undefined;
+    _ = base64.decodeLax(&recipient_key, input[0..base64.encodedLength(pk.public_length)]) catch unreachable;
+    encryption.value = .init(recipient_key);
+    return 0;
+}
+
+export fn olm_pk_ciphertext_length(_: *const OlmPkEncryption, plaintext_length: usize) usize {
+    return base64.encodedLength(pk.ciphertextLength(plaintext_length));
+}
+
+export fn olm_pk_mac_length(_: *const OlmPkEncryption) usize {
+    return base64.encodedLength(pk.mac_length);
+}
+
+export fn olm_pk_key_length() usize {
+    return base64.encodedLength(pk.public_length);
+}
+
+export fn olm_pk_encrypt_random_length(_: *const OlmPkEncryption) usize {
+    return pk.seed_length;
+}
+
+/// Encrypts to the recipient's key and writes the ciphertext, the MAC and
+/// the ephemeral key in base64. The random bytes are const, so they stay
+/// as they were. Returns 8, the length of the MAC before base64, as libolm
+/// does. libolm checks the MAC's buffer against that length and then
+/// writes 11 bytes into it; this checks it against the 11. A recipient key
+/// of small order fails with `OLM_BAD_MESSAGE_KEY_ID`.
+export fn olm_pk_encrypt(
+    encryption: *OlmPkEncryption,
+    plaintext: ?[*]const u8,
+    plaintext_length: usize,
+    ciphertext: ?[*]u8,
+    ciphertext_length: usize,
+    mac: ?[*]u8,
+    mac_length: usize,
+    ephemeral_key: ?[*]u8,
+    ephemeral_key_size: usize,
+    random: ?[*]const u8,
+    random_length: usize,
+) usize {
+    const raw_length = pk.ciphertextLength(plaintext_length);
+    const ciphertext_out = bytes(ciphertext, ciphertext_length);
+    const mac_out = bytes(mac, mac_length);
+    const key_out = bytes(ephemeral_key, ephemeral_key_size);
+    if (ciphertext_out.len < base64.encodedLength(raw_length) or
+        mac_out.len < base64.encodedLength(pk.mac_length) or
+        key_out.len < base64.encodedLength(pk.public_length)) return fail(encryption, .output_buffer_too_small);
+    const random_bytes = constBytes(random, random_length);
+    if (random_bytes.len < pk.seed_length) return fail(encryption, .not_enough_random);
+    var seed: [pk.seed_length]u8 = random_bytes[0..pk.seed_length].*;
+    defer std.crypto.secureZero(u8, &seed);
+    const sent = encryption.value.encryptDeterministic(constBytes(plaintext, plaintext_length), seed, rawSlot(ciphertext_out, raw_length)) catch |err|
+        return fail(encryption, switch (err) {
+            error.IdentityElement => .bad_message_key_id,
+            error.NoSpaceLeft => .output_buffer_too_small,
+        });
+    _ = base64.encode(mac_out, &sent.mac);
+    _ = base64.encode(key_out, &sent.ephemeral_key);
+    _ = encodeInPlace(ciphertext_out, raw_length);
+    return pk.mac_length;
+}
+
+// pk.h: decryption.
+
+export fn olm_pk_decryption_size() usize {
+    return @sizeOf(OlmPkDecryption);
+}
+
+export fn olm_pk_decryption(memory: *anyopaque) *OlmPkDecryption {
+    return place(OlmPkDecryption, memory);
+}
+
+export fn olm_pk_decryption_last_error(decryption: *const OlmPkDecryption) [*:0]const u8 {
+    return decryption.last_error.toString();
+}
+
+export fn olm_pk_decryption_last_error_code(decryption: *const OlmPkDecryption) ErrorCode {
+    return decryption.last_error;
+}
+
+export fn olm_clear_pk_decryption(decryption: *OlmPkDecryption) usize {
+    clear(decryption);
+    return @sizeOf(OlmPkDecryption);
+}
+
+export fn olm_pk_private_key_length() usize {
+    return pk.secret_length;
+}
+
+export fn olm_pk_generate_key_random_length() usize {
+    return pk.secret_length;
+}
+
+/// Takes the key pair of the private key, which is raw bytes and const,
+/// and writes its public key in base64.
+export fn olm_pk_key_from_private(
+    decryption: *OlmPkDecryption,
+    pubkey: ?[*]u8,
+    pubkey_length: usize,
+    privkey: ?[*]const u8,
+    privkey_length: usize,
+) usize {
+    const out = bytes(pubkey, pubkey_length);
+    if (out.len < base64.encodedLength(pk.public_length)) return fail(decryption, .output_buffer_too_small);
+    const secret_key = constBytes(privkey, privkey_length);
+    if (secret_key.len < pk.secret_length) return fail(decryption, .input_buffer_too_small);
+    decryption.value.deinit();
+    decryption.value = .fromSecretKey(secret_key[0..pk.secret_length].*);
+    _ = base64.encode(out, &decryption.value.key_pair.public_key);
+    return 0;
+}
+
+export fn olm_pk_generate_key(
+    decryption: *OlmPkDecryption,
+    pubkey: ?[*]u8,
+    pubkey_length: usize,
+    privkey: ?[*]const u8,
+    privkey_length: usize,
+) usize {
+    return olm_pk_key_from_private(decryption, pubkey, pubkey_length, privkey, privkey_length);
+}
+
+export fn olm_pickle_pk_decryption_length(_: *const OlmPkDecryption) usize {
+    return pk.Decryption.pickled_length;
+}
+
+export fn olm_pickle_pk_decryption(
+    decryption: *OlmPkDecryption,
+    key: ?[*]const u8,
+    key_length: usize,
+    pickled: ?[*]u8,
+    pickled_length: usize,
+) usize {
+    return pickle(decryption, key, key_length, pickled, pickled_length);
+}
+
+/// Reads the key pair from a pickle, decoding pickled in place, and writes
+/// its public key in base64 when pubkey is not NULL.
+export fn olm_unpickle_pk_decryption(
+    decryption: *OlmPkDecryption,
+    key: ?[*]const u8,
+    key_length: usize,
+    pickled: ?[*]u8,
+    pickled_length: usize,
+    pubkey: ?[*]u8,
+    pubkey_length: usize,
+) usize {
+    if (pubkey != null and pubkey_length < base64.encodedLength(pk.public_length))
+        return fail(decryption, .output_buffer_too_small);
+    const result = unpickle(decryption, key, key_length, pickled, pickled_length);
+    if (result == failure) return failure;
+    if (pubkey) |out| _ = base64.encode(out[0..base64.encodedLength(pk.public_length)], &decryption.value.key_pair.public_key);
+    return result;
+}
+
+export fn olm_pk_max_plaintext_length(_: *const OlmPkDecryption, ciphertext_length: usize) usize {
+    return pk.maxPlaintextLength(base64.decodedLength(ciphertext_length) catch failure);
+}
+
+/// Decrypts a message, decoding the ciphertext in place. A wrong MAC or a
+/// plaintext whose padding is wrong fails with `BAD_MESSAGE_MAC`, as in
+/// libolm; an ephemeral key of small order fails with
+/// `OLM_BAD_MESSAGE_KEY_ID`, where libolm accepts it.
+export fn olm_pk_decrypt(
+    decryption: *OlmPkDecryption,
+    ephemeral_key: ?[*]const u8,
+    ephemeral_key_length: usize,
+    mac: ?[*]const u8,
+    mac_length: usize,
+    ciphertext: ?[*]u8,
+    ciphertext_length: usize,
+    plaintext: ?[*]u8,
+    max_plaintext_length: usize,
+) usize {
+    if (max_plaintext_length < olm_pk_max_plaintext_length(decryption, ciphertext_length))
+        return fail(decryption, .output_buffer_too_small);
+    const key_input = constBytes(ephemeral_key, ephemeral_key_length);
+    const mac_input = constBytes(mac, mac_length);
+    if (key_input.len != base64.encodedLength(pk.public_length) or mac_input.len != base64.encodedLength(pk.mac_length))
+        return fail(decryption, .invalid_base64);
+    const raw = decodeInPlace(bytes(ciphertext, ciphertext_length)) orelse return fail(decryption, .invalid_base64);
+    var received: pk.Message = .{ .ciphertext = raw, .mac = undefined, .ephemeral_key = undefined };
+    _ = base64.decodeLax(&received.ephemeral_key, key_input) catch unreachable;
+    _ = base64.decodeLax(&received.mac, mac_input) catch unreachable;
+    const decrypted = decryption.value.decrypt(received, bytes(plaintext, max_plaintext_length)) catch |err|
+        return fail(decryption, switch (err) {
+            error.AuthenticationFailed => .bad_message_mac,
+            error.IdentityElement => .bad_message_key_id,
+            error.NoSpaceLeft => .output_buffer_too_small,
+        });
+    return decrypted.len;
+}
+
+export fn olm_pk_get_private_key(decryption: *OlmPkDecryption, private_key: ?[*]u8, private_key_length: usize) usize {
+    const out = bytes(private_key, private_key_length);
+    if (out.len < pk.secret_length) return fail(decryption, .output_buffer_too_small);
+    out[0..pk.secret_length].* = decryption.value.key_pair.secret_key;
+    return pk.secret_length;
+}
+
+// pk.h: signing.
+
+export fn olm_pk_signing_size() usize {
+    return @sizeOf(OlmPkSigning);
+}
+
+export fn olm_pk_signing(memory: *anyopaque) *OlmPkSigning {
+    return place(OlmPkSigning, memory);
+}
+
+export fn olm_pk_signing_last_error(signing: *const OlmPkSigning) [*:0]const u8 {
+    return signing.last_error.toString();
+}
+
+export fn olm_pk_signing_last_error_code(signing: *const OlmPkSigning) ErrorCode {
+    return signing.last_error;
+}
+
+export fn olm_clear_pk_signing(signing: *OlmPkSigning) usize {
+    clear(signing);
+    return @sizeOf(OlmPkSigning);
+}
+
+export fn olm_pk_signing_seed_length() usize {
+    return pk.Signing.seed_length;
+}
+
+export fn olm_pk_signing_public_key_length() usize {
+    return base64.encodedLength(pk.Signing.public_length);
+}
+
+/// Makes the key of the seed, which is const, and writes its public key in
+/// base64.
+export fn olm_pk_signing_key_from_seed(
+    signing: *OlmPkSigning,
+    pubkey: ?[*]u8,
+    pubkey_length: usize,
+    seed: ?[*]const u8,
+    seed_length: usize,
+) usize {
+    const out = bytes(pubkey, pubkey_length);
+    if (out.len < base64.encodedLength(pk.Signing.public_length)) return fail(signing, .output_buffer_too_small);
+    const seed_bytes = constBytes(seed, seed_length);
+    if (seed_bytes.len < pk.Signing.seed_length) return fail(signing, .input_buffer_too_small);
+    signing.value.deinit();
+    signing.value = .fromSeed(seed_bytes[0..pk.Signing.seed_length].*);
+    _ = base64.encode(out, &signing.value.publicKey());
+    return 0;
+}
+
+export fn olm_pk_signature_length() usize {
+    return base64.encodedLength(pk.Signing.signature_length);
+}
+
+export fn olm_pk_sign(
+    signing: *OlmPkSigning,
+    msg: ?[*]const u8,
+    message_length: usize,
+    signature: ?[*]u8,
+    signature_length: usize,
+) usize {
+    const out = bytes(signature, signature_length);
+    const raw_length = pk.Signing.signature_length;
+    if (out.len < base64.encodedLength(raw_length)) return fail(signing, .output_buffer_too_small);
+    rawSlot(out, raw_length)[0..raw_length].* = signing.value.sign(constBytes(msg, message_length));
+    return encodeInPlace(out, raw_length);
+}
+
 // pickle_encoding.h, which libolm exports for its tests.
 
 export fn _olm_enc_output_length(raw_length: usize) usize {
@@ -1339,4 +1806,154 @@ test "a batch across sessions through the C API gives what olm_group_decrypt giv
     case.encoded[10][5] = '!';
     case.lengths[20] = 1;
     try case.expectBatchMatches(gpa, true);
+}
+
+test "a SAS through the C API agrees between two objects and reports libolm's errors" {
+    var alice_memory: Placed(OlmSAS) = .{};
+    var bob_memory: Placed(OlmSAS) = .{};
+    const alice = alice_memory.get(olm_sas);
+    const bob = bob_memory.get(olm_sas);
+    var random: [32]u8 = @splat(1);
+    try testing.expectEqual(failure, olm_create_sas(alice, &random, 31));
+    try testing.expectEqual(.not_enough_random, olm_sas_last_error_code(alice));
+    try testing.expectEqual(0, olm_create_sas(alice, &random, random.len));
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &random);
+    random = @splat(2);
+    try testing.expectEqual(0, olm_create_sas(bob, &random, random.len));
+
+    var mac: [43]u8 = undefined;
+    var info_bytes: [6]u8 = undefined;
+    try testing.expectEqual(failure, olm_sas_generate_bytes(alice, "SAS", 3, &info_bytes, info_bytes.len));
+    try testing.expectEqualStrings("OLM_SAS_THEIR_KEY_NOT_SET", std.mem.span(olm_sas_last_error(alice)));
+    // libolm checks the buffer before the key.
+    try testing.expectEqual(failure, olm_sas_calculate_mac(alice, "x", 1, "y", 1, &mac, 42));
+    try testing.expectEqual(.output_buffer_too_small, olm_sas_last_error_code(alice));
+    try testing.expectEqual(failure, olm_sas_calculate_mac(alice, "x", 1, "y", 1, &mac, mac.len));
+    try testing.expectEqual(.sas_their_key_not_set, olm_sas_last_error_code(alice));
+
+    var alice_key: [43]u8 = undefined;
+    var bob_key: [44]u8 = undefined;
+    try testing.expectEqual(failure, olm_sas_get_pubkey(alice, &alice_key, 42));
+    try testing.expectEqual(0, olm_sas_get_pubkey(alice, &alice_key, alice_key.len));
+    try testing.expectEqual(0, olm_sas_get_pubkey(bob, &bob_key, bob_key.len));
+    var copy = bob_key;
+    try testing.expectEqual(failure, olm_sas_set_their_key(alice, &copy, 42));
+    try testing.expectEqual(.input_buffer_too_small, olm_sas_last_error_code(alice));
+    // Four characters more than a key decode to three bytes more, and
+    // libolm takes the first 32; one character more is no base64 length.
+    var long_key: [47]u8 = @splat('A');
+    @memcpy(long_key[0..43], bob_key[0..43]);
+    try testing.expectEqual(0, olm_sas_set_their_key(alice, &long_key, long_key.len));
+    copy = bob_key;
+    copy[43] = 'A';
+    try testing.expectEqual(failure, olm_sas_set_their_key(alice, &copy, 44 + 1));
+    try testing.expectEqual(.invalid_base64, olm_sas_last_error_code(alice));
+    // A key of small order, all zeros, is refused and leaves the secret.
+    var zero_key: [43]u8 = @splat('A');
+    try testing.expectEqual(failure, olm_sas_set_their_key(alice, &zero_key, zero_key.len));
+    try testing.expectEqual(.bad_message_key_id, olm_sas_last_error_code(alice));
+    try testing.expectEqual(1, olm_sas_is_their_key_set(alice));
+    try testing.expectEqual(0, olm_sas_is_their_key_set(bob));
+    var alice_copy = alice_key;
+    try testing.expectEqual(0, olm_sas_set_their_key(bob, &alice_copy, alice_copy.len));
+
+    var a: [6]u8 = undefined;
+    var b: [6]u8 = undefined;
+    try testing.expectEqual(0, olm_sas_generate_bytes(alice, "SAS", 3, &a, a.len));
+    try testing.expectEqual(0, olm_sas_generate_bytes(bob, "SAS", 3, &b, b.len));
+    try testing.expectEqualSlices(u8, &a, &b);
+    inline for (.{ olm_sas_calculate_mac, olm_sas_calculate_mac_fixed_base64, olm_sas_calculate_mac_long_kdf }) |calculate| {
+        var bob_mac: [43]u8 = undefined;
+        try testing.expectEqual(0, calculate(alice, "Hello world!", 12, "MAC", 3, &mac, mac.len));
+        try testing.expectEqual(0, calculate(bob, "Hello world!", 12, "MAC", 3, &bob_mac, bob_mac.len));
+        try testing.expectEqualStrings(&mac, &bob_mac);
+    }
+    try testing.expectEqual(@sizeOf(OlmSAS), olm_clear_sas(alice));
+    try testing.expectEqual(0, olm_sas_is_their_key_set(alice));
+}
+
+test "a PK message, a pickle and a signature through the C API, and libolm's errors" {
+    var decryption_memory: Placed(OlmPkDecryption) = .{};
+    const decryption = decryption_memory.get(olm_pk_decryption);
+    const private_key: [32]u8 = @splat(0x33);
+    var public_key: [43]u8 = undefined;
+    try testing.expectEqual(failure, olm_pk_key_from_private(decryption, &public_key, 42, &private_key, 32));
+    try testing.expectEqual(.output_buffer_too_small, olm_pk_decryption_last_error_code(decryption));
+    try testing.expectEqual(failure, olm_pk_key_from_private(decryption, &public_key, 43, &private_key, 31));
+    try testing.expectEqual(.input_buffer_too_small, olm_pk_decryption_last_error_code(decryption));
+    try testing.expectEqual(0, olm_pk_key_from_private(decryption, &public_key, 43, &private_key, 32));
+
+    var encryption_memory: Placed(OlmPkEncryption) = .{};
+    const encryption = encryption_memory.get(olm_pk_encryption);
+    try testing.expectEqual(failure, olm_pk_encryption_set_recipient_key(encryption, &public_key, 42));
+    try testing.expectEqual(.input_buffer_too_small, olm_pk_encryption_last_error_code(encryption));
+    try testing.expectEqual(0, olm_pk_encryption_set_recipient_key(encryption, &public_key, 43));
+    const plaintext = "a room key";
+    var ciphertext: [64]u8 = undefined;
+    const ciphertext_length = olm_pk_ciphertext_length(encryption, plaintext.len);
+    try testing.expectEqual(22, ciphertext_length);
+    var mac: [11]u8 = undefined;
+    var ephemeral_key: [43]u8 = undefined;
+    const random: [32]u8 = @splat(0x44);
+    // libolm would take a MAC buffer of 8 and write 11 bytes into it.
+    try testing.expectEqual(failure, olm_pk_encrypt(encryption, plaintext, plaintext.len, &ciphertext, ciphertext_length, &mac, 8, &ephemeral_key, 43, &random, 32));
+    try testing.expectEqual(.output_buffer_too_small, olm_pk_encryption_last_error_code(encryption));
+    try testing.expectEqual(failure, olm_pk_encrypt(encryption, plaintext, plaintext.len, &ciphertext, ciphertext_length, &mac, 11, &ephemeral_key, 43, &random, 31));
+    try testing.expectEqual(.not_enough_random, olm_pk_encryption_last_error_code(encryption));
+    try testing.expectEqual(8, olm_pk_encrypt(encryption, plaintext, plaintext.len, &ciphertext, ciphertext_length, &mac, 11, &ephemeral_key, 43, &random, 32));
+
+    var out: [32]u8 = undefined;
+    var copy = ciphertext;
+    try testing.expectEqual(failure, olm_pk_decrypt(decryption, &ephemeral_key, 43, &mac, 11, &copy, ciphertext_length, &out, 15));
+    try testing.expectEqual(.output_buffer_too_small, olm_pk_decryption_last_error_code(decryption));
+    try testing.expectEqual(failure, olm_pk_decrypt(decryption, &ephemeral_key, 42, &mac, 11, &copy, ciphertext_length, &out, out.len));
+    try testing.expectEqual(.invalid_base64, olm_pk_decryption_last_error_code(decryption));
+    var bad_mac = mac;
+    bad_mac[0] ^= 1;
+    try testing.expectEqual(failure, olm_pk_decrypt(decryption, &ephemeral_key, 43, &bad_mac, 11, &copy, ciphertext_length, &out, out.len));
+    try testing.expectEqualStrings("BAD_MESSAGE_MAC", std.mem.span(olm_pk_decryption_last_error(decryption)));
+    copy = ciphertext;
+    try testing.expectEqual(plaintext.len, olm_pk_decrypt(decryption, &ephemeral_key, 43, &mac, 11, &copy, ciphertext_length, &out, out.len));
+    try testing.expectEqualStrings(plaintext, out[0..plaintext.len]);
+    // An ephemeral key of small order, all zeros, is refused.
+    copy = ciphertext;
+    const zero_key: [43]u8 = @splat('A');
+    try testing.expectEqual(failure, olm_pk_decrypt(decryption, &zero_key, 43, &mac, 11, &copy, ciphertext_length, &out, out.len));
+    try testing.expectEqual(.bad_message_key_id, olm_pk_decryption_last_error_code(decryption));
+
+    var exported: [32]u8 = undefined;
+    try testing.expectEqual(failure, olm_pk_get_private_key(decryption, &exported, 31));
+    try testing.expectEqual(32, olm_pk_get_private_key(decryption, &exported, 32));
+    try testing.expectEqualSlices(u8, &private_key, &exported);
+
+    var pickled: [256]u8 = undefined;
+    const pickled_length = olm_pickle_pk_decryption(decryption, "k", 1, &pickled, pickled.len);
+    try testing.expectEqual(olm_pickle_pk_decryption_length(decryption), pickled_length);
+    var restored_memory: Placed(OlmPkDecryption) = .{};
+    const restored = restored_memory.get(olm_pk_decryption);
+    var restored_key: [43]u8 = undefined;
+    var pickle_copy = pickled;
+    try testing.expectEqual(failure, olm_unpickle_pk_decryption(restored, "k", 1, &pickle_copy, pickled_length, &restored_key, 42));
+    try testing.expectEqual(.output_buffer_too_small, olm_pk_decryption_last_error_code(restored));
+    try testing.expectEqual(failure, olm_unpickle_pk_decryption(restored, "j", 1, &pickle_copy, pickled_length, null, 0));
+    try testing.expectEqual(.bad_account_key, olm_pk_decryption_last_error_code(restored));
+    pickle_copy = pickled;
+    try testing.expectEqual(pickled_length, olm_unpickle_pk_decryption(restored, "k", 1, &pickle_copy, pickled_length, &restored_key, 43));
+    try testing.expectEqualStrings(&public_key, &restored_key);
+    pickle_copy = pickled;
+    try testing.expectEqual(pickled_length, olm_unpickle_pk_decryption(restored, "k", 1, &pickle_copy, pickled_length, null, 0));
+
+    var signing_memory: Placed(OlmPkSigning) = .{};
+    const signing = signing_memory.get(olm_pk_signing);
+    const seed: [32]u8 = @splat(0x55);
+    var signing_key: [43]u8 = undefined;
+    try testing.expectEqual(failure, olm_pk_signing_key_from_seed(signing, &signing_key, 43, &seed, 31));
+    try testing.expectEqual(.input_buffer_too_small, olm_pk_signing_last_error_code(signing));
+    try testing.expectEqual(0, olm_pk_signing_key_from_seed(signing, &signing_key, 43, &seed, 32));
+    var signature: [86]u8 = undefined;
+    try testing.expectEqual(failure, olm_pk_sign(signing, "msg", 3, &signature, 85));
+    try testing.expectEqual(86, olm_pk_sign(signing, "msg", 3, &signature, 86));
+    var utility_memory: Placed(OlmUtility) = .{};
+    const utility = utility_memory.get(olm_utility);
+    try testing.expectEqual(0, olm_ed25519_verify(utility, &signing_key, 43, "msg", 3, &signature, 86));
 }

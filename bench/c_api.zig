@@ -11,6 +11,10 @@
 //! session in each operation: one by one, or in one call to
 //! `olm_group_decrypt_batch`. libolm has no batch call, so its batch is
 //! the `n` calls one by one.
+//!
+//! `sas`, `pk-encrypt`, `pk-decrypt` and `pk-sign` are those of
+//! `bench/olm.zig`, with every key, MAC and message in base64 as libolm's
+//! calls take and give them.
 
 const std = @import("std");
 const Io = std.Io;
@@ -46,6 +50,10 @@ const Measure = enum {
     @"unpickle-session",
     @"pickle-account",
     @"unpickle-account",
+    sas,
+    @"pk-encrypt",
+    @"pk-decrypt",
+    @"pk-sign",
     memory,
 };
 
@@ -68,6 +76,15 @@ const Many = struct {
 
 const plaintext: [1024]u8 = @splat('x');
 const pickle_key: [32]u8 = @splat(0x5a);
+
+/// The strings, room key and signed bytes of `bench/olm.zig`.
+const sas_info = "MATRIX_KEY_VERIFICATION_SAS|@alice:example.org|ALICEDEVICE|hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo|@bob:example.org|BOBDEVICE|3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08|txn";
+const sas_key_info = "MATRIX_KEY_VERIFICATION_MAC@alice:example.orgALICEDEVICE@bob:example.orgBOBDEVICEtxned25519:ALICEDEVICE";
+const sas_key_ids_info = "MATRIX_KEY_VERIFICATION_MAC@alice:example.orgALICEDEVICE@bob:example.orgBOBDEVICEtxnKEY_IDS";
+const sas_device_key = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo";
+const sas_key_ids = "ed25519:ALICEDEVICE";
+const room_key: [449]u8 = @splat('k');
+const signed: [300]u8 = @splat('s');
 
 /// What every measure gets.
 const Bench = struct {
@@ -284,6 +301,64 @@ const OutboundGroupSession = struct {
 fn inboundLastError(session: *c.OlmInboundGroupSession) [*c]const u8 {
     return c.olm_inbound_group_session_last_error(session);
 }
+
+/// A PK decryption of a fresh private key, and its public key in base64.
+const PkRecipient = struct {
+    ptr: *c.OlmPkDecryption,
+    public_key: [43]u8,
+
+    fn init(b: *const Bench) !PkRecipient {
+        var recipient: PkRecipient = .{
+            .ptr = c.olm_pk_decryption((try b.memory(c.olm_pk_decryption_size())).ptr).?,
+            .public_key = undefined,
+        };
+        const private_key = try b.random(c.olm_pk_private_key_length());
+        _ = check(c.olm_pk_key_from_private(recipient.ptr, &recipient.public_key, recipient.public_key.len, private_key.ptr, private_key.len), recipient.lastError());
+        return recipient;
+    }
+
+    fn lastError(recipient: PkRecipient) [*c]const u8 {
+        return c.olm_pk_decryption_last_error(recipient.ptr);
+    }
+};
+
+/// An encryption to a recipient's public key, which encrypts the room key.
+const PkEncryption = struct {
+    ptr: *c.OlmPkEncryption,
+
+    fn init(b: *const Bench, public_key: *const [43]u8) !PkEncryption {
+        const encryption: PkEncryption = .{ .ptr = c.olm_pk_encryption((try b.memory(c.olm_pk_encryption_size())).ptr).? };
+        _ = check(c.olm_pk_encryption_set_recipient_key(encryption.ptr, public_key, public_key.len), encryption.lastError());
+        return encryption;
+    }
+
+    fn lastError(encryption: PkEncryption) [*c]const u8 {
+        return c.olm_pk_encryption_last_error(encryption.ptr);
+    }
+
+    fn ciphertextLength(encryption: PkEncryption) usize {
+        return c.olm_pk_ciphertext_length(encryption.ptr, room_key.len);
+    }
+
+    /// Encrypts the room key with fresh random bytes, each field in base64.
+    fn encrypt(encryption: PkEncryption, b: *const Bench, ciphertext: []u8, mac: *[11]u8, ephemeral_key: *[43]u8) void {
+        var random: [32]u8 = undefined;
+        b.io.random(&random);
+        _ = check(c.olm_pk_encrypt(
+            encryption.ptr,
+            &room_key,
+            room_key.len,
+            ciphertext.ptr,
+            ciphertext.len,
+            mac,
+            mac.len,
+            ephemeral_key,
+            ephemeral_key.len,
+            &random,
+            random.len,
+        ), encryption.lastError());
+    }
+};
 
 const measures = struct {
     fn account(b: *Bench) !?f64 {
@@ -559,6 +634,97 @@ const measures = struct {
             _ = check(c.olm_unpickle_account(restored, &pickle_key, pickle_key.len, &copy, pickled.len), c.olm_account_last_error(restored));
             std.mem.doNotOptimizeAway(restored);
             _ = c.olm_clear_account(restored);
+        }
+        return b.end();
+    }
+
+    fn sas(b: *Bench) !?f64 {
+        const peer = c.olm_sas((try b.memory(c.olm_sas_size())).ptr).?;
+        const peer_random = try b.random(c.olm_create_sas_random_length(peer));
+        _ = check(c.olm_create_sas(peer, peer_random.ptr, peer_random.len), c.olm_sas_last_error(peer));
+        var peer_key: [43]u8 = undefined;
+        _ = check(c.olm_sas_get_pubkey(peer, &peer_key, peer_key.len), c.olm_sas_last_error(peer));
+        const memory = try b.memory(c.olm_sas_size());
+        var random: [32]u8 = undefined;
+        var public_key: [43]u8 = undefined;
+        var their_key: [43]u8 = undefined;
+        var emoji: [6]u8 = undefined;
+        var mac: [43]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            const s = c.olm_sas(memory.ptr).?;
+            b.io.random(&random);
+            _ = check(c.olm_create_sas(s, &random, random.len), c.olm_sas_last_error(s));
+            _ = check(c.olm_sas_get_pubkey(s, &public_key, public_key.len), c.olm_sas_last_error(s));
+            std.mem.doNotOptimizeAway(&public_key);
+            // Setting the key decodes it in place, so each takes a copy.
+            their_key = peer_key;
+            _ = check(c.olm_sas_set_their_key(s, &their_key, their_key.len), c.olm_sas_last_error(s));
+            _ = check(c.olm_sas_generate_bytes(s, sas_info, sas_info.len, &emoji, emoji.len), c.olm_sas_last_error(s));
+            std.mem.doNotOptimizeAway(&emoji);
+            _ = check(c.olm_sas_calculate_mac_fixed_base64(s, sas_device_key, sas_device_key.len, sas_key_info, sas_key_info.len, &mac, mac.len), c.olm_sas_last_error(s));
+            std.mem.doNotOptimizeAway(&mac);
+            _ = check(c.olm_sas_calculate_mac_fixed_base64(s, sas_key_ids, sas_key_ids.len, sas_key_ids_info, sas_key_ids_info.len, &mac, mac.len), c.olm_sas_last_error(s));
+            std.mem.doNotOptimizeAway(&mac);
+            _ = c.olm_clear_sas(s);
+        }
+        return b.end();
+    }
+
+    fn @"pk-encrypt"(b: *Bench) !?f64 {
+        const recipient: PkRecipient = try .init(b);
+        const encryption: PkEncryption = try .init(b, &recipient.public_key);
+        const ciphertext = try b.gpa.alloc(u8, encryption.ciphertextLength());
+        var mac: [11]u8 = undefined;
+        var ephemeral_key: [43]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            encryption.encrypt(b, ciphertext, &mac, &ephemeral_key);
+            std.mem.doNotOptimizeAway(ciphertext);
+        }
+        return b.end();
+    }
+
+    fn @"pk-decrypt"(b: *Bench) !?f64 {
+        const recipient: PkRecipient = try .init(b);
+        const encryption: PkEncryption = try .init(b, &recipient.public_key);
+        const messages: Messages = try .init(b.gpa, b.count, encryption.ciphertextLength());
+        const macs = try b.gpa.alloc([11]u8, b.count);
+        const ephemeral_keys = try b.gpa.alloc([43]u8, b.count);
+        for (messages.lengths, macs, ephemeral_keys, 0..) |*length, *mac, *ephemeral_key, i| {
+            encryption.encrypt(b, messages.slot(i), mac, ephemeral_key);
+            length.* = messages.stride;
+        }
+        var out: [1024]u8 = undefined;
+        if (!b.begin()) return null;
+        for (macs, ephemeral_keys, 0..) |*mac, *ephemeral_key, i| {
+            const message = messages.get(i);
+            const n = check(c.olm_pk_decrypt(
+                recipient.ptr,
+                ephemeral_key,
+                ephemeral_key.len,
+                mac,
+                mac.len,
+                message.ptr,
+                message.len,
+                &out,
+                out.len,
+            ), recipient.lastError());
+            std.mem.doNotOptimizeAway(out[0..n]);
+        }
+        return b.end();
+    }
+
+    fn @"pk-sign"(b: *Bench) !?f64 {
+        const signing = c.olm_pk_signing((try b.memory(c.olm_pk_signing_size())).ptr).?;
+        const seed = try b.random(c.olm_pk_signing_seed_length());
+        var public_key: [43]u8 = undefined;
+        _ = check(c.olm_pk_signing_key_from_seed(signing, &public_key, public_key.len, seed.ptr, seed.len), c.olm_pk_signing_last_error(signing));
+        var signature: [86]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            _ = check(c.olm_pk_sign(signing, &signed, signed.len, &signature, signature.len), c.olm_pk_signing_last_error(signing));
+            std.mem.doNotOptimizeAway(&signature);
         }
         return b.end();
     }

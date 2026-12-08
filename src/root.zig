@@ -2,7 +2,9 @@
 //!
 //! `Account` holds a device's identity and one-time keys, `Session` is an
 //! Olm session between two devices, and `megolm` has the group sessions of
-//! a room. Each has a fixed size and allocates nothing: messages go into
+//! a room. `sas` has the short authentication string that device
+//! verification compares, and `pk` libolm's PK encryption, which key backup
+//! uses, and PK signing, which cross-signing uses. Each has a fixed size and allocates nothing: messages go into
 //! buffers the caller provides, and each operation that needs random bytes
 //! takes an `std.Io` or, in its `Deterministic` form, the bytes.
 //!
@@ -18,6 +20,8 @@ const std = @import("std");
 pub const Account = @import("Account.zig");
 pub const Session = @import("Session.zig");
 pub const megolm = @import("megolm.zig");
+pub const sas = @import("sas.zig");
+pub const pk = @import("pk.zig");
 pub const base64 = @import("base64.zig");
 pub const cipher = @import("cipher.zig");
 pub const message = @import("message.zig");
@@ -51,6 +55,8 @@ test {
     _ = Account;
     _ = Session;
     _ = megolm;
+    _ = sas;
+    _ = pk;
     _ = base64;
     _ = cipher;
     _ = message;

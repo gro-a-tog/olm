@@ -8,7 +8,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
-vodozemac = "=0.12.0"
+# libolm's PK encryption, which vodozemac keeps behind a feature for its
+# flawed MAC; the interop step and the benchmark measure it.
+vodozemac = { version = "=0.12.0", features = ["insecure-pk-encryption"] }
 
 [features]
 # Links this library's static C library into the interop binary.

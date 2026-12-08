@@ -13,7 +13,9 @@ use vodozemac::megolm::{
     ExportedSessionKey, GroupSession, InboundGroupSession, MegolmMessage, SessionConfig as MegolmConfig, SessionKey,
 };
 use vodozemac::olm::{Account, OlmMessage, Session, SessionConfig};
-use vodozemac::{Curve25519PublicKey, base64_decode, base64_encode};
+use vodozemac::pk_encryption::{Message as PkMessage, PkDecryption, PkEncryption};
+use vodozemac::sas::{Mac, Sas};
+use vodozemac::{Curve25519PublicKey, Curve25519SecretKey, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, base64_decode, base64_encode};
 
 unsafe extern "C" {
     fn olm_error() -> usize;
@@ -103,6 +105,96 @@ unsafe extern "C" {
     fn olm_export_inbound_group_session(session: *mut c_void, out: *mut u8, length: usize, index: u32) -> usize;
     fn olm_pickle_inbound_group_session_length(session: *const c_void) -> usize;
     fn olm_pickle_inbound_group_session(session: *mut c_void, key: *const u8, key_length: usize, out: *mut u8, length: usize) -> usize;
+
+    fn olm_utility_size() -> usize;
+    fn olm_utility(memory: *mut c_void) -> *mut c_void;
+    fn olm_utility_last_error(utility: *const c_void) -> *const c_char;
+    fn olm_ed25519_verify(
+        utility: *mut c_void,
+        key: *const u8,
+        key_length: usize,
+        message: *const u8,
+        message_length: usize,
+        signature: *mut u8,
+        signature_length: usize,
+    ) -> usize;
+
+    fn olm_sas_size() -> usize;
+    fn olm_sas(memory: *mut c_void) -> *mut c_void;
+    fn olm_sas_last_error(sas: *const c_void) -> *const c_char;
+    fn olm_create_sas(sas: *mut c_void, random: *mut u8, random_length: usize) -> usize;
+    fn olm_sas_get_pubkey(sas: *mut c_void, pubkey: *mut u8, pubkey_length: usize) -> usize;
+    fn olm_sas_set_their_key(sas: *mut c_void, their_key: *mut u8, their_key_length: usize) -> usize;
+    fn olm_sas_generate_bytes(sas: *mut c_void, info: *const u8, info_length: usize, out: *mut u8, out_length: usize) -> usize;
+    fn olm_sas_calculate_mac(
+        sas: *mut c_void,
+        input: *const u8,
+        input_length: usize,
+        info: *const u8,
+        info_length: usize,
+        mac: *mut u8,
+        mac_length: usize,
+    ) -> usize;
+    fn olm_sas_calculate_mac_fixed_base64(
+        sas: *mut c_void,
+        input: *const u8,
+        input_length: usize,
+        info: *const u8,
+        info_length: usize,
+        mac: *mut u8,
+        mac_length: usize,
+    ) -> usize;
+
+    fn olm_pk_encryption_size() -> usize;
+    fn olm_pk_encryption(memory: *mut c_void) -> *mut c_void;
+    fn olm_pk_encryption_last_error(encryption: *const c_void) -> *const c_char;
+    fn olm_pk_encryption_set_recipient_key(encryption: *mut c_void, key: *const u8, key_length: usize) -> usize;
+    fn olm_pk_ciphertext_length(encryption: *const c_void, plaintext_length: usize) -> usize;
+    fn olm_pk_encrypt(
+        encryption: *mut c_void,
+        plaintext: *const u8,
+        plaintext_length: usize,
+        ciphertext: *mut u8,
+        ciphertext_length: usize,
+        mac: *mut u8,
+        mac_length: usize,
+        ephemeral_key: *mut u8,
+        ephemeral_key_size: usize,
+        random: *const u8,
+        random_length: usize,
+    ) -> usize;
+    fn olm_pk_decryption_size() -> usize;
+    fn olm_pk_decryption(memory: *mut c_void) -> *mut c_void;
+    fn olm_pk_decryption_last_error(decryption: *const c_void) -> *const c_char;
+    fn olm_pk_key_from_private(decryption: *mut c_void, pubkey: *mut u8, pubkey_length: usize, privkey: *const u8, privkey_length: usize) -> usize;
+    fn olm_pk_decrypt(
+        decryption: *mut c_void,
+        ephemeral_key: *const u8,
+        ephemeral_key_length: usize,
+        mac: *const u8,
+        mac_length: usize,
+        ciphertext: *mut u8,
+        ciphertext_length: usize,
+        plaintext: *mut u8,
+        max_plaintext_length: usize,
+    ) -> usize;
+    fn olm_pickle_pk_decryption_length(decryption: *const c_void) -> usize;
+    fn olm_pickle_pk_decryption(decryption: *mut c_void, key: *const u8, key_length: usize, out: *mut u8, length: usize) -> usize;
+    fn olm_unpickle_pk_decryption(
+        decryption: *mut c_void,
+        key: *const u8,
+        key_length: usize,
+        pickled: *mut u8,
+        pickled_length: usize,
+        pubkey: *mut u8,
+        pubkey_length: usize,
+    ) -> usize;
+
+    fn olm_pk_signing_size() -> usize;
+    fn olm_pk_signing(memory: *mut c_void) -> *mut c_void;
+    fn olm_pk_signing_last_error(signing: *const c_void) -> *const c_char;
+    fn olm_pk_signing_key_from_seed(signing: *mut c_void, pubkey: *mut u8, pubkey_length: usize, seed: *const u8, seed_length: usize) -> usize;
+    fn olm_pk_sign(signing: *mut c_void, message: *const u8, message_length: usize, signature: *mut u8, signature_length: usize) -> usize;
 }
 
 /// An object of our C API in memory of its own.
@@ -458,14 +550,207 @@ fn same_state_same_bytes() {
     }
 }
 
+/// The info and input of each MAC, as m.sas.v1 shapes them, and an empty
+/// pair.
+const SAS_MACS: [(&str, &str); 3] = [
+    ("", ""),
+    ("ed25519:ALICEDEVICE", "MATRIX_KEY_VERIFICATION_MAC@alice:example.orgALICEDEVICE@bob:example.orgBOBDEVICEtxnKEY_IDS"),
+    (
+        "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo",
+        "MATRIX_KEY_VERIFICATION_MAC@alice:example.orgALICEDEVICE@bob:example.orgBOBDEVICEtxned25519:ALICEDEVICE",
+    ),
+];
+
+fn sas_mac(sas: &Object, calculate: unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize, *mut u8, usize) -> usize, input: &str, info: &str) -> String {
+    let mut out = [0u8; 43];
+    sas.check(
+        unsafe { calculate(sas.ptr, input.as_ptr(), input.len(), info.as_ptr(), info.len(), out.as_mut_ptr(), out.len()) },
+        "SAS MAC",
+    );
+    String::from_utf8(out.to_vec()).unwrap()
+}
+
+fn sas_both_ways() {
+    for seed in [0x21u8, 0x22, 0xfe] {
+        let ours = Object::new(unsafe { olm_sas_size() }, olm_sas, olm_sas_last_error);
+        let mut random = [seed; 32];
+        ours.check(unsafe { olm_create_sas(ours.ptr, random.as_mut_ptr(), random.len()) }, "olm_create_sas");
+        let mut our_key = [0u8; 43];
+        ours.check(unsafe { olm_sas_get_pubkey(ours.ptr, our_key.as_mut_ptr(), our_key.len()) }, "olm_sas_get_pubkey");
+        let theirs = Sas::new();
+        let mut their_key = theirs.public_key().to_base64().into_bytes();
+        ours.check(unsafe { olm_sas_set_their_key(ours.ptr, their_key.as_mut_ptr(), their_key.len()) }, "olm_sas_set_their_key");
+        let established = theirs.diffie_hellman_with_raw(std::str::from_utf8(&our_key).unwrap()).unwrap();
+
+        let sas_info = "MATRIX_KEY_VERIFICATION_SAS|@alice:example.org|ALICEDEVICE|hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo|@bob:example.org|BOBDEVICE|3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08|txn";
+        for count in [5usize, 6, 32, 33, 300] {
+            let mut bytes = vec![0u8; count];
+            ours.check(
+                unsafe { olm_sas_generate_bytes(ours.ptr, sas_info.as_ptr(), sas_info.len(), bytes.as_mut_ptr(), count) },
+                "olm_sas_generate_bytes",
+            );
+            assert_eq!(established.bytes_raw(sas_info, count).unwrap(), bytes);
+        }
+        let mut six = [0u8; 6];
+        ours.check(unsafe { olm_sas_generate_bytes(ours.ptr, sas_info.as_ptr(), sas_info.len(), six.as_mut_ptr(), 6) }, "bytes");
+        assert_eq!(established.bytes(sas_info).as_bytes(), &six);
+
+        for (input, info) in SAS_MACS {
+            // hkdf-hmac-sha256.v2: the same string, and each side accepts
+            // the other's MAC.
+            let fixed = sas_mac(&ours, olm_sas_calculate_mac_fixed_base64, input, info);
+            assert_eq!(established.calculate_mac(input, info).to_base64(), fixed);
+            established.verify_mac(input, info, &Mac::from_base64(&fixed).unwrap()).unwrap();
+            // hkdf-hmac-sha256: libolm's base64, which vodozemac copies.
+            let legacy = sas_mac(&ours, olm_sas_calculate_mac, input, info);
+            assert_eq!(established.calculate_mac_invalid_base64(input, info), legacy);
+        }
+    }
+}
+
+fn pk_decryption(secret_key: [u8; 32]) -> (Object, String) {
+    let ours = Object::new(unsafe { olm_pk_decryption_size() }, olm_pk_decryption, olm_pk_decryption_last_error);
+    let mut public_key = [0u8; 43];
+    ours.check(
+        unsafe { olm_pk_key_from_private(ours.ptr, public_key.as_mut_ptr(), 43, secret_key.as_ptr(), 32) },
+        "olm_pk_key_from_private",
+    );
+    (ours, String::from_utf8(public_key.to_vec()).unwrap())
+}
+
+fn pk_decrypt(ours: &Object, message: &PkMessage) -> Vec<u8> {
+    let ephemeral_key = message.ephemeral_key.to_base64();
+    let mac = base64_encode(&message.mac);
+    let mut ciphertext = base64_encode(&message.ciphertext).into_bytes();
+    let mut out = vec![0u8; ciphertext.len()];
+    let n = ours.check(
+        unsafe {
+            olm_pk_decrypt(
+                ours.ptr,
+                ephemeral_key.as_ptr(),
+                ephemeral_key.len(),
+                mac.as_ptr(),
+                mac.len(),
+                ciphertext.as_mut_ptr(),
+                ciphertext.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        },
+        "olm_pk_decrypt",
+    );
+    out.truncate(n);
+    out
+}
+
+fn pk_encrypt(recipient: &str, plaintext: &[u8], seed: u8) -> PkMessage {
+    let encryption = Object::new(unsafe { olm_pk_encryption_size() }, olm_pk_encryption, olm_pk_encryption_last_error);
+    encryption.check(
+        unsafe { olm_pk_encryption_set_recipient_key(encryption.ptr, recipient.as_ptr(), recipient.len()) },
+        "olm_pk_encryption_set_recipient_key",
+    );
+    let mut ciphertext = vec![0u8; unsafe { olm_pk_ciphertext_length(encryption.ptr, plaintext.len()) }];
+    let mut mac = [0u8; 11];
+    let mut ephemeral_key = [0u8; 43];
+    let random = [seed; 32];
+    encryption.check(
+        unsafe {
+            olm_pk_encrypt(
+                encryption.ptr,
+                plaintext.as_ptr(),
+                plaintext.len(),
+                ciphertext.as_mut_ptr(),
+                ciphertext.len(),
+                mac.as_mut_ptr(),
+                mac.len(),
+                ephemeral_key.as_mut_ptr(),
+                ephemeral_key.len(),
+                random.as_ptr(),
+                random.len(),
+            )
+        },
+        "olm_pk_encrypt",
+    );
+    PkMessage::from_base64(
+        std::str::from_utf8(&ciphertext).unwrap(),
+        std::str::from_utf8(&mac).unwrap(),
+        std::str::from_utf8(&ephemeral_key).unwrap(),
+    )
+    .unwrap()
+}
+
+fn pk_both_ways() {
+    let (ours, our_public_key) = pk_decryption([0x31; 32]);
+    let theirs = PkDecryption::from_key(Curve25519SecretKey::from_slice(&[0x32; 32]));
+    let their_public_key = theirs.public_key().to_base64();
+    let encryption = PkEncryption::from_key(Curve25519PublicKey::from_base64(&our_public_key).unwrap());
+    for (i, length) in [0usize, 1, 15, 16, 17, 449, 1000].into_iter().enumerate() {
+        let plaintext: Vec<u8> = (0..length).map(|j| (j * 7 + 3) as u8).collect();
+        // vodozemac's messages decrypt in ours.
+        let message = encryption.encrypt(&plaintext).unwrap();
+        assert_eq!(pk_decrypt(&ours, &message), plaintext);
+        // Ours decrypt in vodozemac.
+        let message = pk_encrypt(&their_public_key, &plaintext, 0x40 + i as u8);
+        assert_eq!(theirs.decrypt(&message).unwrap(), plaintext);
+    }
+
+    // Pickles: vodozemac's into ours, and ours into vodozemac, the same
+    // bytes for the same key under the same pickle key.
+    let mut their_pickle = theirs.to_libolm_pickle(b"pickle key").unwrap().into_bytes();
+    let restored = Object::new(unsafe { olm_pk_decryption_size() }, olm_pk_decryption, olm_pk_decryption_last_error);
+    let mut public_key = [0u8; 43];
+    restored.check(
+        unsafe {
+            olm_unpickle_pk_decryption(restored.ptr, b"pickle key".as_ptr(), 10, their_pickle.as_mut_ptr(), their_pickle.len(), public_key.as_mut_ptr(), 43)
+        },
+        "olm_unpickle_pk_decryption",
+    );
+    assert_eq!(public_key, their_public_key.as_bytes());
+    let our_pickle = pickle(&restored, olm_pickle_pk_decryption_length, olm_pickle_pk_decryption, b"pickle key");
+    assert_eq!(our_pickle, theirs.to_libolm_pickle(b"pickle key").unwrap());
+    let ours_in_theirs = PkDecryption::from_libolm_pickle(&pickle(&ours, olm_pickle_pk_decryption_length, olm_pickle_pk_decryption, b"k"), b"k").unwrap();
+    assert_eq!(ours_in_theirs.public_key().to_base64(), our_public_key);
+    let message = pk_encrypt(&our_public_key, b"after the pickle", 0x50);
+    assert_eq!(ours_in_theirs.decrypt(&message).unwrap(), b"after the pickle");
+}
+
+fn signing_both_ways() {
+    let utility = Object::new(unsafe { olm_utility_size() }, olm_utility, olm_utility_last_error);
+    let signing = Object::new(unsafe { olm_pk_signing_size() }, olm_pk_signing, olm_pk_signing_last_error);
+    for seed in [[0x01u8; 32], [0x47; 32], [0xff; 32]] {
+        let mut our_public = [0u8; 43];
+        signing.check(unsafe { olm_pk_signing_key_from_seed(signing.ptr, our_public.as_mut_ptr(), 43, seed.as_ptr(), 32) }, "key from seed");
+        let theirs = Ed25519SecretKey::from_slice(&seed);
+        assert_eq!(theirs.public_key().to_base64().as_bytes(), &our_public);
+        let our_key = Ed25519PublicKey::from_base64(std::str::from_utf8(&our_public).unwrap()).unwrap();
+        for message in [&b""[..], b"a message", br#"{"keys":{"ed25519:abc":"abc"},"usage":["master"],"user_id":"@alice:example.org"}"#] {
+            let mut signature = [0u8; 86];
+            let n = signing.check(unsafe { olm_pk_sign(signing.ptr, message.as_ptr(), message.len(), signature.as_mut_ptr(), 86) }, "olm_pk_sign");
+            assert_eq!(n, 86);
+            // The same signature, which each side checks.
+            let their_signature = theirs.sign(message);
+            assert_eq!(their_signature.to_base64().as_bytes(), &signature);
+            our_key.verify(message, &Ed25519Signature::from_base64(std::str::from_utf8(&signature).unwrap()).unwrap()).unwrap();
+            let mut copy = their_signature.to_base64().into_bytes();
+            utility.check(
+                unsafe { olm_ed25519_verify(utility.ptr, our_public.as_ptr(), 43, message.as_ptr(), message.len(), copy.as_mut_ptr(), copy.len()) },
+                "olm_ed25519_verify",
+            );
+        }
+    }
+}
+
 fn main() {
-    let checks: [(&str, fn()); 6] = [
+    let checks: [(&str, fn()); 9] = [
         ("olm: our pre-key and normal messages decrypt in vodozemac, and its replies in ours", olm_ours_to_vodozemac),
         ("olm: vodozemac's pre-key messages start a session in ours, out of order, and the replies cross", olm_vodozemac_to_ours),
         ("megolm: our messages decrypt in vodozemac at several indexes, and its export imports in ours", megolm_ours_to_vodozemac),
         ("megolm: vodozemac's messages decrypt in ours at several indexes, and our export imports in vodozemac", megolm_vodozemac_to_ours),
         ("pickles: accounts both ways, and our Olm and group sessions into vodozemac, which go on", pickles_both_ways),
         ("same bytes: from the same state, ours and vodozemac sign, encrypt and share keys identically", same_state_same_bytes),
+        ("sas: ours and vodozemac's Sas agree the bytes, and both forms of MAC, which each accepts", sas_both_ways),
+        ("pk: messages of each decrypt in the other, and pickles cross both ways, byte for byte", pk_both_ways),
+        ("pk signing: from one seed, ours and vodozemac make one key and one signature, which each checks", signing_both_ways),
     ];
     for (name, check) in checks {
         check();
