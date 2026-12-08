@@ -12,6 +12,10 @@
 //! `megolm-each-<n>` and `megolm-batch-<n>` decrypt `n` messages of one
 //! session in each operation: one by one, or in one call to the batch.
 //!
+//! `sas` is one side of a verification by emoji, from its key pair to both
+//! of the MACs it sends; `pk-encrypt` and `pk-decrypt` are key backup's
+//! encryption of one room key; `pk-sign` is a cross-signing signature.
+//!
 //! `bench/c_api.zig` runs the same measures on libolm's C API, and
 //! `bench/vodozemac/src/bin/bench.rs` on vodozemac. Each takes its random
 //! bytes from a CSPRNG in the process, seeded once by the system.
@@ -39,6 +43,10 @@ pub const Measure = enum {
     @"unpickle-session",
     @"pickle-account",
     @"unpickle-account",
+    sas,
+    @"pk-encrypt",
+    @"pk-decrypt",
+    @"pk-sign",
     memory,
 };
 
@@ -61,6 +69,23 @@ const Many = struct {
 
 const plaintext: [1024]u8 = @splat('x');
 const pickle_key: [32]u8 = @splat(0x5a);
+
+/// The strings of one side of an m.sas.v1 exchange: the info of the bytes
+/// and of the two MACs, and what the MACs cover, a device key and the list
+/// of key ids.
+const sas_info = "MATRIX_KEY_VERIFICATION_SAS|@alice:example.org|ALICEDEVICE|hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo|@bob:example.org|BOBDEVICE|3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08|txn";
+const sas_key_info = "MATRIX_KEY_VERIFICATION_MAC@alice:example.orgALICEDEVICE@bob:example.orgBOBDEVICEtxned25519:ALICEDEVICE";
+const sas_key_ids_info = "MATRIX_KEY_VERIFICATION_MAC@alice:example.orgALICEDEVICE@bob:example.orgBOBDEVICEtxnKEY_IDS";
+const sas_device_key = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo";
+const sas_key_ids = "ed25519:ALICEDEVICE";
+
+/// A room key as key backup encrypts it: the JSON of a session's export,
+/// with its sender's keys, is 449 bytes.
+const room_key: [449]u8 = @splat('k');
+
+/// What a cross-signing key signs, about the length of a device's keys in
+/// canonical JSON.
+const signed: [300]u8 = @splat('s');
 
 /// What every measure gets.
 const Bench = struct {
@@ -368,6 +393,62 @@ const measures = struct {
             std.mem.doNotOptimizeAway(&restored);
             restored.deinit();
         }
+        return b.end();
+    }
+
+    /// One side of a verification by emoji: its key pair, the secret it
+    /// agrees with the other side's key, the six bytes of the emoji, and
+    /// the MACs of its device key and of the key ids in
+    /// hkdf-hmac-sha256.v2.
+    fn sas(b: *Bench) !?f64 {
+        const peer: olm.sas.KeyPair = .generate(b.io);
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            var pair: olm.sas.KeyPair = .generate(b.io);
+            std.mem.doNotOptimizeAway(&pair.public_key);
+            var established = try pair.establish(peer.public_key);
+            var emoji: [6]u8 = undefined;
+            established.generateBytes(sas_info, &emoji);
+            std.mem.doNotOptimizeAway(&emoji);
+            std.mem.doNotOptimizeAway(established.calculateMacBase64(sas_device_key, sas_key_info, .hkdf_hmac_sha256_v2));
+            std.mem.doNotOptimizeAway(established.calculateMacBase64(sas_key_ids, sas_key_ids_info, .hkdf_hmac_sha256_v2));
+            established.deinit();
+            pair.deinit();
+        }
+        return b.end();
+    }
+
+    fn @"pk-encrypt"(b: *Bench) !?f64 {
+        var recipient: olm.pk.Decryption = .generate(b.io);
+        defer recipient.deinit();
+        const encryption: olm.pk.Encryption = .init(recipient.key_pair.public_key);
+        var ciphertext: [olm.pk.ciphertextLength(room_key.len)]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |_| std.mem.doNotOptimizeAway(try encryption.encrypt(b.io, &room_key, &ciphertext));
+        return b.end();
+    }
+
+    fn @"pk-decrypt"(b: *Bench) !?f64 {
+        var recipient: olm.pk.Decryption = .generate(b.io);
+        defer recipient.deinit();
+        const encryption: olm.pk.Encryption = .init(recipient.key_pair.public_key);
+        const length = comptime olm.pk.ciphertextLength(room_key.len);
+        const ciphertexts = try b.gpa.alloc(u8, b.count * length);
+        const messages = try b.gpa.alloc(olm.pk.Message, b.count);
+        for (messages, 0..) |*message, i| message.* = try encryption.encrypt(b.io, &room_key, ciphertexts[i * length ..][0..length]);
+        var out: [length]u8 = undefined;
+        if (!b.begin()) return null;
+        for (messages) |message| std.mem.doNotOptimizeAway(try recipient.decrypt(message, &out));
+        return b.end();
+    }
+
+    fn @"pk-sign"(b: *Bench) !?f64 {
+        var seed: [olm.pk.Signing.seed_length]u8 = undefined;
+        b.io.random(&seed);
+        var signing: olm.pk.Signing = .fromSeed(seed);
+        defer signing.deinit();
+        if (!b.begin()) return null;
+        for (0..b.count) |_| std.mem.doNotOptimizeAway(signing.sign(&signed));
         return b.end();
     }
 };

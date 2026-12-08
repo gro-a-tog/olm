@@ -6,6 +6,9 @@
 //! vodozemac takes its random bytes from rand's thread-local CSPRNG, seeded
 //! once by the system, as the Zig harnesses take theirs from `std.Io`.
 //! Pickles are vodozemac's own, since it writes libolm's only for accounts.
+//! vodozemac has no PK signing of its own; cross-signing in matrix-rust-sdk
+//! signs with its `Ed25519SecretKey`, made from the seed, which `pk-sign`
+//! measures.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
@@ -14,6 +17,9 @@ use std::time::Instant;
 
 use vodozemac::megolm::{GroupSession, InboundGroupSession, MegolmMessage, SessionConfig as MegolmConfig};
 use vodozemac::olm::{Account, AccountPickle, OlmMessage, Session, SessionConfig, SessionPickle};
+use vodozemac::pk_encryption::{PkDecryption, PkEncryption};
+use vodozemac::sas::Sas;
+use vodozemac::Ed25519SecretKey;
 
 /// Counts the bytes allocated and not yet freed, only while `memory` runs,
 /// so that the other measures pay one load and branch for each allocation.
@@ -50,6 +56,15 @@ static ALLOCATOR: Counting = Counting;
 
 const PLAINTEXT: [u8; 1024] = [b'x'; 1024];
 const PICKLE_KEY: [u8; 32] = [0x5a; 32];
+
+/// The strings, room key and signed bytes of `bench/olm.zig`.
+const SAS_INFO: &str = "MATRIX_KEY_VERIFICATION_SAS|@alice:example.org|ALICEDEVICE|hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo|@bob:example.org|BOBDEVICE|3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08|txn";
+const SAS_KEY_INFO: &str = "MATRIX_KEY_VERIFICATION_MAC@alice:example.orgALICEDEVICE@bob:example.orgBOBDEVICEtxned25519:ALICEDEVICE";
+const SAS_KEY_IDS_INFO: &str = "MATRIX_KEY_VERIFICATION_MAC@alice:example.orgALICEDEVICE@bob:example.orgBOBDEVICEtxnKEY_IDS";
+const SAS_DEVICE_KEY: &str = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo";
+const SAS_KEY_IDS: &str = "ed25519:ALICEDEVICE";
+const ROOM_KEY: [u8; 449] = [b'k'; 449];
+const SIGNED: [u8; 300] = [b's'; 300];
 
 struct Bench {
     count: usize,
@@ -284,6 +299,60 @@ fn unpickle_account(b: &mut Bench) -> Option<f64> {
     b.end()
 }
 
+/// One side of a verification by emoji, as `bench/olm.zig` measures it:
+/// the key pair, the secret agreed with the other side's key, the six bytes
+/// of the emoji, and both MACs in hkdf-hmac-sha256.v2.
+fn sas(b: &mut Bench) -> Option<f64> {
+    let peer_key = Sas::new().public_key();
+    if !b.begin() {
+        return None;
+    }
+    for _ in 0..b.count {
+        let ours = Sas::new();
+        black_box(ours.public_key());
+        let established = ours.diffie_hellman(peer_key).unwrap();
+        black_box(established.bytes(SAS_INFO));
+        black_box(established.calculate_mac(SAS_DEVICE_KEY, SAS_KEY_INFO).to_base64());
+        black_box(established.calculate_mac(SAS_KEY_IDS, SAS_KEY_IDS_INFO).to_base64());
+    }
+    b.end()
+}
+
+fn pk_encrypt(b: &mut Bench) -> Option<f64> {
+    let encryption = PkEncryption::from_key(PkDecryption::new().public_key());
+    if !b.begin() {
+        return None;
+    }
+    for _ in 0..b.count {
+        black_box(encryption.encrypt(&ROOM_KEY).unwrap());
+    }
+    b.end()
+}
+
+fn pk_decrypt(b: &mut Bench) -> Option<f64> {
+    let recipient = PkDecryption::new();
+    let encryption = PkEncryption::from_key(recipient.public_key());
+    let messages: Vec<_> = (0..b.count).map(|_| encryption.encrypt(&ROOM_KEY).unwrap()).collect();
+    if !b.begin() {
+        return None;
+    }
+    for message in &messages {
+        black_box(recipient.decrypt(message).unwrap());
+    }
+    b.end()
+}
+
+fn pk_sign(b: &mut Bench) -> Option<f64> {
+    let signing = Ed25519SecretKey::new();
+    if !b.begin() {
+        return None;
+    }
+    for _ in 0..b.count {
+        black_box(signing.sign(&SIGNED));
+    }
+    b.end()
+}
+
 /// The bytes Alice's session keeps: its own size and what it holds on the
 /// heap, which dropping it frees.
 fn session_bytes(alice: Session) -> isize {
@@ -345,6 +414,10 @@ fn measure(b: &mut Bench, name: &str) -> Option<f64> {
         "unpickle-session" => unpickle_session(b),
         "pickle-account" => pickle_account(b),
         "unpickle-account" => unpickle_account(b),
+        "sas" => sas(b),
+        "pk-encrypt" => pk_encrypt(b),
+        "pk-decrypt" => pk_decrypt(b),
+        "pk-sign" => pk_sign(b),
         "memory" => {
             memory();
             None
