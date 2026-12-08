@@ -151,8 +151,10 @@ pub const Established = struct {
     /// Checks the other side's MAC of `input` under `info`, in constant
     /// time.
     pub fn verifyMac(established: *const Established, input: []const u8, info: []const u8, mac: [mac_length]u8) AuthenticationError!void {
-        if (!std.crypto.timing_safe.eql([mac_length]u8, established.calculateMac(input, info), mac))
-            return error.AuthenticationFailed;
+        var is_equal = std.crypto.timing_safe.eql([mac_length]u8, established.calculateMac(input, info), mac);
+        // The caller learns whether the MACs matched, so it is no secret.
+        std.crypto.timing_safe.declassify(&is_equal);
+        if (!is_equal) return error.AuthenticationFailed;
     }
 
     /// Checks the other side's MAC in base64 as `method` writes it, in
@@ -161,8 +163,9 @@ pub const Established = struct {
     pub fn verifyMacBase64(established: *const Established, input: []const u8, info: []const u8, method: MacMethod, mac: []const u8) AuthenticationError!void {
         if (mac.len != mac_base64_length) return error.AuthenticationFailed;
         const expected = established.calculateMacBase64(input, info, method);
-        if (!std.crypto.timing_safe.eql([mac_base64_length]u8, expected, mac[0..mac_base64_length].*))
-            return error.AuthenticationFailed;
+        var is_equal = std.crypto.timing_safe.eql([mac_base64_length]u8, expected, mac[0..mac_base64_length].*);
+        std.crypto.timing_safe.declassify(&is_equal);
+        if (!is_equal) return error.AuthenticationFailed;
     }
 
     /// Overwrites the keyed state, which is as secret as the shared secret.

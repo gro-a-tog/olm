@@ -11,8 +11,10 @@
 //! library's API above them: Ed25519 key generation and
 //! signing, X25519 key generation and shared secrets, base64 of a secret
 //! both ways, HMAC-SHA-256 and HKDF, AES-256-CBC, the cipher's MAC check,
-//! and the Megolm ratchet. Each case computes its result from inputs that
-//! are not marked, then again from marked ones, and compares the two.
+//! the Megolm ratchet, the short authentication string from key pair to
+//! MACs and their checks, and PK encryption, decryption, pickling and
+//! signing. Each case computes its result from inputs that are not marked,
+//! then again from marked ones, and compares the two.
 //!
 //! valgrind cannot run the SHA extensions, so the kernel's build for them
 //! is not checked here; it is the build for x86-64-v3 with std's SHA-256 in
@@ -62,6 +64,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     try checkLibrary(out);
+    try checkSasAndPk(out);
     try out.flush();
 }
 
@@ -244,4 +247,112 @@ fn checkLibrary(out: *std.Io.Writer) !void {
     expect(std.mem.eql(u8, ratchet.bytes(), marked_ratchet.bytes()), "megolm.Ratchet.advanceTo");
 
     try out.print("checked the library, on the kernel build {s}: ed25519, x25519, base64, the cipher and the megolm ratchet\n", .{olm.kernelBuildName()});
+}
+
+fn checkSasAndPk(out: *std.Io.Writer) !void {
+    var seed: [32]u8 = @splat(0x3c);
+    seed[31] = 0x81;
+    var marked_seed = seed;
+    classify(&marked_seed);
+    const peer = olm.sas.KeyPair.generateDeterministic(@splat(0x99));
+
+    // SAS: the key pair, the agreed secret, its bytes, each form of MAC
+    // and their checks.
+    const pair = olm.sas.KeyPair.generateDeterministic(seed);
+    var marked_pair = olm.sas.KeyPair.generateDeterministic(marked_seed);
+    declassify(&marked_pair.public_key);
+    expect(std.mem.eql(u8, &pair.public_key, &marked_pair.public_key), "sas.KeyPair.generateDeterministic");
+    var established = try pair.establish(peer.public_key);
+    var marked_established = try marked_pair.establish(peer.public_key);
+    const info = "MATRIX_KEY_VERIFICATION_SAS|@alice:example.org|ALICEDEVICE|@bob:example.org|BOBDEVICE|txn";
+    var sas_bytes: [40]u8 = undefined;
+    established.generateBytes(info, &sas_bytes);
+    var marked_sas_bytes: [40]u8 = undefined;
+    marked_established.generateBytes(info, &marked_sas_bytes);
+    declassify(&marked_sas_bytes);
+    expect(std.mem.eql(u8, &sas_bytes, &marked_sas_bytes), "sas.Established.generateBytes");
+    for (std.enums.values(olm.sas.MacMethod)) |method| {
+        const mac = established.calculateMacBase64("ed25519:ALICEDEVICE", info, method);
+        var marked_mac = marked_established.calculateMacBase64("ed25519:ALICEDEVICE", info, method);
+        declassify(&marked_mac);
+        expect(std.mem.eql(u8, &mac, &marked_mac), "sas.Established.calculateMacBase64");
+        expect(if (marked_established.verifyMacBase64("ed25519:ALICEDEVICE", info, method, &mac)) |_| true else |_| false, "sas.Established.verifyMacBase64");
+    }
+    var raw_mac = established.calculateMac("input", info);
+    expect(if (marked_established.verifyMac("input", info, raw_mac)) |_| true else |_| false, "sas.Established.verifyMac");
+    var marked_raw_mac = raw_mac;
+    classify(&marked_raw_mac);
+    var legacy = olm.sas.encodeMacInPlace(marked_raw_mac);
+    declassify(&legacy);
+    expect(std.mem.eql(u8, &olm.sas.encodeMacInPlace(raw_mac), &legacy), "sas.encodeMacInPlace");
+    established.deinit();
+    marked_established.deinit();
+    std.crypto.secureZero(u8, &raw_mac);
+
+    // PK: a recipient's key pair from a marked secret key, an encryption
+    // from a marked ephemeral key and plaintext, its decryption, a pickle
+    // and its reading, and a signature from a marked seed.
+    const decryption = olm.pk.Decryption.fromSecretKey(seed);
+    var marked_decryption = olm.pk.Decryption.fromSecretKey(marked_seed);
+    var marked_public = marked_decryption.key_pair.public_key;
+    declassify(&marked_public);
+    expect(std.mem.eql(u8, &decryption.key_pair.public_key, &marked_public), "pk.Decryption.fromSecretKey");
+    const plaintext = "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"session_key\":\"a room key's secret\"}";
+    var marked_plaintext = plaintext.*;
+    classify(&marked_plaintext);
+    const encryption: olm.pk.Encryption = .init(decryption.key_pair.public_key);
+    var ciphertext: [olm.pk.ciphertextLength(plaintext.len)]u8 = undefined;
+    const sent = try encryption.encryptDeterministic(plaintext, @splat(0x5d), &ciphertext);
+    var marked_ephemeral: [32]u8 = @splat(0x5d);
+    classify(&marked_ephemeral);
+    var marked_ciphertext: [ciphertext.len]u8 = undefined;
+    var marked_sent = try encryption.encryptDeterministic(&marked_plaintext, marked_ephemeral, &marked_ciphertext);
+    declassify(&marked_ciphertext);
+    declassify(&marked_sent.mac);
+    declassify(&marked_sent.ephemeral_key);
+    expect(std.mem.eql(u8, &ciphertext, &marked_ciphertext), "pk.Encryption.encryptDeterministic");
+    expect(std.mem.eql(u8, &sent.mac, &marked_sent.mac) and std.mem.eql(u8, &sent.ephemeral_key, &marked_sent.ephemeral_key), "pk.Encryption.encryptDeterministic");
+    var decrypted: [ciphertext.len]u8 = undefined;
+    const opened = try marked_decryption.decrypt(sent, &decrypted);
+    declassify(&decrypted);
+    expect(std.mem.eql(u8, plaintext, opened), "pk.Decryption.decrypt");
+    var spoiled = sent;
+    spoiled.mac[0] ^= 1;
+    expect(marked_decryption.decrypt(spoiled, &decrypted) == error.AuthenticationFailed, "pk.Decryption.decrypt of a wrong MAC");
+    var pickle_buffer: [olm.pk.Decryption.pickled_length]u8 = undefined;
+    var marked_pickle_buffer: [olm.pk.Decryption.pickled_length]u8 = undefined;
+    const pickled = try decryption.pickle("pickle key", &pickle_buffer);
+    const marked_pickled = try marked_decryption.pickle("pickle key", &marked_pickle_buffer);
+    declassify(&marked_pickle_buffer);
+    expect(std.mem.eql(u8, pickled, marked_pickled), "pk.Decryption.pickle");
+    // The raw pickle is read with its secret key marked. Its version and
+    // public key are no secret, and neither is whether a sealed pickle
+    // opens, which src/pickle.zig decides for every pickle alike; so the
+    // sealed pickle is opened under an unmarked key.
+    var marked_raw: [olm.pk.Decryption.raw_pickle_length]u8 = undefined;
+    var raw_writer: olm.pickle.Writer = .fixed(&marked_raw);
+    marked_decryption.writePickle(&raw_writer);
+    declassify(marked_raw[0 .. 4 + olm.pk.public_length]);
+    var raw_reader: olm.pickle.Reader = .fixed(&marked_raw);
+    var marked_restored = try olm.pk.Decryption.readPickle(&raw_reader);
+    declassify(&marked_restored);
+    expect(std.mem.eql(u8, std.mem.asBytes(&decryption), std.mem.asBytes(&marked_restored)), "pk.Decryption.readPickle");
+    var restored = try olm.pk.Decryption.unpickle("pickle key", &pickle_buffer);
+    expect(std.mem.eql(u8, std.mem.asBytes(&decryption), std.mem.asBytes(&restored)), "pk.Decryption.unpickle");
+    std.crypto.secureZero(u8, &marked_raw);
+    marked_decryption.deinit();
+    marked_restored.deinit();
+    restored.deinit();
+
+    const signing = olm.pk.Signing.fromSeed(seed);
+    var marked_signing = olm.pk.Signing.fromSeed(marked_seed);
+    var marked_signing_public = marked_signing.publicKey();
+    declassify(&marked_signing_public);
+    expect(std.mem.eql(u8, &signing.publicKey(), &marked_signing_public), "pk.Signing.fromSeed");
+    var marked_signature = marked_signing.sign("a cross-signing key");
+    declassify(&marked_signature);
+    expect(std.mem.eql(u8, &signing.sign("a cross-signing key"), &marked_signature), "pk.Signing.sign");
+    marked_signing.deinit();
+
+    try out.print("checked sas and pk, on the kernel build {s}: the key pair, bytes, MACs and their checks; encryption, decryption, pickles and signing\n", .{olm.kernelBuildName()});
 }

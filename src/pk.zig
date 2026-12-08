@@ -144,7 +144,10 @@ pub const Decryption = struct {
         defer std.crypto.secureZero(u8, &shared);
         var keys = messageKeys(&shared);
         defer keys.deinit();
-        if (!keys.isAuthentic("", &msg.mac)) return error.AuthenticationFailed;
+        var is_authentic = keys.isAuthentic("", &msg.mac);
+        // The caller learns whether the MAC matched, so it is no secret.
+        std.crypto.timing_safe.declassify(&is_authentic);
+        if (!is_authentic) return error.AuthenticationFailed;
         const n = keys.decrypt(out, msg.ciphertext) catch return error.AuthenticationFailed;
         return out[0..n];
     }
