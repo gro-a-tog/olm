@@ -482,3 +482,332 @@ test "megolm: from the same random bytes, ours and libolm write the same session
     const m = try check(c.olm_pickle_inbound_group_session(their_inbound.ptr, "k", 1, &b, b.len), their_inbound.lastError());
     try testing.expectEqualStrings(b[0..m], try our_inbound.pickle("k", &a));
 }
+
+// SAS, PK encryption and PK signing.
+
+const LibSas = struct {
+    memory: []align(16) u8,
+    ptr: *c.OlmSAS,
+
+    fn init(seed: [32]u8) !LibSas {
+        const memory = try objectMemory(c.olm_sas_size());
+        const sas: LibSas = .{ .memory = memory, .ptr = c.olm_sas(memory.ptr).? };
+        var random = seed;
+        _ = try check(c.olm_create_sas(sas.ptr, &random, random.len), sas.lastError());
+        return sas;
+    }
+
+    fn deinit(sas: *LibSas) void {
+        _ = c.olm_clear_sas(sas.ptr);
+        gpa.free(sas.memory);
+    }
+
+    fn lastError(sas: LibSas) [*c]const u8 {
+        return c.olm_sas_last_error(sas.ptr);
+    }
+
+    fn publicKey(sas: LibSas) ![32]u8 {
+        var encoded: [43]u8 = undefined;
+        _ = try check(c.olm_sas_get_pubkey(sas.ptr, &encoded, encoded.len), sas.lastError());
+        var key: [32]u8 = undefined;
+        _ = try base64.decode(&key, &encoded);
+        return key;
+    }
+
+    fn setTheirKey(sas: LibSas, key: [32]u8) !void {
+        var encoded: [43]u8 = undefined;
+        _ = base64.encode(&encoded, &key);
+        _ = try check(c.olm_sas_set_their_key(sas.ptr, &encoded, encoded.len), sas.lastError());
+    }
+
+    fn generateBytes(sas: LibSas, info: []const u8, out: []u8) !void {
+        _ = try check(c.olm_sas_generate_bytes(sas.ptr, info.ptr, info.len, out.ptr, out.len), sas.lastError());
+    }
+
+    fn mac(sas: LibSas, method: olm.sas.MacMethod, input: []const u8, info: []const u8) ![43]u8 {
+        var out: [43]u8 = undefined;
+        const calculate = switch (method) {
+            .hkdf_hmac_sha256 => &c.olm_sas_calculate_mac,
+            .hkdf_hmac_sha256_v2 => &c.olm_sas_calculate_mac_fixed_base64,
+            .long_kdf => &c.olm_sas_calculate_mac_long_kdf,
+        };
+        _ = try check(calculate(sas.ptr, input.ptr, input.len, info.ptr, info.len, &out, out.len), sas.lastError());
+        return out;
+    }
+};
+
+/// The private keys of libolm's own SAS and PK tests.
+const libolm_test_alice: [32]u8 = .{
+    0x77, 0x07, 0x6D, 0x0A, 0x73, 0x18, 0xA5, 0x7D, 0x3C, 0x16, 0xC1, 0x72, 0x51, 0xB2, 0x66, 0x45,
+    0xDF, 0x4C, 0x2F, 0x87, 0xEB, 0xC0, 0x99, 0x2A, 0xB1, 0x77, 0xFB, 0xA5, 0x1D, 0xB9, 0x2C, 0x2A,
+};
+const libolm_test_bob: [32]u8 = .{
+    0x5D, 0xAB, 0x08, 0x7E, 0x62, 0x4A, 0x8A, 0x4B, 0x79, 0xE1, 0x7F, 0x8B, 0x83, 0x80, 0x0E, 0xE6,
+    0x6F, 0x3B, 0xB1, 0x29, 0x26, 0x18, 0xB6, 0xFD, 0x1C, 0x2F, 0x8B, 0x27, 0xFF, 0x88, 0xE0, 0xEB,
+};
+
+test "sas: ours and libolm, one on each side, agree the bytes and every form of MAC" {
+    for ([_][2][32]u8{
+        .{ libolm_test_alice, libolm_test_bob },
+        .{ seedOf(32, 0x31), seedOf(32, 0x32) },
+        .{ seedOf(32, 0xfe), seedOf(32, 0x01) },
+    }) |seeds| {
+        var ours: olm.sas.KeyPair = .generateDeterministic(seeds[0]);
+        defer ours.deinit();
+        var theirs = try LibSas.init(seeds[1]);
+        defer theirs.deinit();
+        try testing.expectEqual(0, c.olm_sas_is_their_key_set(theirs.ptr));
+        try theirs.setTheirKey(ours.public_key);
+        try testing.expectEqual(1, c.olm_sas_is_their_key_set(theirs.ptr));
+        var established = try ours.establish(try theirs.publicKey());
+        defer established.deinit();
+
+        const infos = [_][]const u8{ "", "SAS", "MAC", "MATRIX_KEY_VERIFICATION_SAS|@alice:example.org|ALICEDEVICE|" ++ @as([43]u8, @splat('A')) ++ "|@bob:example.org|BOBDEVICE|" ++ @as([43]u8, @splat('B')) ++ "|txn" };
+        for (infos) |info| {
+            for ([_]usize{ 0, 5, 6, 32, 33, 300 }) |n| {
+                var a: [300]u8 = undefined;
+                var b: [300]u8 = undefined;
+                established.generateBytes(info, a[0..n]);
+                try theirs.generateBytes(info, b[0..n]);
+                try testing.expectEqualSlices(u8, b[0..n], a[0..n]);
+            }
+            for ([_][]const u8{ "", "Hello world!", "ed25519:ALICEDEVICE,ed25519:" ++ @as([43]u8, @splat('K')) }) |input| {
+                for (std.enums.values(olm.sas.MacMethod)) |method| {
+                    const want = try theirs.mac(method, input, info);
+                    try testing.expectEqualStrings(&want, &established.calculateMacBase64(input, info, method));
+                    try established.verifyMacBase64(input, info, method, &want);
+                }
+            }
+        }
+    }
+}
+
+test "sas: libolm's bytes and MACs for the keys of its own tests are those src/sas.zig pins" {
+    var alice = try LibSas.init(libolm_test_alice);
+    defer alice.deinit();
+    try alice.setTheirKey(olm.sas.KeyPair.generateDeterministic(libolm_test_bob).public_key);
+    var bytes: [6]u8 = undefined;
+    try alice.generateBytes("SAS", &bytes);
+    const legacy = try alice.mac(.hkdf_hmac_sha256, "Hello world!", "MAC");
+    const fixed = try alice.mac(.hkdf_hmac_sha256_v2, "Hello world!", "MAC");
+    const long_kdf = try alice.mac(.long_kdf, "Hello world!", "MAC");
+    try testing.expectEqualSlices(u8, &.{ 0x39, 0x87, 0xa8, 0x72, 0xe7, 0xb9 }, &bytes);
+    try testing.expectEqualStrings("2nSMTXM+TStTU3RUVTNSVVZUTlNWVlpVVGxOV1ZscFY", &legacy);
+    try testing.expectEqualStrings("2nSMU3M+FMBTCWQg5IoIUoEErFZOjniAZTdqNhf+Dmo", &fixed);
+    try testing.expectEqualStrings("aYtxeF31MzG4ekc0ZWtjMFpXdGpNRnBYZEdwTlJuQlk", &long_kdf);
+}
+
+const LibPkDecryption = struct {
+    memory: []align(16) u8,
+    ptr: *c.OlmPkDecryption,
+
+    fn init(secret_key: [32]u8) !LibPkDecryption {
+        const memory = try objectMemory(c.olm_pk_decryption_size());
+        const decryption: LibPkDecryption = .{ .memory = memory, .ptr = c.olm_pk_decryption(memory.ptr).? };
+        var public_key: [43]u8 = undefined;
+        _ = try check(c.olm_pk_key_from_private(decryption.ptr, &public_key, public_key.len, &secret_key, secret_key.len), decryption.lastError());
+        return decryption;
+    }
+
+    fn deinit(decryption: *LibPkDecryption) void {
+        _ = c.olm_clear_pk_decryption(decryption.ptr);
+        gpa.free(decryption.memory);
+    }
+
+    fn lastError(decryption: LibPkDecryption) [*c]const u8 {
+        return c.olm_pk_decryption_last_error(decryption.ptr);
+    }
+
+    /// Decrypts a message whose fields are in base64.
+    fn decrypt(decryption: LibPkDecryption, msg: EncodedPkMessage, out: []u8) ![]u8 {
+        const copy = try gpa.dupe(u8, msg.ciphertext);
+        defer gpa.free(copy);
+        const n = try check(c.olm_pk_decrypt(
+            decryption.ptr,
+            &msg.ephemeral_key,
+            msg.ephemeral_key.len,
+            &msg.mac,
+            msg.mac.len,
+            copy.ptr,
+            copy.len,
+            out.ptr,
+            out.len,
+        ), decryption.lastError());
+        return out[0..n];
+    }
+};
+
+/// A PK message as libolm's API hands it over: each field in base64.
+const EncodedPkMessage = struct {
+    ciphertext: []u8,
+    mac: [11]u8,
+    ephemeral_key: [43]u8,
+
+    fn fromOurs(msg: olm.pk.Message) !EncodedPkMessage {
+        var encoded: EncodedPkMessage = .{ .ciphertext = try gpa.alloc(u8, base64.encodedLength(msg.ciphertext.len)), .mac = undefined, .ephemeral_key = undefined };
+        _ = base64.encode(encoded.ciphertext, msg.ciphertext);
+        _ = base64.encode(&encoded.mac, &msg.mac);
+        _ = base64.encode(&encoded.ephemeral_key, &msg.ephemeral_key);
+        return encoded;
+    }
+
+    /// Decodes the fields into `ciphertext`, which holds the raw bytes.
+    fn toOurs(encoded: EncodedPkMessage, ciphertext: []u8) !olm.pk.Message {
+        var msg: olm.pk.Message = .{ .ciphertext = try base64.decode(ciphertext, encoded.ciphertext), .mac = undefined, .ephemeral_key = undefined };
+        _ = try base64.decode(&msg.mac, &encoded.mac);
+        _ = try base64.decode(&msg.ephemeral_key, &encoded.ephemeral_key);
+        return msg;
+    }
+};
+
+/// Encrypts with libolm's `olm_pk_encrypt` to `recipient_key`.
+fn libPkEncrypt(recipient_key: [32]u8, plaintext: []const u8, seed: [32]u8) !EncodedPkMessage {
+    const memory = try objectMemory(c.olm_pk_encryption_size());
+    defer gpa.free(memory);
+    const encryption = c.olm_pk_encryption(memory.ptr).?;
+    var key: [43]u8 = undefined;
+    _ = base64.encode(&key, &recipient_key);
+    _ = try check(c.olm_pk_encryption_set_recipient_key(encryption, &key, key.len), c.olm_pk_encryption_last_error(encryption));
+    var encoded: EncodedPkMessage = .{ .ciphertext = try gpa.alloc(u8, c.olm_pk_ciphertext_length(encryption, plaintext.len)), .mac = undefined, .ephemeral_key = undefined };
+    errdefer gpa.free(encoded.ciphertext);
+    try testing.expectEqual(encoded.mac.len, c.olm_pk_mac_length(encryption));
+    const result = try check(c.olm_pk_encrypt(
+        encryption,
+        plaintext.ptr,
+        plaintext.len,
+        encoded.ciphertext.ptr,
+        encoded.ciphertext.len,
+        &encoded.mac,
+        encoded.mac.len,
+        &encoded.ephemeral_key,
+        encoded.ephemeral_key.len,
+        &seed,
+        seed.len,
+    ), c.olm_pk_encryption_last_error(encryption));
+    // libolm returns the length of the MAC before base64.
+    try testing.expectEqual(8, result);
+    return encoded;
+}
+
+const pk_plaintext_lengths = [_]usize{ 0, 1, 15, 16, 17, 449, 1000 };
+
+fn pkPlaintext(buffer: []u8, n: usize) []u8 {
+    for (buffer[0..n], 0..) |*b, i| b.* = @truncate(i *% 7 + 3);
+    return buffer[0..n];
+}
+
+test "pk: our messages decrypt in libolm, and libolm's in ours" {
+    var ours: olm.pk.Decryption = .fromSecretKey(seedOf(32, 0x41));
+    defer ours.deinit();
+    var theirs = try LibPkDecryption.init(seedOf(32, 0x42));
+    defer theirs.deinit();
+    const their_public_key = olm.pk.Decryption.fromSecretKey(seedOf(32, 0x42)).key_pair.public_key;
+    var text: [1000]u8 = undefined;
+    var ciphertext: [1024]u8 = undefined;
+    var out: [1400]u8 = undefined;
+    for (pk_plaintext_lengths, 0..) |n, i| {
+        const plaintext = pkPlaintext(&text, n);
+        // Ours to libolm's.
+        const encryption: olm.pk.Encryption = .init(their_public_key);
+        const sent = try encryption.encryptDeterministic(plaintext, seedOf(32, @truncate(0x50 + i)), &ciphertext);
+        const encoded = try EncodedPkMessage.fromOurs(sent);
+        defer gpa.free(encoded.ciphertext);
+        try testing.expectEqualSlices(u8, plaintext, try theirs.decrypt(encoded, &out));
+        // libolm's to ours.
+        const from_libolm = try libPkEncrypt(ours.key_pair.public_key, plaintext, seedOf(32, @truncate(0x60 + i)));
+        defer gpa.free(from_libolm.ciphertext);
+        var raw: [1024]u8 = undefined;
+        try testing.expectEqualSlices(u8, plaintext, try ours.decrypt(try from_libolm.toOurs(&raw), &out));
+    }
+}
+
+test "pk: from the same random bytes, ours and libolm write the same ciphertext, MAC and ephemeral key" {
+    const recipient = olm.pk.Decryption.fromSecretKey(seedOf(32, 0x43)).key_pair.public_key;
+    var text: [1000]u8 = undefined;
+    var ciphertext: [1024]u8 = undefined;
+    for (pk_plaintext_lengths, 0..) |n, i| {
+        const plaintext = pkPlaintext(&text, n);
+        const seed = seedOf(32, @truncate(0x70 + i));
+        const theirs = try libPkEncrypt(recipient, plaintext, seed);
+        defer gpa.free(theirs.ciphertext);
+        const encryption: olm.pk.Encryption = .init(recipient);
+        const ours = try EncodedPkMessage.fromOurs(try encryption.encryptDeterministic(plaintext, seed, &ciphertext));
+        defer gpa.free(ours.ciphertext);
+        try testing.expectEqualStrings(theirs.ciphertext, ours.ciphertext);
+        try testing.expectEqualStrings(&theirs.mac, &ours.mac);
+        try testing.expectEqualStrings(&theirs.ephemeral_key, &ours.ephemeral_key);
+    }
+}
+
+test "pk: a decryption's pickle moves between ours and libolm, byte for byte, and decrypts after" {
+    // libolm's pickle into ours.
+    var theirs = try LibPkDecryption.init(seedOf(32, 0x44));
+    defer theirs.deinit();
+    var their_pickle: [256]u8 = undefined;
+    const n = try check(c.olm_pickle_pk_decryption(theirs.ptr, "pickle key", 10, &their_pickle, their_pickle.len), theirs.lastError());
+    try testing.expectEqual(c.olm_pickle_pk_decryption_length(theirs.ptr), n);
+    var copy = their_pickle;
+    var ours: olm.pk.Decryption = try .unpickle("pickle key", copy[0..n]);
+    defer ours.deinit();
+    try testing.expectEqualSlices(u8, &seedOf(32, 0x44), &ours.key_pair.secret_key);
+    var buffer: [olm.pk.Decryption.pickled_length]u8 = undefined;
+    try testing.expectEqualStrings(their_pickle[0..n], try ours.pickle("pickle key", &buffer));
+
+    // Ours into libolm, which writes back the public key.
+    var mine: olm.pk.Decryption = .fromSecretKey(seedOf(32, 0x45));
+    defer mine.deinit();
+    const pickled = try mine.pickle("other key", &buffer);
+    const restored_memory = try objectMemory(c.olm_pk_decryption_size());
+    defer gpa.free(restored_memory);
+    const restored = c.olm_pk_decryption(restored_memory.ptr).?;
+    var public_key: [43]u8 = undefined;
+    _ = try check(c.olm_unpickle_pk_decryption(restored, "other key", 9, pickled.ptr, pickled.len, &public_key, public_key.len), c.olm_pk_decryption_last_error(restored));
+    var expected: [43]u8 = undefined;
+    try testing.expectEqualStrings(base64.encode(&expected, &mine.key_pair.public_key), &public_key);
+    var private_key: [32]u8 = undefined;
+    _ = try check(c.olm_pk_get_private_key(restored, &private_key, private_key.len), c.olm_pk_decryption_last_error(restored));
+    try testing.expectEqualSlices(u8, &mine.key_pair.secret_key, &private_key);
+    const encoded = try libPkEncrypt(mine.key_pair.public_key, "after the pickle", seedOf(32, 0x46));
+    defer gpa.free(encoded.ciphertext);
+    var out: [64]u8 = undefined;
+    const ciphertext = try gpa.dupe(u8, encoded.ciphertext);
+    defer gpa.free(ciphertext);
+    const m = try check(c.olm_pk_decrypt(restored, &encoded.ephemeral_key, 43, &encoded.mac, 11, ciphertext.ptr, ciphertext.len, &out, out.len), c.olm_pk_decryption_last_error(restored));
+    try testing.expectEqualStrings("after the pickle", out[0..m]);
+}
+
+test "pk: our signatures verify in libolm, and libolm's in ours, and from one seed both sign alike" {
+    const memory = try objectMemory(c.olm_pk_signing_size());
+    defer gpa.free(memory);
+    const theirs = c.olm_pk_signing(memory.ptr).?;
+    const utility_memory = try objectMemory(c.olm_utility_size());
+    defer gpa.free(utility_memory);
+    const utility = c.olm_utility(utility_memory.ptr).?;
+    for ([_]u8{ 0x01, 0x47, 0xff }) |byte| {
+        const seed = seedOf(32, byte);
+        var their_public: [43]u8 = undefined;
+        _ = try check(c.olm_pk_signing_key_from_seed(theirs, &their_public, their_public.len, &seed, seed.len), c.olm_pk_signing_last_error(theirs));
+        var ours: olm.pk.Signing = .fromSeed(seed);
+        defer ours.deinit();
+        var our_public: [43]u8 = undefined;
+        try testing.expectEqualStrings(&their_public, base64.encode(&our_public, &ours.publicKey()));
+        for ([_][]const u8{ "", "a message", "{\"keys\":{\"ed25519:" ++ @as([43]u8, @splat('K')) ++ "\":\"" ++ @as([43]u8, @splat('K')) ++ "\"},\"usage\":[\"master\"],\"user_id\":\"@alice:example.org\"}" }) |msg| {
+            var their_signature: [86]u8 = undefined;
+            const n = try check(c.olm_pk_sign(theirs, msg.ptr, msg.len, &their_signature, their_signature.len), c.olm_pk_signing_last_error(theirs));
+            try testing.expectEqual(86, n);
+            var our_signature: [86]u8 = undefined;
+            _ = base64.encode(&our_signature, &ours.sign(msg));
+            try testing.expectEqualStrings(&their_signature, &our_signature);
+            // libolm checks ours, and ours libolm's.
+            var copy = our_signature;
+            _ = try check(c.olm_ed25519_verify(utility, &our_public, 43, msg.ptr, msg.len, &copy, copy.len), c.olm_utility_last_error(utility));
+            var raw: [64]u8 = undefined;
+            _ = try base64.decode(&raw, &their_signature);
+            var public_key: [32]u8 = undefined;
+            _ = try base64.decode(&public_key, &their_public);
+            try olm.ed25519.verify(public_key, msg, raw);
+            raw[5] ^= 1;
+            try testing.expectError(error.SignatureVerificationFailed, olm.ed25519.verify(public_key, msg, raw));
+        }
+    }
+}
