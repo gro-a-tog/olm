@@ -74,8 +74,9 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_step = b.step("test", "Run the tests");
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names hold one of these") orelse &.{};
     for ([_]*std.Build.Module{ olm, c_api, kernels.portable }, [_][]const u8{ "olm", "c-api", "kernel" }) |module, name| {
-        const tests = b.addTest(.{ .name = name, .root_module = module });
+        const tests = b.addTest(.{ .name = name, .root_module = module, .filters = test_filters });
         const run_tests = b.addRunArtifact(tests);
         run_tests.has_side_effects = true;
         test_step.dependOn(&run_tests.step);
@@ -92,7 +93,7 @@ pub fn build(b: *std.Build) void {
     }, [_][]const u8{ "kernel-x86_64_v2_aes", "kernel-x86_64_v3", "kernel-x86_64_v3_sha" }) |kernel, can_run, name| {
         const module = kernel orelse continue;
         if (!can_run) continue;
-        const tests = b.addTest(.{ .name = name, .root_module = module });
+        const tests = b.addTest(.{ .name = name, .root_module = module, .filters = test_filters });
         const run_tests = b.addRunArtifact(tests);
         run_tests.has_side_effects = true;
         test_step.dependOn(&run_tests.step);
