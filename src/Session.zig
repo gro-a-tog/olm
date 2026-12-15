@@ -791,16 +791,16 @@ const SecretKeyJson = json.Bytes(x25519.secret_length);
 /// `RemoteMessageKey`.
 const IndexedKeyJson = struct {
     key: json.Bytes(32),
-    index: u64,
+    index: json.Unsigned(u64),
 
     fn of(key: [32]u8, index: u32) IndexedKeyJson {
-        return .{ .key = .{ .bytes = key }, .index = index };
+        return .{ .key = .{ .bytes = key }, .index = .{ .value = index } };
     }
 
     /// The key's index, which vodozemac keeps in 64 bits and this session,
     /// as libolm's, in 32.
     fn index32(key: *const IndexedKeyJson) error{IndexOutOfRange}!u32 {
-        return std.math.cast(u32, key.index) orelse error.IndexOutOfRange;
+        return std.math.cast(u32, key.index.value) orelse error.IndexOutOfRange;
     }
 };
 
@@ -825,9 +825,9 @@ const RatchetCountJson = struct {
     }
 
     pub fn jsonParse(
-        allocator: std.mem.Allocator,
+        _: std.mem.Allocator,
         source: *std.json.Scanner,
-        options: std.json.ParseOptions,
+        _: std.json.ParseOptions,
     ) std.json.ParseError(std.json.Scanner)!RatchetCountJson {
         if (try source.next() != .object_begin) return error.UnexpectedToken;
         const name = switch (try source.next()) {
@@ -835,7 +835,7 @@ const RatchetCountJson = struct {
             else => return error.UnexpectedToken,
         };
         const c: RatchetCountJson = if (std.mem.eql(u8, name, "Known"))
-            .{ .count = try std.json.innerParse(u64, allocator, source, options) }
+            .{ .count = try json.innerParseUnsigned(u64, source) }
         else if (std.mem.eql(u8, name, "Unknown"))
             if (try source.next() == .null) .unknown else return error.UnexpectedToken
         else
@@ -1798,13 +1798,13 @@ test "a pickle in vodozemac's format reads serde's defaults, and refuses what se
 
     // Indexes past 32 bits.
     p = bob_pickle;
-    p.receiving_chains.inner.buffer[1].hkdf_ratchet.index = 1 << 32;
+    p.receiving_chains.inner.buffer[1].hkdf_ratchet.index = .{ .value = 1 << 32 };
     try testing.expectError(error.IndexOutOfRange, fromJsonPickle(&p));
     p = bob_pickle;
-    p.receiving_chains.inner.buffer[1].skipped_message_keys.inner.buffer[0].index = 1 << 32;
+    p.receiving_chains.inner.buffer[1].skipped_message_keys.inner.buffer[0].index = .{ .value = 1 << 32 };
     try testing.expectError(error.IndexOutOfRange, fromJsonPickle(&p));
     p = bob_pickle;
-    p.sending_ratchet.active.symmetric_key_ratchet.index = 1 << 32;
+    p.sending_ratchet.active.symmetric_key_ratchet.index = .{ .value = 1 << 32 };
     try testing.expectError(error.IndexOutOfRange, fromJsonPickle(&p));
 
     // An inactive ratchet that stands on no chain, or on one in the middle.
@@ -1835,7 +1835,7 @@ test "of more than forty skipped keys in vodozemac's pickle, a session keeps the
     // 30 keys on each of Bob's chains, A0 then A1, the oldest first.
     for (p.receiving_chains.inner.buffer[0..2]) |*chain| {
         chain.skipped_message_keys.inner = .empty;
-        chain.hkdf_ratchet.index = 40;
+        chain.hkdf_ratchet.index = .{ .value = 40 };
         for (0..30) |i| chain.skipped_message_keys.inner.appendAssumeCapacity(.of(@splat(@intCast(i)), @intCast(i)));
     }
     var bob = try fromJsonPickle(&p);

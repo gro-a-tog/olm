@@ -156,6 +156,42 @@ fn readByte(source: *Scanner) ParseError!u8 {
     return @truncate(value);
 }
 
+/// An unsigned integer as serde reads one: a JSON number of digits alone.
+/// `std.json` also reads an integer from a string of digits, and from a
+/// number with a fraction or an exponent whose value is whole, such as
+/// `3.0` or `3e0` (`sliceToInt` in `std/json/static.zig`). serde refuses
+/// both, and so does this.
+pub fn Unsigned(comptime T: type) type {
+    return struct {
+        value: T,
+
+        pub fn jsonStringify(n: @This(), jw: *Stringify) Stringify.Error!void {
+            try jw.write(n.value);
+        }
+
+        pub fn jsonParse(_: std.mem.Allocator, source: *Scanner, _: ParseOptions) ParseError!@This() {
+            return .{ .value = try innerParseUnsigned(T, source) };
+        }
+    };
+}
+
+/// Reads the next value of `source` as `Unsigned(T)` does, for a
+/// `jsonParse` that reads an integer itself.
+pub fn innerParseUnsigned(comptime T: type, source: *Scanner) ParseError!T {
+    return switch (try source.next()) {
+        .number => |digits| parseDigits(T, digits),
+        else => error.UnexpectedToken,
+    };
+}
+
+/// Reads `digits` as serde_json reads an unsigned integer, or a map's key
+/// that stands for one: digits alone, with no leading zero.
+fn parseDigits(comptime T: type, digits: []const u8) ParseError!T {
+    if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return error.InvalidNumber;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return error.InvalidNumber;
+    return std.fmt.parseInt(T, digits, 10);
+}
+
 /// A session's `config`, which vodozemac writes as `{"version":"V1"}` and
 /// takes to be version 1 when a pickle has none.
 pub const SessionConfig = struct {
@@ -322,7 +358,7 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
             var map: Self = .empty;
             while (true) {
                 const id = switch (try source.next()) {
-                    .string => |digits| try std.fmt.parseInt(u64, digits, 10),
+                    .string => |digits| try parseDigits(u64, digits),
                     .object_end => return map,
                     else => return error.UnexpectedToken,
                 };
@@ -424,6 +460,27 @@ test "a map keeps its entries in rising order, and the highest IDs when full" {
     var w: std.Io.Writer = .fixed(&out);
     try write(parsed, &w);
     try std.testing.expectEqualStrings("{\"5\":55,\"7\":7,\"10\":10}", w.buffered());
+}
+
+test "an integer, and a map's key, is read only from digits, as serde reads one" {
+    const Pickle = struct { n: Unsigned(u32) };
+    try std.testing.expectEqual(7, (try parse(Pickle, "{\"n\":7}")).n.value);
+    try std.testing.expectEqual(std.math.maxInt(u32), (try parse(Pickle, "{\"n\":4294967295}")).n.value);
+    for ([_][]const u8{
+        "{\"n\":7.0}",        "{\"n\":7e0}", "{\"n\":70E-1}", "{\"n\":\"7\"}",
+        "{\"n\":-0}",         "{\"n\":-7}",  "{\"n\":null}",  "{\"n\":[7]}",
+        "{\"n\":4294967296}",
+    }) |bad| try std.testing.expectError(error.CorruptedPickle, parse(Pickle, bad));
+
+    var out: [16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    try write(Pickle{ .n = .{ .value = 42 } }, &w);
+    try std.testing.expectEqualStrings("{\"n\":42}", w.buffered());
+
+    const Map = IdMap(u8, 3);
+    try std.testing.expectEqual(1, (try parse(Map, "{\"0\":1}")).len);
+    for ([_][]const u8{ "{\"+5\":1}", "{\"05\":1}", "{\"1_0\":1}", "{\"\":1}", "{\" 5\":1}", "{\"5.0\":1}", "{\"-0\":1}" }) |bad|
+        try std.testing.expectError(error.CorruptedPickle, parse(Map, bad));
 }
 
 test "a signing key and a version are written by their variant's name" {

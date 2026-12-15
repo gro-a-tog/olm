@@ -45,15 +45,15 @@ pub fn bytes(ratchet: *const Ratchet) *const [length]u8 {
 /// The ratchet as vodozemac pickles it: `{"inner":[...],"counter":n}`.
 pub const JsonPickle = struct {
     inner: json.Bytes(length),
-    counter: u32,
+    counter: json.Unsigned(u32),
 };
 
 pub fn jsonPickle(ratchet: *const Ratchet) JsonPickle {
-    return .{ .inner = .{ .bytes = ratchet.bytes().* }, .counter = ratchet.counter };
+    return .{ .inner = .{ .bytes = ratchet.bytes().* }, .counter = .{ .value = ratchet.counter } };
 }
 
 pub fn fromJsonPickle(pickled: *const JsonPickle) Ratchet {
-    return .init(&pickled.inner.bytes, pickled.counter);
+    return .init(&pickled.inner.bytes, pickled.counter.value);
 }
 
 /// Sets R(to) to the hash of R(from), for each `to` from 3 down to

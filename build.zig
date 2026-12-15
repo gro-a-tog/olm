@@ -355,11 +355,6 @@ fn addVodozemacInterop(
             .imports = &.{.{ .name = "olm", .module = olm }},
         }),
     });
-    // std.json reads an integer written as a float through f128, whose
-    // comparisons live in compiler_rt, which a static library leaves out and
-    // Rust's linker does not supply. Its symbols are weak, so they yield to
-    // any other copy.
-    exports.bundle_compiler_rt = true;
     const run = b.addSystemCommand(&.{"sh"});
     run.addFileArg(b.path("bench/vodozemac/cargo.sh"));
     run.addArg("interop");

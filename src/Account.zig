@@ -449,34 +449,39 @@ const OneTimeKeysJson = struct {
 
     /// Parses the object as std's parse of a struct does, and takes the
     /// first field by its older name, `key_id`, too, as serde's alias does.
+    /// A field given twice, under either name, is refused, as serde and
+    /// std refuse it.
     pub fn jsonParse(
         allocator: std.mem.Allocator,
         source: *std.json.Scanner,
         options: std.json.ParseOptions,
     ) std.json.ParseError(std.json.Scanner)!OneTimeKeysJson {
+        const Field = std.meta.FieldEnum(OneTimeKeysJson);
         if (try source.next() != .object_begin) return error.UnexpectedToken;
         var keys: OneTimeKeysJson = .{ .next_key_id = 0, .public_keys = .empty, .private_keys = .empty };
-        var seen: [3]bool = @splat(false);
+        var seen: std.EnumSet(Field) = .empty;
         while (true) {
             const name = switch (try source.next()) {
                 .string => |name| name,
                 .object_end => break,
                 else => return error.UnexpectedToken,
             };
-            if (std.mem.eql(u8, name, "next_key_id") or std.mem.eql(u8, name, "key_id")) {
-                keys.next_key_id = try std.json.innerParse(u64, allocator, source, options);
-                seen[0] = true;
-            } else if (std.mem.eql(u8, name, "public_keys")) {
-                keys.public_keys = try std.json.innerParse(KeyMap, allocator, source, options);
-                seen[1] = true;
-            } else if (std.mem.eql(u8, name, "private_keys")) {
-                keys.private_keys = try std.json.innerParse(KeyMap, allocator, source, options);
-                seen[2] = true;
-            } else {
-                try source.skipValue();
+            const field: Field = if (std.mem.eql(u8, name, "key_id"))
+                .next_key_id
+            else
+                std.meta.stringToEnum(Field, name) orelse {
+                    try source.skipValue();
+                    continue;
+                };
+            if (seen.contains(field)) return error.DuplicateField;
+            seen.insert(field);
+            switch (field) {
+                .next_key_id => keys.next_key_id = try json.innerParseUnsigned(u64, source),
+                .public_keys => keys.public_keys = try std.json.innerParse(KeyMap, allocator, source, options),
+                .private_keys => keys.private_keys = try std.json.innerParse(KeyMap, allocator, source, options),
             }
         }
-        if (!std.mem.allEqual(bool, &seen, true)) return error.MissingField;
+        if (!seen.eql(.full)) return error.MissingField;
         return keys;
     }
 };
@@ -484,18 +489,18 @@ const OneTimeKeysJson = struct {
 /// vodozemac's `FallbackKeys`: the ID the next fallback key will have, and
 /// the current and previous keys.
 const FallbackKeysJson = struct {
-    key_id: u64,
+    key_id: json.Unsigned(u64),
     fallback_key: ?FallbackKeyJson = null,
     previous_fallback_key: ?FallbackKeyJson = null,
 };
 
 const FallbackKeyJson = struct {
-    key_id: u64,
+    key_id: json.Unsigned(u64),
     key: json.Bytes(x25519.secret_length),
     published: bool,
 
     fn of(key: *const OneTimeKey) FallbackKeyJson {
-        return .{ .key_id = key.id, .key = .{ .bytes = key.key_pair.secret_key }, .published = key.is_published };
+        return .{ .key_id = .{ .value = key.id }, .key = .{ .bytes = key.key_pair.secret_key }, .published = key.is_published };
     }
 };
 
@@ -514,7 +519,7 @@ fn jsonPickle(account: *const Account) JsonPickle {
             .private_keys = .empty,
         },
         .fallback_keys = .{
-            .key_id = if (account.fallback_key_count >= 1) account.fallback_key.id +% 1 else 0,
+            .key_id = .{ .value = if (account.fallback_key_count >= 1) account.fallback_key.id +% 1 else 0 },
             .fallback_key = if (account.fallback_key_count >= 1) .of(&account.fallback_key) else null,
             .previous_fallback_key = if (account.fallback_key_count >= 2) .of(&account.previous_fallback_key) else null,
         },
@@ -597,7 +602,7 @@ fn fromJsonPickle(p: *const JsonPickle) (json.Error || error{KeyIdOutOfRange})!A
 
 fn fallbackKeyFromJson(key: *const FallbackKeyJson) error{KeyIdOutOfRange}!OneTimeKey {
     return .{
-        .id = std.math.cast(u32, key.key_id) orelse return error.KeyIdOutOfRange,
+        .id = std.math.cast(u32, key.key_id.value) orelse return error.KeyIdOutOfRange,
         .is_published = key.published,
         .key_pair = x25519.generateDeterministic(key.key.bytes),
     };
@@ -969,7 +974,7 @@ test "an account's pickle in vodozemac's format refuses IDs past 32 bits, and ke
         .signing_key = .{ .normal = .{ .bytes = @splat(1) } },
         .diffie_hellman_key = .{ .bytes = @splat(2) },
         .one_time_keys = .{ .next_key_id = 0, .public_keys = .empty, .private_keys = .empty },
-        .fallback_keys = .{ .key_id = 0 },
+        .fallback_keys = .{ .key_id = .{ .value = 0 } },
     };
     const key: [json.key_length]u8 = @splat(3);
     var buffer: [32768]u8 = undefined;
@@ -977,9 +982,9 @@ test "an account's pickle in vodozemac's format refuses IDs past 32 bits, and ke
     pickled.one_time_keys.next_key_id = 1 << 32;
     try testing.expectError(error.KeyIdOutOfRange, unpickleJson(&key, try json.pickle(pickled, &key, &buffer)));
     pickled.one_time_keys.next_key_id = 0;
-    pickled.fallback_keys.fallback_key = .{ .key_id = 1 << 32, .key = .{ .bytes = @splat(4) }, .published = false };
+    pickled.fallback_keys.fallback_key = .{ .key_id = .{ .value = 1 << 32 }, .key = .{ .bytes = @splat(4) }, .published = false };
     try testing.expectError(error.KeyIdOutOfRange, unpickleJson(&key, try json.pickle(pickled, &key, &buffer)));
-    pickled.fallback_keys = .{ .key_id = 0, .previous_fallback_key = .{ .key_id = 0, .key = .{ .bytes = @splat(4) }, .published = true } };
+    pickled.fallback_keys = .{ .key_id = .{ .value = 0 }, .previous_fallback_key = .{ .key_id = .{ .value = 0 }, .key = .{ .bytes = @splat(4) }, .published = true } };
     try testing.expectError(error.CorruptedPickle, unpickleJson(&key, try json.pickle(pickled, &key, &buffer)));
 
     // 150 keys, as vodozemac may hold: the account keeps the newest 100.
@@ -1002,6 +1007,17 @@ test "an account's pickle in vodozemac's format refuses IDs past 32 bits, and ke
     try testing.expectEqual(149, many.one_time_keys[0].id);
     try testing.expectEqual(50, many.one_time_keys[max_one_time_keys - 1].id);
     try testing.expectEqual(149, many.next_one_time_key_id);
+}
+
+test "an account's one-time keys in vodozemac's format take the older name of the next ID, and refuse a field given twice or left out" {
+    const keys = try json.parse(OneTimeKeysJson, "{\"key_id\":2,\"other\":[1],\"public_keys\":{},\"private_keys\":{}}");
+    try testing.expectEqual(2, keys.next_key_id);
+    for ([_][]const u8{
+        "{\"next_key_id\":1,\"key_id\":2,\"public_keys\":{},\"private_keys\":{}}",
+        "{\"next_key_id\":1,\"public_keys\":{},\"public_keys\":{},\"private_keys\":{}}",
+        "{\"next_key_id\":1,\"public_keys\":{}}",
+        "{\"next_key_id\":1.0,\"public_keys\":{},\"private_keys\":{}}",
+    }) |bad| try testing.expectError(error.CorruptedPickle, json.parse(OneTimeKeysJson, bad));
 }
 
 test "an account dehydrates as vodozemac dehydrates it, byte for byte, and rehydrates what vodozemac wrote" {
