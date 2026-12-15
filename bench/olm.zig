@@ -16,6 +16,21 @@
 //! of the MACs it sends; `pk-encrypt` and `pk-decrypt` are key backup's
 //! encryption of one room key; `pk-sign` is a cross-signing signature.
 //!
+//! A measure that ends in `-v2` is the measure of its name without the
+//! suffix, on sessions of version 2, whose MACs are whole. One that ends in
+//! `-json` pickles in vodozemac's format, as vodozemac's own pickles are:
+//! the account of `pickle-account`, and an outbound and an inbound Megolm
+//! session.
+//! `dehydrate` and `rehydrate` turn that account into a dehydrated device
+//! (MSC3814) and back. `megolm-merge` merges two copies of one session,
+//! `merge_gap` indices apart. The measures that start with `ecies-` and
+//! `hpke-` are the secure channel of a QR login, of MSC4108 and of
+//! MSC4388: `-establish` opens both ends of one, and the others send one
+//! `m.login.secrets` from device S to device G on an open one.
+//!
+//! A program that lacks a measure prints `none` for it, and runs nothing,
+//! so that `bench/run.sh` leaves it out of that row; this one lacks none.
+//!
 //! `bench/c_api.zig` runs the same measures on libolm's C API, and
 //! `bench/vodozemac/src/bin/bench.rs` on vodozemac. Each takes its random
 //! bytes from a CSPRNG in the process, seeded once by the system.
@@ -27,6 +42,7 @@ const Account = olm.Account;
 const Session = olm.Session;
 const OutboundGroupSession: type = olm.megolm.OutboundSession;
 const InboundGroupSession: type = olm.megolm.InboundSession;
+const Version = olm.message.Version;
 
 pub const Measure = enum {
     account,
@@ -47,6 +63,25 @@ pub const Measure = enum {
     @"pk-encrypt",
     @"pk-decrypt",
     @"pk-sign",
+    @"olm-encrypt-v2",
+    @"olm-decrypt-v2",
+    @"megolm-encrypt-v2",
+    @"megolm-decrypt-v2",
+    @"pickle-account-json",
+    @"unpickle-account-json",
+    @"pickle-megolm-outbound-json",
+    @"unpickle-megolm-outbound-json",
+    @"pickle-megolm-inbound-json",
+    @"unpickle-megolm-inbound-json",
+    dehydrate,
+    rehydrate,
+    @"megolm-merge",
+    @"ecies-establish",
+    @"ecies-encrypt",
+    @"ecies-decrypt",
+    @"hpke-establish",
+    @"hpke-seal",
+    @"hpke-open",
     memory,
 };
 
@@ -86,6 +121,21 @@ const room_key: [449]u8 = @splat('k');
 /// What a cross-signing key signs, about the length of a device's keys in
 /// canonical JSON.
 const signed: [300]u8 = @splat('s');
+
+/// The key a dehydrated device is sealed under.
+const dehydration_key: [Account.dehydration_key_length]u8 = @splat(0x3c);
+
+/// How many indices apart the two copies are that `megolm-merge` merges.
+const merge_gap = 4;
+
+/// The first message of a QR login's secure channel, which device S sends
+/// as it opens its end, and device G's answer, as MSC4108 has them.
+const login_initiate = "MATRIX_QR_CODE_LOGIN_INITIATE";
+const login_ok = "MATRIX_QR_CODE_LOGIN_OK";
+
+/// The longest message the channel then carries, `m.login.secrets`, with
+/// three cross-signing keys and a backup key in compact JSON: 370 bytes.
+const login_secrets: [370]u8 = @splat('q');
 
 /// What every measure gets.
 const Bench = struct {
@@ -134,30 +184,32 @@ pub fn main(init: std.process.Init) !void {
     try stdout.flush();
 }
 
-/// Two devices, each with a session to the other, after one message each
-/// way and one more from Alice, so that each has a sending and a receiving
-/// chain.
+/// Two devices, each with a session of `version` to the other, after one
+/// message each way and one more from Alice, so that each has a sending and
+/// a receiving chain.
 const Pair = struct {
     alice: Account,
     bob: Account,
     alice_session: Session,
     bob_session: Session,
 
-    fn init(io: Io) !Pair {
+    fn init(io: Io, version: Version) !Pair {
         var pair: Pair = .{ .alice = .generate(io), .bob = .generate(io), .alice_session = undefined, .bob_session = undefined };
         pair.bob.generateOneTimeKeys(io, 1);
         var it = pair.bob.unpublishedOneTimeKeys();
         const one_time_key = it.next().?.public_key;
-        pair.alice_session = try .createOutbound(io, &pair.alice, pair.bob.identityKeys().curve25519, one_time_key);
+        pair.alice_session = try .createOutboundWithVersion(io, &pair.alice, pair.bob.identityKeys().curve25519, one_time_key, version);
         var buffer: [2048]u8 = undefined;
         var out: [2048]u8 = undefined;
         const first = try pair.alice_session.encrypt(io, "hello", &buffer);
-        pair.bob_session = try .createInbound(&pair.bob, pair.alice.identityKeys().curve25519, first.bytes);
+        pair.bob_session = try .createInboundWithVersion(&pair.bob, pair.alice.identityKeys().curve25519, first.bytes, version);
         _ = try pair.bob_session.decrypt(first.message_type, first.bytes, &out);
         const reply = try pair.bob_session.encrypt(io, "reply", &buffer);
         _ = try pair.alice_session.decrypt(reply.message_type, reply.bytes, &out);
         const next = try pair.alice_session.encrypt(io, "next", &buffer);
-        _ = try pair.bob_session.decrypt(next.message_type, next.bytes, &out);
+        // A message of the version starts with its byte.
+        if (next.bytes[0] != version.toByte()) return error.WrongVersion;
+        if (!std.mem.eql(u8, try pair.bob_session.decrypt(next.message_type, next.bytes, &out), "next")) return error.WrongPlaintext;
         return pair;
     }
 };
@@ -174,6 +226,91 @@ const Messages = struct {
     fn get(m: Messages, i: usize) []const u8 {
         const start = if (i == 0) 0 else m.ends[i - 1];
         return m.bytes[start..m.ends[i]];
+    }
+};
+
+/// Both ends of `olm.ecies`'s secure channel of a QR login as one
+/// establishment opens them: device G's key pair, whose public key the QR
+/// code shows, device S's end to that key with the first message it sends,
+/// and G's end from that message, which decrypts it.
+const EciesChannels = struct {
+    s: olm.ecies.Channel,
+    g: olm.ecies.Channel,
+    /// What G decrypted of S's first message.
+    initiate: [login_initiate.len]u8,
+
+    fn establish(io: Io) !EciesChannels {
+        var g_key_pair: olm.ecies.KeyPair = .generate(io);
+        defer g_key_pair.deinit();
+        var channels: EciesChannels = undefined;
+        channels.s = try .initOutbound(io, g_key_pair.public_key, .{});
+        var initial: [olm.ecies.ciphertextLength(login_initiate.len)]u8 = undefined;
+        const ciphertext = try channels.s.encrypt(login_initiate, &initial);
+        channels.g = try .initInbound(&g_key_pair, channels.s.publicKey(), .{});
+        _ = try channels.g.decrypt(ciphertext, &channels.initiate);
+        return channels;
+    }
+
+    fn deinit(channels: *EciesChannels) void {
+        channels.s.deinit();
+        channels.g.deinit();
+    }
+
+    /// Fails unless G read S's first message, both ends show one check
+    /// code, and G decrypts `m.login.secrets` from S back.
+    fn check(channels: *EciesChannels) !void {
+        if (!std.mem.eql(u8, &channels.initiate, login_initiate)) return error.WrongPlaintext;
+        if (!std.meta.eql(channels.s.checkCode(), channels.g.checkCode())) return error.WrongCheckCode;
+        var ciphertext: [olm.ecies.ciphertextLength(login_secrets.len)]u8 = undefined;
+        var out: [login_secrets.len]u8 = undefined;
+        const decrypted = try channels.g.decrypt(try channels.s.encrypt(&login_secrets, &ciphertext), &out);
+        if (!std.mem.eql(u8, decrypted, &login_secrets)) return error.WrongPlaintext;
+    }
+};
+
+/// Both ends of `olm.hpke`'s secure channel of a QR login as one
+/// establishment opens them both ways: device G's key pair, device S's end
+/// to its key with the first message it seals, G's end from that message,
+/// which opens it and seals the answer, and S's acceptance of the answer,
+/// which it opens. No message has associated data.
+const HpkeChannels = struct {
+    s: olm.hpke.Channel,
+    g: olm.hpke.Channel,
+    /// What G opened of S's first message, and S of G's answer.
+    initiate: [login_initiate.len]u8,
+    ok: [login_ok.len]u8,
+
+    fn establish(io: Io) !HpkeChannels {
+        var g_key_pair: olm.hpke.KeyPair = .generate(io);
+        defer g_key_pair.deinit();
+        var channels: HpkeChannels = undefined;
+        channels.s = try .initSender(io, g_key_pair.public_key, .{});
+        var initial: [olm.hpke.ciphertextLength(login_initiate.len)]u8 = undefined;
+        const initial_ciphertext = try channels.s.seal(login_initiate, "", &initial);
+        channels.g = try .initRecipient(io, &g_key_pair, channels.s.encapsulated_key, .{});
+        _ = try channels.g.open(initial_ciphertext, "", &channels.initiate);
+        var response: [olm.hpke.ciphertextLength(login_ok.len)]u8 = undefined;
+        const response_ciphertext = try channels.g.seal(login_ok, "", &response);
+        try channels.s.acceptResponse(channels.g.response_nonce);
+        _ = try channels.s.open(response_ciphertext, "", &channels.ok);
+        return channels;
+    }
+
+    fn deinit(channels: *HpkeChannels) void {
+        channels.s.deinit();
+        channels.g.deinit();
+    }
+
+    /// Fails unless each end read the other's first message, both show one
+    /// check code, and G opens `m.login.secrets` from S back.
+    fn check(channels: *HpkeChannels) !void {
+        if (!std.mem.eql(u8, &channels.initiate, login_initiate)) return error.WrongPlaintext;
+        if (!std.mem.eql(u8, &channels.ok, login_ok)) return error.WrongPlaintext;
+        if (!std.meta.eql(channels.s.checkCode(), channels.g.checkCode())) return error.WrongCheckCode;
+        var ciphertext: [olm.hpke.ciphertextLength(login_secrets.len)]u8 = undefined;
+        var out: [login_secrets.len]u8 = undefined;
+        const opened = try channels.g.open(try channels.s.seal(&login_secrets, "", &ciphertext), "", &out);
+        if (!std.mem.eql(u8, opened, &login_secrets)) return error.WrongPlaintext;
     }
 };
 
@@ -246,7 +383,15 @@ const measures = struct {
     }
 
     fn @"olm-encrypt"(b: *Bench) !?f64 {
-        var pair: Pair = try .init(b.io);
+        return encryptSession(b, .v1);
+    }
+
+    fn @"olm-encrypt-v2"(b: *Bench) !?f64 {
+        return encryptSession(b, .v2);
+    }
+
+    fn encryptSession(b: *Bench, version: Version) !?f64 {
+        var pair: Pair = try .init(b.io, version);
         var out: [2048]u8 = undefined;
         if (!b.begin()) return null;
         for (0..b.count) |_| std.mem.doNotOptimizeAway(try pair.alice_session.encrypt(b.io, &plaintext, &out));
@@ -254,7 +399,15 @@ const measures = struct {
     }
 
     fn @"olm-decrypt"(b: *Bench) !?f64 {
-        var pair: Pair = try .init(b.io);
+        return decryptSession(b, .v1);
+    }
+
+    fn @"olm-decrypt-v2"(b: *Bench) !?f64 {
+        return decryptSession(b, .v2);
+    }
+
+    fn decryptSession(b: *Bench, version: Version) !?f64 {
+        var pair: Pair = try .init(b.io, version);
         const messages: Messages = try .init(b.gpa, b.count, 2048);
         var end: usize = 0;
         for (messages.ends) |*message_end| {
@@ -269,16 +422,34 @@ const measures = struct {
     }
 
     fn @"megolm-encrypt"(b: *Bench) !?f64 {
-        var session: OutboundGroupSession = .generate(b.io);
+        return encryptGroupSession(b, .v1);
+    }
+
+    fn @"megolm-encrypt-v2"(b: *Bench) !?f64 {
+        return encryptGroupSession(b, .v2);
+    }
+
+    fn encryptGroupSession(b: *Bench, version: Version) !?f64 {
+        var session: OutboundGroupSession = .generateWithVersion(b.io, version);
         var out: [2048]u8 = undefined;
+        // A message of the version starts with its byte.
+        if ((try session.encrypt(&plaintext, &out))[0] != version.toByte()) return error.WrongVersion;
         if (!b.begin()) return null;
         for (0..b.count) |_| std.mem.doNotOptimizeAway(try session.encrypt(&plaintext, &out));
         return b.end();
     }
 
     fn @"megolm-decrypt"(b: *Bench) !?f64 {
-        var outbound_session: OutboundGroupSession = .generate(b.io);
-        var session: InboundGroupSession = try .init(&outbound_session.sessionKey());
+        return decryptGroupSession(b, .v1);
+    }
+
+    fn @"megolm-decrypt-v2"(b: *Bench) !?f64 {
+        return decryptGroupSession(b, .v2);
+    }
+
+    fn decryptGroupSession(b: *Bench, version: Version) !?f64 {
+        var outbound_session: OutboundGroupSession = .generateWithVersion(b.io, version);
+        var session: InboundGroupSession = try .initWithVersion(&outbound_session.sessionKey(), version);
         const messages: Messages = try .init(b.gpa, b.count, 2048);
         var end: usize = 0;
         for (messages.ends) |*message_end| {
@@ -286,6 +457,10 @@ const measures = struct {
             message_end.* = end;
         }
         var out: [2048]u8 = undefined;
+        // A copy of the session, so that the measured one starts where it
+        // did, decrypts the first message back.
+        var copy = session;
+        if (!std.mem.eql(u8, (try copy.decrypt(messages.get(0), &out)).plaintext, &plaintext)) return error.WrongPlaintext;
         if (!b.begin()) return null;
         for (0..b.count) |i| std.mem.doNotOptimizeAway(try session.decrypt(messages.get(i), &out));
         return b.end();
@@ -343,7 +518,7 @@ const measures = struct {
     }
 
     fn @"pickle-session"(b: *Bench) !?f64 {
-        const pair: Pair = try .init(b.io);
+        const pair: Pair = try .init(b.io, .v1);
         var out: [4096]u8 = undefined;
         if (!b.begin()) return null;
         for (0..b.count) |_| std.mem.doNotOptimizeAway(try pair.alice_session.pickle(&pickle_key, &out));
@@ -351,7 +526,7 @@ const measures = struct {
     }
 
     fn @"unpickle-session"(b: *Bench) !?f64 {
-        const pair: Pair = try .init(b.io);
+        const pair: Pair = try .init(b.io, .v1);
         var buffer: [4096]u8 = undefined;
         const pickled = try pair.alice_session.pickle(&pickle_key, &buffer);
         var copy: [4096]u8 = undefined;
@@ -449,6 +624,217 @@ const measures = struct {
         defer signing.deinit();
         if (!b.begin()) return null;
         for (0..b.count) |_| std.mem.doNotOptimizeAway(signing.sign(&signed));
+        return b.end();
+    }
+
+    fn @"pickle-account-json"(b: *Bench) !?f64 {
+        const a = accountWithKeys(b.io);
+        return pickleJson(b, &a);
+    }
+
+    fn @"unpickle-account-json"(b: *Bench) !?f64 {
+        const a = accountWithKeys(b.io);
+        return unpickleJson(b, &a);
+    }
+
+    fn @"pickle-megolm-outbound-json"(b: *Bench) !?f64 {
+        const session: OutboundGroupSession = .generate(b.io);
+        return pickleJson(b, &session);
+    }
+
+    fn @"unpickle-megolm-outbound-json"(b: *Bench) !?f64 {
+        const session: OutboundGroupSession = .generate(b.io);
+        return unpickleJson(b, &session);
+    }
+
+    fn @"pickle-megolm-inbound-json"(b: *Bench) !?f64 {
+        const session = try inboundGroupSession(b.io);
+        return pickleJson(b, &session);
+    }
+
+    fn @"unpickle-megolm-inbound-json"(b: *Bench) !?f64 {
+        const session = try inboundGroupSession(b.io);
+        return unpickleJson(b, &session);
+    }
+
+    /// A session from a new outbound session's key, verified.
+    fn inboundGroupSession(io: Io) !InboundGroupSession {
+        var outbound_session: OutboundGroupSession = .generate(io);
+        return .init(&outbound_session.sessionKey());
+    }
+
+    /// Pickles `value` in vodozemac's format `count` times, once it has
+    /// checked that the pickle reads back.
+    fn pickleJson(b: *Bench, value: anytype) !?f64 {
+        const out = try b.gpa.alloc(u8, value.pickledJsonLength());
+        try expectJsonRoundTrip(b.gpa, value);
+        if (!b.begin()) return null;
+        for (0..b.count) |_| std.mem.doNotOptimizeAway(try value.pickleJson(&pickle_key, out));
+        return b.end();
+    }
+
+    /// Reads `value`'s pickle in vodozemac's format back `count` times, each
+    /// from a fresh copy, since unpickling decrypts in place.
+    fn unpickleJson(b: *Bench, value: anytype) !?f64 {
+        const T = @TypeOf(value.*);
+        const buffer = try b.gpa.alloc(u8, value.pickledJsonLength());
+        const pickled = try value.pickleJson(&pickle_key, buffer);
+        const copy = try b.gpa.alloc(u8, pickled.len);
+        try expectJsonRoundTrip(b.gpa, value);
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            @memcpy(copy, pickled);
+            var restored: T = try .unpickleJson(&pickle_key, copy);
+            std.mem.doNotOptimizeAway(&restored);
+            restored.deinit();
+        }
+        return b.end();
+    }
+
+    /// Fails unless `value`'s pickle in vodozemac's format reads back as
+    /// `value`, as far as its public calls show.
+    fn expectJsonRoundTrip(gpa: std.mem.Allocator, value: anytype) !void {
+        const T = @TypeOf(value.*);
+        const buffer = try gpa.alloc(u8, value.pickledJsonLength());
+        defer gpa.free(buffer);
+        var restored: T = try .unpickleJson(&pickle_key, try value.pickleJson(&pickle_key, buffer));
+        defer restored.deinit();
+        const same = switch (T) {
+            Account => std.meta.eql(value.identityKeys(), restored.identityKeys()) and
+                value.one_time_key_count == restored.one_time_key_count,
+            OutboundGroupSession => std.mem.eql(u8, &value.sessionKey(), &restored.sessionKey()),
+            InboundGroupSession => value.is_verified == restored.is_verified and
+                std.mem.eql(u8, &try value.exportAt(value.firstKnownIndex()), &try restored.exportAt(restored.firstKnownIndex())),
+            else => @compileError("no check for " ++ @typeName(T)),
+        };
+        if (!same) return error.WrongPickle;
+    }
+
+    fn dehydrate(b: *Bench) !?f64 {
+        const a = accountWithKeys(b.io);
+        const out = try b.gpa.alloc(u8, a.dehydratedLength());
+        if (!b.begin()) return null;
+        for (0..b.count) |_| std.mem.doNotOptimizeAway(try a.dehydrate(b.io, &dehydration_key, out));
+        return b.end();
+    }
+
+    /// Reads the device back `count` times, each from a fresh copy, since
+    /// rehydrating decrypts in place.
+    fn rehydrate(b: *Bench) !?f64 {
+        const a = accountWithKeys(b.io);
+        const buffer = try b.gpa.alloc(u8, a.dehydratedLength());
+        const device = try a.dehydrate(b.io, &dehydration_key, buffer);
+        const copy = try b.gpa.alloc(u8, device.ciphertext.len);
+        @memcpy(copy, device.ciphertext);
+        {
+            // The device holds the account's identity and its one-time keys.
+            var restored: Account = try .rehydrate(&dehydration_key, copy, &device.nonce);
+            defer restored.deinit();
+            if (!std.meta.eql(a.identityKeys(), restored.identityKeys()) or
+                restored.one_time_key_count != a.one_time_key_count) return error.WrongDevice;
+        }
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            @memcpy(copy, device.ciphertext);
+            var restored: Account = try .rehydrate(&dehydration_key, copy, &device.nonce);
+            std.mem.doNotOptimizeAway(&restored);
+            restored.deinit();
+        }
+        return b.end();
+    }
+
+    /// Merges a copy of one session from its key at index `merge_gap`,
+    /// verified, with each of `count` copies imported at index 0, which are
+    /// not, so that each merge moves a ratchet on by `merge_gap` to compare
+    /// them and keeps the imported ratchet, now verified. vodozemac's merge
+    /// moves the imported copy's latest ratchet on, so each is merged once.
+    fn @"megolm-merge"(b: *Bench) !?f64 {
+        var outbound_session: OutboundGroupSession = .generate(b.io);
+        const exported = try (try InboundGroupSession.init(&outbound_session.sessionKey())).exportAt(0);
+        var out: [2048]u8 = undefined;
+        for (0..merge_gap) |_| _ = try outbound_session.encrypt(&plaintext, &out);
+        const verified: InboundGroupSession = try .init(&outbound_session.sessionKey());
+        const imported = try b.gpa.alloc(InboundGroupSession, b.count);
+        @memset(imported, try .import(&exported));
+        {
+            var merged = verified.merge(&imported[0]) orelse return error.NotMerged;
+            defer merged.deinit();
+            if (merged.firstKnownIndex() != 0 or !merged.is_verified) return error.WrongMerge;
+        }
+        if (!b.begin()) return null;
+        for (imported) |*copy| {
+            var merged = verified.merge(copy) orelse return error.NotMerged;
+            std.mem.doNotOptimizeAway(&merged);
+            merged.deinit();
+        }
+        return b.end();
+    }
+
+    fn @"ecies-establish"(b: *Bench) !?f64 {
+        var first: EciesChannels = try .establish(b.io);
+        try first.check();
+        first.deinit();
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            var channels: EciesChannels = try .establish(b.io);
+            std.mem.doNotOptimizeAway(&channels);
+            channels.deinit();
+        }
+        return b.end();
+    }
+
+    fn @"ecies-encrypt"(b: *Bench) !?f64 {
+        var channels: EciesChannels = try .establish(b.io);
+        try channels.check();
+        var ciphertext: [olm.ecies.ciphertextLength(login_secrets.len)]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |_| std.mem.doNotOptimizeAway(try channels.s.encrypt(&login_secrets, &ciphertext));
+        return b.end();
+    }
+
+    fn @"ecies-decrypt"(b: *Bench) !?f64 {
+        var channels: EciesChannels = try .establish(b.io);
+        try channels.check();
+        const length = comptime olm.ecies.ciphertextLength(login_secrets.len);
+        const ciphertexts = try b.gpa.alloc([length]u8, b.count);
+        for (ciphertexts) |*ciphertext| _ = try channels.s.encrypt(&login_secrets, ciphertext);
+        var out: [login_secrets.len]u8 = undefined;
+        if (!b.begin()) return null;
+        for (ciphertexts) |*ciphertext| std.mem.doNotOptimizeAway(try channels.g.decrypt(ciphertext, &out));
+        return b.end();
+    }
+
+    fn @"hpke-establish"(b: *Bench) !?f64 {
+        var first: HpkeChannels = try .establish(b.io);
+        try first.check();
+        first.deinit();
+        if (!b.begin()) return null;
+        for (0..b.count) |_| {
+            var channels: HpkeChannels = try .establish(b.io);
+            std.mem.doNotOptimizeAway(&channels);
+            channels.deinit();
+        }
+        return b.end();
+    }
+
+    fn @"hpke-seal"(b: *Bench) !?f64 {
+        var channels: HpkeChannels = try .establish(b.io);
+        try channels.check();
+        var ciphertext: [olm.hpke.ciphertextLength(login_secrets.len)]u8 = undefined;
+        if (!b.begin()) return null;
+        for (0..b.count) |_| std.mem.doNotOptimizeAway(try channels.s.seal(&login_secrets, "", &ciphertext));
+        return b.end();
+    }
+
+    fn @"hpke-open"(b: *Bench) !?f64 {
+        var channels: HpkeChannels = try .establish(b.io);
+        try channels.check();
+        const length = comptime olm.hpke.ciphertextLength(login_secrets.len);
+        const ciphertexts = try b.gpa.alloc([length]u8, b.count);
+        for (ciphertexts) |*ciphertext| _ = try channels.s.seal(&login_secrets, "", ciphertext);
+        var out: [login_secrets.len]u8 = undefined;
+        if (!b.begin()) return null;
+        for (ciphertexts) |*ciphertext| std.mem.doNotOptimizeAway(try channels.g.open(ciphertext, "", &out));
         return b.end();
     }
 };

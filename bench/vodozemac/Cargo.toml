@@ -21,6 +21,10 @@ serde_json = { version = "1", optional = true }
 # of Olm and Megolm, which the interop test checks, for that binary alone:
 # the benchmark measures vodozemac as matrix-rust-sdk builds it.
 interop = ["dep:serde_json", "vodozemac/experimental-session-config"]
+# The same version 2 for the benchmark's measures of it, in a program of
+# its own, bench-v2, since the feature changes version 1 too
+# (src/bin/bench-v2.rs).
+session-v2 = ["vodozemac/experimental-session-config"]
 
 [[bin]]
 name = "interop"
@@ -28,6 +32,10 @@ required-features = ["interop"]
 
 [[bin]]
 name = "bench"
+
+[[bin]]
+name = "bench-v2"
+required-features = ["session-v2"]
 
 [profile.release]
 # vodozemac at its fastest: one unit, whole-program optimization.
