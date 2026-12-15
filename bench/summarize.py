@@ -7,6 +7,11 @@ rounds of the instructions of one operation and its time, and beside them
 how ours compares with vodozemac. The measures that decrypt several
 messages in each operation, megolm-each-<n> and megolm-batch-<n>, go in
 tables of their own, per message. Then the memory a session keeps.
+
+A program that lacks a measure, such as libolm and our C API for the
+parts of vodozemac that libolm lacks, prints `none` for it, and run.sh
+records no row; its cell, and the ratio when ours or vodozemac's is
+missing, show "—".
 """
 
 import csv

@@ -4,10 +4,11 @@
 #
 # Builds vodozemac's side of the interoperation test, and runs it against
 # olm's C library and the exports of tests/interop/vodozemac.zig, or builds
-# vodozemac's side of the benchmark. olm's build.zig runs this script from
-# the two steps that check or measure against vodozemac and from no other,
-# since no Rust goes into what olm ships (AGENTS.md), and
-# lint/checks/no-rust.sh refuses a build file that runs cargo itself.
+# vodozemac's side of the benchmark, bench and bench-v2. olm's build.zig
+# runs this script from the two steps that check or measure against
+# vodozemac and from no other, since no Rust goes into what olm ships
+# (AGENTS.md), and lint/checks/no-rust.sh refuses a build file that runs
+# cargo itself.
 #
 # Cargo runs in this directory, because it reads `.cargo/config.toml` from
 # the directory it runs in and not from the manifest's: run from olm's
@@ -25,8 +26,11 @@ interop)
     exec cargo run --quiet --release --locked --features interop --bin interop
     ;;
 bench)
+    # Two programs: bench without vodozemac's version 2, as matrix-rust-sdk
+    # builds it, and bench-v2 with it, for the measures of version 2.
     cd "$(dirname "$0")"
-    exec cargo build --quiet --release --locked --bin bench
+    cargo build --quiet --release --locked --bin bench
+    exec cargo build --quiet --release --locked --features session-v2 --bin bench-v2
     ;;
 *)
     echo "usage: cargo.sh interop <libolm.a> <libinterop_vodozemac.a> | cargo.sh bench" >&2
