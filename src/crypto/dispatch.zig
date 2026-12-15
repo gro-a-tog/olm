@@ -181,8 +181,9 @@ pub const IdentityElementError = std.crypto.errors.IdentityElementError;
 pub const VerifyError = error{SignatureVerificationFailed};
 pub const DecodeError = error{InvalidCharacter};
 
-/// The Ed25519 public key of a clamped or reduced scalar.
-pub fn ed25519PublicKey(secret_scalar: [32]u8) [32]u8 {
+/// The Ed25519 public key of a clamped or reduced scalar, which comes by
+/// pointer so that no frame here holds a copy of it.
+pub fn ed25519PublicKey(secret_scalar: *const [32]u8) [32]u8 {
     return switch (level()) {
         inline else => |l| Kernel(l).ed25519.publicKey(secret_scalar),
     };
@@ -195,7 +196,8 @@ pub fn ed25519Sign(secret_key: *const [64]u8, public_key: [32]u8, msg: []const u
     };
 }
 
-/// Strict Ed25519 verification, as std's `verifyStrict`.
+/// Strict Ed25519 verification, as ed25519-dalek's `verify_strict`, which
+/// vodozemac calls.
 pub fn ed25519Verify(public_key: [32]u8, msg: []const u8, signature: [64]u8) VerifyError!void {
     return switch (level()) {
         inline else => |l| Kernel(l).ed25519.verify(public_key, msg, signature),
@@ -387,8 +389,8 @@ fn expectSameAsTarget(comptime Candidate: type) !void {
         var expanded: [64]u8 = undefined;
         random.bytes(&expanded);
         std.crypto.ecc.Edwards25519.scalar.clamp(expanded[0..32]);
-        const public_key = portable.ed25519.publicKey(expanded[0..32].*);
-        try testing.expectEqual(public_key, Candidate.ed25519.publicKey(expanded[0..32].*));
+        const public_key = portable.ed25519.publicKey(expanded[0..32]);
+        try testing.expectEqual(public_key, Candidate.ed25519.publicKey(expanded[0..32]));
         const signature = portable.ed25519.sign(&expanded, public_key, &secret);
         try testing.expectEqual(signature, Candidate.ed25519.sign(&expanded, public_key, &secret));
         try Candidate.ed25519.verify(public_key, &secret, signature);

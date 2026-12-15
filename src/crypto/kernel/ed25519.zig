@@ -4,15 +4,24 @@
 //!
 //! Signing takes the steps of std's private `Signer`
 //! (std/crypto/25519/ed25519.zig) with `edwards.mulBase`'s table.
-//! Verification accepts exactly what std's `Signature.verifyStrict`
-//! accepts, and refuses the rest, as vodozemac's `verify_strict` does:
-//! a scalar s that is not canonical, a public key that is not canonical,
-//! not on the curve or of small order, and an R that is not the encoding
-//! of [s]B − [k]A or whose x is zero. Since R is compared with the
-//! encoding of a point that the multiplication computed, which is
-//! canonical and on the curve, it needs no decoding of its own.
+//! Verification accepts what ed25519-dalek's `verify_strict`, which
+//! vodozemac calls, accepts, and refuses the rest: a scalar s that is not
+//! canonical, a public key that is not canonical, not on the curve or of
+//! small order, an R of small order, and an R that is not the encoding of
+//! [s]B − [k]A. Since R is compared with the encoding of a point that the
+//! multiplication computed, which is canonical and on the curve, it needs
+//! no decoding of its own, and it is of small order exactly when it is one
+//! of the eight canonical encodings of such points.
+//!
+//! std's `Signature.verifyStrict` refuses only the two of those eight
+//! whose x is zero, so it accepts what the owner of a key with a part of
+//! small order can sign with an R of order 4 or 8, which dalek refuses.
+//! dalek accepts a public key whose y is not canonical and that is not of
+//! small order, which this refuses, as std does; no one can sign for such
+//! a key, since no one knows its discrete logarithm.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Sha512 = std.crypto.hash.sha2.Sha512;
 const StdEdwards25519 = std.crypto.ecc.Edwards25519;
 const scalar = StdEdwards25519.scalar;
@@ -20,14 +29,52 @@ const edwards = @import("edwards.zig");
 const Edwards25519 = edwards.Edwards25519;
 const Fe = @import("field.zig").Fe;
 
+/// How much of the stack `scrubStack` zeroes below the frames of `sign`
+/// and `publicKey`: more than twice what their work writes
+/// there in each release mode, under 3.1 KiB, and more than it writes in
+/// a debug build, about 145 KiB, whose frames hold every temporary. The
+/// probe in `.audit/probes/crypto-review/ed25519` measures it, and the
+/// last test in this file fails if a secret outlives the scrub.
+const scrub_length = if (builtin.mode == .debug) 256 * 1024 else 8 * 1024;
+
+/// Zeroes the `scrub_length` bytes of stack below its caller's frame,
+/// where the functions its caller called kept their locals, which nothing
+/// zeroed when they returned: std's `scalar.reduce64` and `scalar.mulAdd`
+/// leave the nonce there, which with the signature gives the secret
+/// scalar, and `edwards.mulBase` the multiples it selected by the digits
+/// of its scalar. std has nothing that does this; libsodium's
+/// `sodium_stackzero` does.
+noinline fn scrubStack() void {
+    var region: [scrub_length]u8 = undefined;
+    std.crypto.secureZero(u8, &region);
+}
+
 /// The public key of a clamped scalar, or of one reduced modulo the order.
-pub fn publicKey(secret_scalar: [32]u8) [32]u8 {
-    return edwards.mulBase(secret_scalar).toBytes();
+/// The scalar comes by pointer, as `sign`'s key does, so that no frame
+/// above the stack that `scrubStack` zeroes holds a copy of it, as a safe
+/// build's frame holds an array passed by value.
+pub fn publicKey(secret_scalar: *const [32]u8) [32]u8 {
+    defer scrubStack();
+    return publicKeyInner(secret_scalar);
+}
+
+/// `publicKey`'s work, in a frame of its own below `publicKey`'s, as
+/// std/debug.zig puts `captureCurrentStackTraceInner` below
+/// `captureCurrentStackTrace`, so that `scrubStack` reaches all of it.
+noinline fn publicKeyInner(secret_scalar: *const [32]u8) [32]u8 {
+    return edwards.mulBase(secret_scalar.*).toBytes();
 }
 
 /// Signs `msg` with the expanded `secret_key`, the clamped scalar then the
 /// prefix of each nonce, deterministically, as RFC 8032 and libolm do.
 pub fn sign(secret_key: *const [64]u8, public_key: [32]u8, msg: []const u8) [64]u8 {
+    defer scrubStack();
+    return signInner(secret_key, &public_key, msg);
+}
+
+/// `sign`'s work, in a frame of its own below `sign`'s, which
+/// `scrubStack` zeroes with what the calls below it left.
+noinline fn signInner(secret_key: *const [64]u8, public_key: *const [32]u8, msg: []const u8) [64]u8 {
     var h = Sha512.init(.{});
     h.update(secret_key[32..64]);
     h.update(msg);
@@ -41,7 +88,7 @@ pub fn sign(secret_key: *const [64]u8, public_key: [32]u8, msg: []const u8) [64]
 
     h = Sha512.init(.{});
     h.update(&r);
-    h.update(&public_key);
+    h.update(public_key);
     h.update(msg);
     var hram64: [64]u8 = undefined;
     h.final(&hram64);
@@ -52,6 +99,30 @@ pub fn sign(secret_key: *const [64]u8, public_key: [32]u8, msg: []const u8) [64]
 }
 
 pub const VerifyError = error{SignatureVerificationFailed};
+
+/// The canonical encodings of the eight points of small order: the
+/// identity, the point of order 2, and those of orders 4 and 8.
+const small_order_encodings = [8][32]u8{
+    .{ 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+    .{ 0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f },
+    .{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+    .{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80 },
+    .{ 0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a },
+    .{ 0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0xfa },
+    .{ 0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05 },
+    .{ 0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x85 },
+};
+
+/// Whether `r`, an R that verification compares with the encoding of a
+/// point it computed, names a point of small order, which dalek's
+/// `verify_strict` refuses as R, as std's `rejectLowOrder` refuses such a
+/// point.
+fn isSmallOrder(r: *const [32]u8) bool {
+    for (&small_order_encodings) |encoding| {
+        if (std.mem.eql(u8, &encoding, r)) return true;
+    }
+    return false;
+}
 
 /// A public key decoded for verification: −A, which the verification
 /// adds, after checking that A is canonical, on the curve and not of
@@ -94,11 +165,9 @@ pub fn verifyWithKey(public_key: PublicKey, msg: []const u8, signature: [64]u8) 
     const r = signature[0..32];
     const s = signature[32..64].*;
     scalar.rejectNonCanonical(s) catch return error.SignatureVerificationFailed;
+    if (isSmallOrder(r)) return error.SignatureVerificationFailed;
     const hram = challenge(r, &public_key.bytes, msg);
     const expected_r = edwards.mulDoubleBaseVartime(hram, public_key.neg_a, s);
-    // std decodes R and refuses one whose x is zero; the encoding of a
-    // point whose x is zero is such an R.
-    if (expected_r.x.isZero()) return error.SignatureVerificationFailed;
     if (!std.mem.eql(u8, &expected_r.toBytesPublic(), r)) return error.SignatureVerificationFailed;
 }
 
@@ -136,8 +205,8 @@ const chunk_length = 64;
 /// Checks each signature of a batch under one key *IN VARIABLE TIME*, and
 /// sets `valid[i]` to whether `signatures[i]` over `msgs[i]` holds. It
 /// accepts and refuses exactly what `verifyWithKey` does, one by one: it
-/// computes the same point [s]B − [k]A for each signature, refuses it
-/// where x is zero, and compares its encoding with R. Only the way
+/// refuses an R of small order, computes the same point [s]B − [k]A for
+/// each signature, and compares its encoding with R. Only the way
 /// differs: the comb, and one inversion for each 64 points by Montgomery's
 /// trick.
 ///
@@ -164,11 +233,12 @@ fn verifyChunk(key: *const BatchKey, msgs: []const []const u8, signatures: []con
     const n = msgs.len;
     for (msgs, signatures, valid, points[0..n]) |msg, signature, *ok, *point| {
         const s = signature[32..64].*;
-        if (scalar.rejectNonCanonical(s)) |_| {
+        const is_canonical = if (scalar.rejectNonCanonical(s)) |_| true else |_| false;
+        if (is_canonical and !isSmallOrder(signature[0..32])) {
             const hram = challenge(signature[0..32], &key.bytes, msg);
             point.* = edwards.mulDoubleBaseComb(hram, &key.neg_a, s).toProjective();
             ok.* = true;
-        } else |_| {
+        } else {
             point.* = .identityElement;
             ok.* = false;
         }
@@ -186,12 +256,6 @@ fn verifyChunk(key: *const BatchKey, msgs: []const []const u8, signatures: []con
         const z_inverse = inverse.mul(products[k]);
         inverse = inverse.mul(p.z);
         if (!valid[k]) continue;
-        // As `verifyWithKey`: no R is the encoding of a point whose x is
-        // zero.
-        if (p.x.isZero()) {
-            valid[k] = false;
-            continue;
-        }
         var encoded = p.y.mul(z_inverse).toBytes();
         encoded[31] ^= @as(u8, @intFromBool(p.x.mul(z_inverse).isNegative())) << 7;
         valid[k] = std.mem.eql(u8, &encoded, signatures[k][0..32]);
@@ -223,6 +287,9 @@ fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
     return bytes;
 }
 
+/// std's `verifyStrict`, which gives the kernel's verdict on every input
+/// but a signature with an R of order 4 or 8 that holds, which only the
+/// owner of a key with a part of small order can make.
 fn stdVerify(public_key: [32]u8, msg: []const u8, signature: [64]u8) bool {
     const pk = Ed25519.PublicKey.fromBytes(public_key) catch return false;
     Ed25519.Signature.fromBytes(signature).verifyStrict(msg, pk) catch return false;
@@ -245,7 +312,7 @@ test "signatures match std's, and verification agrees with std's verifyStrict" {
         var expanded: [64]u8 = undefined;
         Sha512.hash(&seed, &expanded, .{});
         scalar.clamp(expanded[0..32]);
-        const public_key = publicKey(expanded[0..32].*);
+        const public_key = publicKey(expanded[0..32]);
         try testing.expectEqualSlices(u8, &theirs.public_key.toBytes(), &public_key);
 
         var msg: [100]u8 = undefined;
@@ -350,7 +417,7 @@ test "a batch accepts and refuses each signature as verifyWithKey and std's veri
     var expanded: [64]u8 = undefined;
     Sha512.hash(&seed, &expanded, .{});
     scalar.clamp(expanded[0..32]);
-    const public_key = publicKey(expanded[0..32].*);
+    const public_key = publicKey(expanded[0..32]);
 
     // 150 messages, so that the batch spans three chunks, each signed, and
     // then spoiled in one way or another at random.
@@ -399,6 +466,57 @@ test "a batch of one, two and none agrees, with each signature spoiled in turn" 
     }
 }
 
+test "the encodings of small order are the eight canonical encodings of points whose eightfold is the identity" {
+    for (small_order_encodings, 0..) |encoding, i| {
+        try StdEdwards25519.rejectNonCanonical(encoding);
+        const p = try StdEdwards25519.fromBytes(encoding);
+        try testing.expectError(error.WeakPublicKey, p.rejectLowOrder());
+        const eightfold = p.clearCofactor();
+        try testing.expect(eightfold.x.isZero() and eightfold.y.equivalent(eightfold.z));
+        for (small_order_encodings[0..i]) |before| try testing.expect(!std.mem.eql(u8, &before, &encoding));
+    }
+}
+
+test "an R of small order is refused, one by one and in a batch, as vodozemac refuses it" {
+    // Signatures that the owner of a key with a part of order 8, aB + T,
+    // can make, from `craft` in `.audit/probes/crypto-review/ed25519/probe.zig`,
+    // with vodozemac 0.12.0's verdict on each, which is ed25519-dalek's
+    // `verify_strict`: an R of small order, [S]B − [k]A = −[k]T, which
+    // vodozemac refuses and std's `verifyStrict` accepts unless x is zero;
+    // an R with a part of small order that the equation without the
+    // cofactor holds for; and an R of prime order, which holds only when
+    // [k]T is the identity.
+    const mixed_order_key = hexToBytes("70800703461b8dcbf9a4a6661ef74b8f946a38ccda26da8f3a8a8f5fcd945766");
+    const mixed_order_cases = [_]struct { msg: []const u8, signature: [64]u8, is_valid: bool }{
+        .{ .msg = "taming-2-2-1", .signature = hexToBytes("0000000000000000000000000000000000000000000000000000000000000000dada7190bfe9476adc8e57e688494821c317b0d59335e16eeaf0ffe8d2b02b02"), .is_valid = false },
+        .{ .msg = "taming-2-3-26", .signature = hexToBytes("0000000000000000000000000000000000000000000000000000000000000080f05d09e6fe2a0f8684bae912896f04e43c1c10ef0db057d38be4f5540658e902"), .is_valid = false },
+        .{ .msg = "taming-2-4-0", .signature = hexToBytes("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a176c97f22c7412f27d41cd353f20f9e523f8aec8c6d38e5c21c0dabec03d690a"), .is_valid = false },
+        .{ .msg = "taming-2-5-0", .signature = hexToBytes("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa5e41e617d1a9946338d110a1b70756b644dccb12c67fe1c33d439a6161511004"), .is_valid = false },
+        .{ .msg = "taming-2-6-0", .signature = hexToBytes("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05f41d51adef7fd97207317d8c58061fcb7f63569b9dd1ae745c9d4d683a45ff03"), .is_valid = false },
+        .{ .msg = "taming-2-7-7", .signature = hexToBytes("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc852e5a7647b7616c114639bce0c3465117b58c6dcc2ae9d5d31e54d59a3efdd20d"), .is_valid = false },
+        .{ .msg = "taming-3-1-2", .signature = hexToBytes("d6abb15d1aff06fd8e8e1a25f5dd79f84c729218561dda2200aaa582ddc9075342c4d437dc1e7ff36a9c69fdefaf8f1e62c0c60c78873b09fd216377b7b1310f"), .is_valid = true },
+        .{ .msg = "taming-5-0", .signature = hexToBytes("17544ea2e500f9027171e5da0a228607b38d6de7a9e225ddff555a7d2236f8acbf0a47af120cd88acc62e08ac5d40b73a51142b7f05277a17fc60a1d5c057502"), .is_valid = false },
+        .{ .msg = "taming-5-2", .signature = hexToBytes("17544ea2e500f9027171e5da0a228607b38d6de7a9e225ddff555a7d2236f8ac9b9a4619403a8e97ef65bc92e0d5be417b43233f26f05bdfc4a01ff429a32f04"), .is_valid = true },
+    };
+    const key = try PublicKey.fromBytes(mixed_order_key);
+    const batch_key: *BatchKey = try testing.allocator.create(BatchKey);
+    defer testing.allocator.destroy(batch_key);
+    batch_key.init(key);
+    var msgs: [mixed_order_cases.len][]const u8 = undefined;
+    var signatures: [mixed_order_cases.len]*const [64]u8 = undefined;
+    var valid: [mixed_order_cases.len]bool = undefined;
+    for (&mixed_order_cases, &msgs, &signatures) |*case, *msg, *signature| {
+        msg.* = case.msg;
+        signature.* = &case.signature;
+    }
+    verifyBatchWithKey(batch_key, &msgs, &signatures, &valid);
+    for (mixed_order_cases, valid) |case, is_valid_in_batch| {
+        const is_valid = if (verify(mixed_order_key, case.msg, case.signature)) |_| true else |_| false;
+        try testing.expectEqual(case.is_valid, is_valid);
+        try testing.expectEqual(case.is_valid, is_valid_in_batch);
+    }
+}
+
 test "RFC 8032, test 1 and test 3" {
     const sig1 = hexToBytes("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
     const pk1 = hexToBytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
@@ -407,4 +525,64 @@ test "RFC 8032, test 1 and test 3" {
     const pk3 = hexToBytes("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025");
     try verify(pk3, &hexToBytes("af82"), sig3);
     try testing.expectError(error.SignatureVerificationFailed, verify(pk3, "af83", sig3));
+}
+
+/// The stack pointer of the function this is inlined into, below which
+/// the functions it calls keep their frames, read as std/Thread.zig reads
+/// a segment register.
+inline fn stackPointer() usize {
+    return asm volatile ("movq %%rsp, %[sp]"
+        : [sp] "=r" (-> usize),
+    );
+}
+
+/// How much of the stack below a test's frame it reads: more than three
+/// times what signing writes in a debug build, whose frames hold every
+/// temporary, and over a hundred times what it writes in a release build.
+const window_length = 512 * 1024;
+
+/// The `window_length` bytes below `sp`, through a volatile pointer, so
+/// that the test reads and clears them from its own frame: a function
+/// called to do it would cover the top of them with its own frame.
+inline fn stackBelow(sp: usize) *volatile [window_length]u8 {
+    return @ptrFromInt(sp - window_length);
+}
+
+fn expectNoCopy(stack: []const u8, secrets: []const []const u8) !void {
+    for (secrets) |secret| try testing.expect(std.mem.find(u8, stack, secret) == null);
+}
+
+test "signing and making a public key leave no copy of a secret on the stack" {
+    if (@import("builtin").cpu.arch != .x86_64) return error.SkipZigTest;
+    const stack = try testing.allocator.create([window_length]u8);
+    defer testing.allocator.destroy(stack);
+    var expanded: [64]u8 = undefined;
+    Sha512.hash("a key whose nonce must not outlive its signature", &expanded, .{});
+    scalar.clamp(expanded[0..32]);
+    const msg = "a message to sign";
+    var nonce64: [64]u8 = undefined;
+    var h = Sha512.init(.{});
+    h.update(expanded[32..64]);
+    h.update(msg);
+    h.final(&nonce64);
+    // The nonce as SHA-512's state holds it, in words of the machine's
+    // order, and reduced: with the signature, any copy of it gives the
+    // secret scalar.
+    var nonce_state: [64]u8 = undefined;
+    for (0..8) |i| std.mem.writeInt(u64, nonce_state[8 * i ..][0..8], std.mem.readInt(u64, nonce64[8 * i ..][0..8], .big), .native);
+    const nonce = scalar.reduce64(nonce64);
+    const public_key = publicKey(expanded[0..32]);
+
+    const sp = stackPointer();
+    for (stackBelow(sp)) |*byte| byte.* = 0;
+    const signature = sign(&expanded, public_key, msg);
+    for (stack, stackBelow(sp)) |*to, from| to.* = from;
+    std.mem.doNotOptimizeAway(&signature);
+    try expectNoCopy(stack, &.{ expanded[0..32], expanded[32..64], &nonce64, &nonce_state, &nonce });
+
+    for (stackBelow(sp)) |*byte| byte.* = 0;
+    const again = publicKey(expanded[0..32]);
+    for (stack, stackBelow(sp)) |*to, from| to.* = from;
+    std.mem.doNotOptimizeAway(&again);
+    try expectNoCopy(stack, &.{expanded[0..32]});
 }

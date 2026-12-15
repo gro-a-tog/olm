@@ -8,8 +8,8 @@
 //! signs from it in the steps std's private `Signer` takes. The kernel
 //! (`kernel/ed25519.zig`, by way of `dispatch.zig`) does the arithmetic:
 //! the base point from a table of its multiples, and a verification that
-//! accepts what std's `verifyStrict` accepts, strict as vodozemac's is,
-//! in under half std's instructions.
+//! accepts what vodozemac's accepts, ed25519-dalek's `verify_strict`, in
+//! under half the instructions of std's `verifyStrict`.
 
 const std = @import("std");
 const Sha512 = std.crypto.hash.sha2.Sha512;
@@ -39,19 +39,24 @@ pub const KeyPair = struct {
         kp.seed = seed;
         Sha512.hash(&seed, &kp.secret_key, .{});
         Curve.scalar.clamp(kp.secret_key[0..32]);
-        kp.public_key = publicKey(kp.secret_key[0..32].*);
+        kp.public_key = publicKey(kp.secret_key[0..32]);
         return kp;
     }
 
     /// The key pair of an expanded secret with no seed, as vodozemac's
-    /// pickles hold a key that came from libolm. The public key is computed
-    /// from the scalar.
+    /// pickles hold a key that came from libolm. The scalar is clamped, as
+    /// ed25519-dalek's `ExpandedSecretKey::from_bytes` clamps it for
+    /// vodozemac, and the public key is computed from it, so that the key
+    /// and every signature are vodozemac's whatever the 64 bytes hold. A
+    /// pickle written again holds the clamped scalar where vodozemac's
+    /// holds the bytes it read; the two differ only for a scalar that
+    /// neither libolm nor vodozemac makes, and both read back as the same
+    /// key.
     pub fn fromSecretKey(secret_key: [secret_length]u8) KeyPair {
-        return .{
-            .public_key = publicKey(secret_key[0..32].*),
-            .secret_key = secret_key,
-            .seed = null,
-        };
+        var kp: KeyPair = .{ .public_key = undefined, .secret_key = secret_key, .seed = null };
+        Curve.scalar.clamp(kp.secret_key[0..32]);
+        kp.public_key = publicKey(kp.secret_key[0..32]);
+        return kp;
     }
 
     pub fn generate(io: std.Io) KeyPair {
@@ -73,15 +78,16 @@ pub const KeyPair = struct {
 };
 
 /// The public key of a clamped scalar.
-fn publicKey(scalar: [32]u8) [public_length]u8 {
+fn publicKey(scalar: *const [32]u8) [public_length]u8 {
     return dispatch.ed25519PublicKey(scalar);
 }
 
 pub const VerifyError = error{SignatureVerificationFailed};
 
 /// Checks `signature` over `msg` under `public_key`, rejecting
-/// non-canonical encodings and small-order keys, as std's `verifyStrict`
-/// and ed25519-dalek's `verify_strict` do for vodozemac.
+/// non-canonical encodings, a key of small order and an R of small order,
+/// as ed25519-dalek's `verify_strict` does for vodozemac. std's
+/// `verifyStrict` refuses an R of small order only when its x is zero.
 pub fn verify(public_key: [public_length]u8, msg: []const u8, signature: [signature_length]u8) VerifyError!void {
     return dispatch.ed25519Verify(public_key, msg, signature);
 }
@@ -205,6 +211,35 @@ test "keys and signatures match RFC 8032, test 1 and test 3" {
     try testing.expectEqualSlices(u8, &hexToBytes("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"), &sig3);
     try verify(kp3.public_key, &msg3, sig3);
     try testing.expectError(error.SignatureVerificationFailed, verify(kp3.public_key, "af83", sig3));
+}
+
+/// The public key and the signature of "message" that vodozemac 0.12.0
+/// gives for each expanded key in the two tests below: its
+/// `Ed25519Keypair::from_expanded_key` reads a key from a pickle through
+/// ed25519-dalek's `ExpandedSecretKey::from_bytes`, which clamps the
+/// scalar, so a scalar that differs only in the bits clamping sets is the
+/// same key to it.
+const vodozemac_expanded_public_key = "55c9c434f99e057c7b3e2ed9c3ea3f4591f293c23c068b0d581209f3fa860a3d";
+const vodozemac_expanded_signature = "6f90ceb872b9d19d26af8558c5bca3175331b99967f7228e461f5f854c85912917ec06545a759fd144bbe89c326cc00054b592a883f51ec47e88ee89a7e74d07";
+
+fn expectVodozemacExpanded(secret_key: [secret_length]u8) !void {
+    const kp: KeyPair = .fromSecretKey(secret_key);
+    try testing.expectEqualSlices(u8, &hexToBytes(vodozemac_expanded_public_key), &kp.public_key);
+    const signature = kp.sign("message");
+    try testing.expectEqualSlices(u8, &hexToBytes(vodozemac_expanded_signature), &signature);
+    try verify(kp.public_key, "message", signature);
+}
+
+test "an expanded key from a pickle signs as vodozemac does, which clamps its scalar" {
+    // The scalar clamped, then with its three low bits set, then with
+    // bit 254 clear; the prefix the same in each.
+    try expectVodozemacExpanded(hexToBytes("78f2e5730cdea22f7c2f6e8fb926ff738464b20ec61a5b8a1c83f4facecdae706f29a2b768522d5cf0f367747f30ce39c74863278fae6c27e17ce9e30b6ccbd9"));
+    try expectVodozemacExpanded(hexToBytes("7ff2e5730cdea22f7c2f6e8fb926ff738464b20ec61a5b8a1c83f4facecdae706f29a2b768522d5cf0f367747f30ce39c74863278fae6c27e17ce9e30b6ccbd9"));
+    try expectVodozemacExpanded(hexToBytes("78f2e5730cdea22f7c2f6e8fb926ff738464b20ec61a5b8a1c83f4facecdae306f29a2b768522d5cf0f367747f30ce39c74863278fae6c27e17ce9e30b6ccbd9"));
+}
+
+test "an expanded key whose scalar has its top bit set signs as vodozemac does" {
+    try expectVodozemacExpanded(hexToBytes("78f2e5730cdea22f7c2f6e8fb926ff738464b20ec61a5b8a1c83f4facecdaef06f29a2b768522d5cf0f367747f30ce39c74863278fae6c27e17ce9e30b6ccbd9"));
 }
 
 test "signatures agree with std's Ed25519 for the same seed" {
