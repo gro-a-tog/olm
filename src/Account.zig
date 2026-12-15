@@ -1058,8 +1058,12 @@ test "a dehydrated device refuses a wrong key, a changed byte and a bad nonce, a
     try testing.expectError(error.AuthenticationFailed, rehydrate(&key, copy[0..n], &dehydrated.nonce));
     @memcpy(copy[0..n], dehydrated.ciphertext);
     try testing.expectError(error.InvalidNonce, rehydrate(&key, copy[0..n], dehydrated.nonce[0..15]));
+    // A character outside the alphabet, which no nonce makes valid, where a
+    // character cut from the end leaves valid base64 when the bits it frees
+    // happen to be zero.
     @memcpy(copy[0..n], dehydrated.ciphertext);
-    try testing.expectError(error.InvalidBase64, rehydrate(&key, copy[0 .. n - 1], &dehydrated.nonce));
+    copy[n / 2] = '*';
+    try testing.expectError(error.InvalidBase64, rehydrate(&key, copy[0..n], &dehydrated.nonce));
 
     var from_libolm = try unpickle("key", try account.pickle("key", &buffer));
     defer from_libolm.deinit();
