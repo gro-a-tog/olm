@@ -9,6 +9,8 @@
 //! declares libc's functions by hand. The build links them to libolm or to
 //! this library's C library, which export the same names.
 
+// zlinter-disable declaration_naming field_naming no_name_prefix no_c_outside_ffi - libolm's C declarations, under the names of its headers
+
 pub const OlmAccount = opaque {};
 pub const OlmSession = opaque {};
 pub const OlmUtility = opaque {};

@@ -26,7 +26,21 @@ The project follows Zig master, as zui does. `/home/wizard/projects/zig/zui/AGEN
 
 ## Name things the way std does
 
-Namespaces group (`olm.megolm.InboundSession`), and a prefix on a name is a defect. Functions are camelCase and verb-first, booleans read `isX` or `hasX`, values are snake_case and types TitleCase. The C names follow libolm's, since they are its ABI.
+Namespaces group (`olm.megolm.InboundSession`), and a prefix on a name is a defect. Functions are camelCase and verb-first, booleans read `isX`, `hasX` or `wasX`, namespaces and values are snake_case, types TitleCase, and a field is snake_case even when it holds a type. The C names follow libolm's, since they are its ABI.
+
+- Use std's interfaces where they fit: `std.Io` for randomness and time, a `format` method that takes `*std.Io.Writer`, `std.json` for JSON.
+- Pass context. olm has no global `io` and no mutable default.
+
+## Shaped as Zig, not as vodozemac
+
+The owner said on 2026-12-15 that olm is an idiomatic Zig library and need not take the shape of vodozemac's API. It does what vodozemac does, and its formats match vodozemac's byte for byte, but its types, names and calls follow std: fixed-size values the caller owns, results in the caller's buffers, an error set for each call, and a `Deterministic` form that takes its random bytes beside each call that draws them from `io`. A name of vodozemac's stays only where it is also the Zig name.
+
+## Interfaces and C
+
+Reach first for concrete types, typed callbacks and comptime generics. Ask the owner before either of these two, and say why nothing else works:
+
+- A runtime interface. The linter flags a `VTable` struct and a `vtable` field. An approved one carries the disable comment with its reason.
+- Raw C outside libolm's ABI. `@ptrCast`, `@alignCast`, `@constCast`, `anyopaque` and `[*c]T` belong in the four files `lint/README.md` names, under "Where olm meets C".
 
 ## Libraries
 
@@ -34,7 +48,9 @@ Libraries come from the owner's forge, `https://github.com/gro-a-tog`. Ask the o
 
 ## Proof
 
-A change is done when you have run it and seen it work: `zig build test`, the interoperation tests against vodozemac, libolm's own tests against our C library, and the benchmark. Evidence goes under `.verify/`, which git ignores. A finding a later reader needs goes under `.audit/probes/<lane>/` and is committed.
+A change is done when you have run it and seen it work: `zig build test`, `zig build lint`, the interoperation tests against vodozemac, libolm's own tests against our C library, and the benchmark. Evidence goes under `.verify/`, which git ignores. A finding a later reader needs goes under `.audit/probes/<lane>/` and is committed.
+
+`zig build lint` runs zlinter and ziglint with zui's rules over every Zig file, then the checks on the repository that no linter makes. The owner asked on 2026-12-15 that zui's linting and design rules carry over. `lint/README.md` explains each rule and each check, and why it is on.
 
 ## Commits
 

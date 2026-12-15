@@ -38,7 +38,7 @@ pub fn deinit(ratchet: *Ratchet) void {
 
 /// The four values in a row, the key material of a message.
 pub fn bytes(ratchet: *const Ratchet) *const [length]u8 {
-    return @ptrCast(&ratchet.data);
+    return std.mem.asBytes(&ratchet.data);
 }
 
 /// Sets R(to) to the hash of R(from), for each `to` from 3 down to

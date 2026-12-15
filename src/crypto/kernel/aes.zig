@@ -31,8 +31,11 @@ const has_aesni = builtin.cpu.arch == .x86_64 and builtin.zig_backend != .stage2
 /// in the SSE one.
 const has_avx = builtin.cpu.has(.x86, .avx);
 
+// zlinter-disable-next-line declaration_naming - a type that comptime chooses, which the rule takes for a value
 pub const Aes256 = if (has_aesni) aesni.Aes256 else std.crypto.core.aes.Aes256;
+// zlinter-disable-next-line declaration_naming - a type that comptime chooses, which the rule takes for a value
 pub const AesEncryptCtx = if (has_aesni) aesni.AesEncryptCtx else std.crypto.core.aes.AesEncryptCtx;
+// zlinter-disable-next-line declaration_naming - a type that comptime chooses, which the rule takes for a value
 pub const AesDecryptCtx = if (has_aesni) aesni.AesDecryptCtx else std.crypto.core.aes.AesDecryptCtx;
 
 const aesni = struct {
@@ -247,7 +250,7 @@ const aesni = struct {
 
     /// A context to perform encryption using the standard AES key schedule.
     pub fn AesEncryptCtx(comptime Aes: type) type {
-        comptime std.debug.assert(Aes == aesni.Aes256);
+        comptime std.lang.assert(Aes == aesni.Aes256);
         const rounds = Aes.rounds;
 
         return struct {
@@ -276,7 +279,7 @@ const aesni = struct {
 
     /// A context to perform decryption using the standard AES key schedule.
     pub fn AesDecryptCtx(comptime Aes: type) type {
-        comptime std.debug.assert(Aes == aesni.Aes256);
+        comptime std.lang.assert(Aes == aesni.Aes256);
         const rounds = Aes.rounds;
 
         return struct {
@@ -320,6 +323,7 @@ const aesni = struct {
     pub const Aes256 = struct {
         pub const key_bits: usize = 256;
         pub const rounds = ((key_bits - 64) / 32 + 8);
+        // zlinter-disable-next-line declaration_naming - std's block modes read `block`, as std/crypto/aes/aesni.zig names it
         pub const block = Block;
 
         /// Create a new context for encryption.

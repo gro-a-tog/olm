@@ -30,9 +30,11 @@ pub const Edwards25519 = extern struct {
     z: Fe,
     t: Fe,
 
+    // zlinter-disable-next-line declaration_naming - std's name, in std/crypto/25519/edwards25519.zig
     pub const identityElement: Edwards25519 = .{ .x = .zero, .y = .one, .z = .one, .t = .zero };
 
     /// The edwards25519 base point.
+    // zlinter-disable-next-line declaration_naming - std's name, in std/crypto/25519/edwards25519.zig
     pub const basePoint: Edwards25519 = .{
         .x = .fromBytes(StdEdwards25519.basePoint.x.toBytes()),
         .y = .fromBytes(StdEdwards25519.basePoint.y.toBytes()),
@@ -132,6 +134,7 @@ pub const Projective = struct {
     y: Fe,
     z: Fe,
 
+    // zlinter-disable-next-line declaration_naming - std's name, in std/crypto/25519/edwards25519.zig
     pub const identityElement: Projective = .{ .x = .zero, .y = .one, .z = .one };
 
     /// `2p`, by the doubling of Hisil, Wong, Carter and Dawson, which reads
@@ -198,6 +201,7 @@ pub const Precomputed = extern struct {
     y_minus_x: Fe,
     xy2d: Fe,
 
+    // zlinter-disable-next-line declaration_naming - std's name, in std/crypto/25519/edwards25519.zig
     pub const identityElement: Precomputed = .{ .y_plus_x = .one, .y_minus_x = .one, .xy2d = .zero };
 
     pub fn neg(p: Precomputed) Precomputed {
@@ -240,7 +244,8 @@ pub const Precomputed = extern struct {
     /// `points`: each point is read before its affine form is written,
     /// and no point after it is read again.
     fn fromPublicPoints(points: []const Projective, products: []Fe, out: []Precomputed) void {
-        std.debug.assert(points.len == out.len and points.len == products.len);
+        std.lang.assert(points.len == out.len);
+        std.lang.assert(points.len == products.len);
         var product = Fe.one;
         for (points, products) |p, *partial| {
             partial.* = product;
@@ -319,7 +324,7 @@ fn radix16(s: [32]u8) [64]i8 {
 /// rows, the sum is multiplied by 16, and the even digits are added: 64
 /// additions and 4 doublings.
 pub fn mulBase(s: [32]u8) Edwards25519 {
-    std.debug.assert(s[31] & 0x80 == 0);
+    std.lang.assert(s[31] & 0x80 == 0);
     var e = radix16(s);
     defer std.crypto.secureZero(i8, &e);
     var q = Edwards25519.identityElement;

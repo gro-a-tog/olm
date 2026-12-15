@@ -6,6 +6,8 @@
 //! `zig build interop-libolm` runs it. Tests are named for the side that
 //! writes and the side that reads.
 
+// zlinter-disable no_c_outside_ffi - calls libolm's C API, whose objects are memory the caller passes untyped
+
 const std = @import("std");
 const olm = @import("olm");
 const c = @import("libolm");
@@ -142,7 +144,7 @@ test "olm: our pre-key and normal messages decrypt in libolm, and libolm's in ou
 
     for (0..3) |round| {
         // Ours to libolm: pre-key messages until the first reply.
-        const text = try std.fmt.bufPrint(&plaintext, "from Zig, round {d}", .{round});
+        const text = try std.mem.print(&plaintext, "from Zig, round {d}", .{round});
         const sent = try ours.encryptDeterministic(text, seedOf(32, @intCast(10 + round)), &buffer);
         try testing.expectEqual(@as(olm.Session.MessageType, if (round == 0) .pre_key else .message), sent.message_type);
         const encoded = try encodeMessage(sent.bytes);
@@ -157,7 +159,7 @@ test "olm: our pre-key and normal messages decrypt in libolm, and libolm's in ou
         try testing.expectEqualStrings(text, try theirs.decrypt(@backingInt(sent.message_type), encoded, &out));
 
         // libolm to ours: normal messages.
-        const reply_text = try std.fmt.bufPrint(&plaintext, "from libolm, round {d}", .{round});
+        const reply_text = try std.mem.print(&plaintext, "from libolm, round {d}", .{round});
         const message_type, const reply = try theirs.encrypt(reply_text, seedOf(32, @intCast(20 + round)));
         defer gpa.free(reply);
         try testing.expectEqual(c.OLM_MESSAGE_TYPE_MESSAGE, message_type);
@@ -395,7 +397,7 @@ test "megolm: our messages decrypt in libolm at several indexes, from its sessio
     var messages: [6][]u8 = undefined;
     var buffer: [512]u8 = undefined;
     for (&messages, 0..) |*m, i| {
-        const text = try std.fmt.bufPrint(&buffer, "group message {d}", .{i});
+        const text = try std.mem.print(&buffer, "group message {d}", .{i});
         var raw: [512]u8 = undefined;
         m.* = try encodeMessage(try ours.encrypt(text, &raw));
     }
@@ -404,7 +406,7 @@ test "megolm: our messages decrypt in libolm at several indexes, from its sessio
     for ([_]u32{ 0, 4, 2, 5, 1 }) |i| {
         const plaintext, const index = try theirs.decrypt(messages[i], &out);
         try testing.expectEqual(i, index);
-        try testing.expectEqualStrings(try std.fmt.bufPrint(&buffer, "group message {d}", .{i}), plaintext);
+        try testing.expectEqualStrings(try std.mem.print(&buffer, "group message {d}", .{i}), plaintext);
     }
 
     // libolm exports at 3; we import and decrypt from there.

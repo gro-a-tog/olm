@@ -114,7 +114,7 @@ pub const HkdfSha256 = struct {
 
     /// Fills `out` with key material derived from `prk` and the context `ctx`.
     pub fn expand(out: []u8, ctx: []const u8, prk: [prk_length]u8) void {
-        std.debug.assert(out.len <= prk_length * 255);
+        std.lang.assert(out.len <= prk_length * 255);
         var keyed: HmacSha256 = .init(&prk);
         defer keyed.deinit();
         var block: [prk_length]u8 = undefined;

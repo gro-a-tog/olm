@@ -44,7 +44,7 @@ pub fn decodedLength(encoded_length: usize) usize {
 /// `src` may lie at the end of `dst`: a step writes only bytes whose
 /// source it has read, and reads no further than a step ahead.
 pub fn encode(dst: []u8, src: []const u8) void {
-    std.debug.assert(dst.len == encodedLength(src.len));
+    std.lang.assert(dst.len == encodedLength(src.len));
     var i: usize = 0;
     var o: usize = 0;
     while (i + lanes <= src.len) : ({
@@ -135,9 +135,9 @@ const Mode = enum { strict, lax };
 /// Decodes and returns a mask that is not zero when strict decoding
 /// fails.
 fn decodeAny(dst: []u8, src: []const u8, comptime mode: Mode) u8 {
-    std.debug.assert(src.len % 4 != 1);
+    std.lang.assert(src.len % 4 != 1);
     const len = decodedLength(src.len);
-    std.debug.assert(dst.len >= len);
+    std.lang.assert(dst.len >= len);
     var bad = splat(0);
     var i: usize = 0;
     var o: usize = 0;
@@ -293,8 +293,8 @@ test "every character, in every position: strict refuses what is outside the alp
         for (encoded[0..len]) |*c| c.* = alphabet[random.uintLessThan(usize, 64)];
         // Clear the stray bits of the last character.
         switch (len % 4) {
-            2 => encoded[len - 1] = alphabet[std.mem.indexOfScalar(u8, alphabet, encoded[len - 1]).? & 0x30],
-            3 => encoded[len - 1] = alphabet[std.mem.indexOfScalar(u8, alphabet, encoded[len - 1]).? & 0x3c],
+            2 => encoded[len - 1] = alphabet[std.mem.findScalar(u8, alphabet, encoded[len - 1]).? & 0x30],
+            3 => encoded[len - 1] = alphabet[std.mem.findScalar(u8, alphabet, encoded[len - 1]).? & 0x3c],
             else => {},
         }
         var out: [131]u8 = undefined;
@@ -306,7 +306,7 @@ test "every character, in every position: strict refuses what is outside the alp
             for (0..256) |char| {
                 var changed = encoded;
                 changed[position] = @intCast(char);
-                const in_alphabet = std.mem.indexOfScalar(u8, alphabet, @intCast(char)) != null;
+                const in_alphabet = std.mem.findScalar(u8, alphabet, @intCast(char)) != null;
                 const result = decode(out[0..n], changed[0..len]);
                 if (!in_alphabet) try testing.expectError(error.InvalidCharacter, result);
                 decodeLax(out[0..n], changed[0..len]);

@@ -217,11 +217,11 @@ pub const batch_key_alignment = portable.ed25519.batch_key_bytes.alignment;
 
 comptime {
     for ([_]type{ x86_64_v2_aes, x86_64_v3, x86_64_v3_sha }) |kernel| {
-        std.debug.assert(kernel.ed25519.PublicKey.decoded_length == decoded_key_length);
-        std.debug.assert(kernel.hmac.state_bytes.length == hmac_state_length);
-        std.debug.assert(kernel.hmac.state_bytes.alignment == hmac_state_alignment);
-        std.debug.assert(kernel.ed25519.batch_key_bytes.length == batch_key_length);
-        std.debug.assert(kernel.ed25519.batch_key_bytes.alignment == batch_key_alignment);
+        std.lang.assert(kernel.ed25519.PublicKey.decoded_length == decoded_key_length);
+        std.lang.assert(kernel.hmac.state_bytes.length == hmac_state_length);
+        std.lang.assert(kernel.hmac.state_bytes.alignment == hmac_state_alignment);
+        std.lang.assert(kernel.ed25519.batch_key_bytes.length == batch_key_length);
+        std.lang.assert(kernel.ed25519.batch_key_bytes.alignment == batch_key_alignment);
     }
 }
 
@@ -377,7 +377,7 @@ test "each build the processor can run agrees with the target's" {
     }
 }
 
-fn expectSameAsTarget(comptime kernel: type) !void {
+fn expectSameAsTarget(comptime Candidate: type) !void {
     const testing = std.testing;
     var prng: std.Random.DefaultPrng = .init(0xd15);
     const random = prng.random();
@@ -388,40 +388,40 @@ fn expectSameAsTarget(comptime kernel: type) !void {
         random.bytes(&expanded);
         std.crypto.ecc.Edwards25519.scalar.clamp(expanded[0..32]);
         const public_key = portable.ed25519.publicKey(expanded[0..32].*);
-        try testing.expectEqual(public_key, kernel.ed25519.publicKey(expanded[0..32].*));
+        try testing.expectEqual(public_key, Candidate.ed25519.publicKey(expanded[0..32].*));
         const signature = portable.ed25519.sign(&expanded, public_key, &secret);
-        try testing.expectEqual(signature, kernel.ed25519.sign(&expanded, public_key, &secret));
-        try kernel.ed25519.verify(public_key, &secret, signature);
+        try testing.expectEqual(signature, Candidate.ed25519.sign(&expanded, public_key, &secret));
+        try Candidate.ed25519.verify(public_key, &secret, signature);
         const other = portable.x25519.recoverPublicKey(secret);
-        try testing.expectEqual(other, kernel.x25519.recoverPublicKey(secret));
-        try testing.expectEqual(try portable.x25519.scalarmult(secret, other), try kernel.x25519.scalarmult(secret, other));
+        try testing.expectEqual(other, Candidate.x25519.recoverPublicKey(secret));
+        try testing.expectEqual(try portable.x25519.scalarmult(secret, other), try Candidate.x25519.scalarmult(secret, other));
 
         var raw: [100]u8 = undefined;
         random.bytes(&raw);
         var a: [portable.base64.encodedLength(100)]u8 = undefined;
         var b: [portable.base64.encodedLength(100)]u8 = undefined;
         portable.base64.encode(&a, &raw);
-        kernel.base64.encode(&b, &raw);
+        Candidate.base64.encode(&b, &raw);
         try testing.expectEqualSlices(u8, &a, &b);
 
-        try testing.expectEqual(portable.hmac.sha256(&raw), kernel.hmac.sha256(&raw));
+        try testing.expectEqual(portable.hmac.sha256(&raw), Candidate.hmac.sha256(&raw));
         var mac_a: [32]u8 = undefined;
         var mac_b: [32]u8 = undefined;
         portable.hmac.HmacSha256.create(&mac_a, &raw, &secret);
-        kernel.hmac.HmacSha256.create(&mac_b, &raw, &secret);
+        Candidate.hmac.HmacSha256.create(&mac_b, &raw, &secret);
         try testing.expectEqual(mac_a, mac_b);
         var okm_a: [80]u8 = undefined;
         var okm_b: [80]u8 = undefined;
         portable.hmac.HkdfSha256.derive(&okm_a, "", &secret, "OLM_KEYS");
-        kernel.hmac.HkdfSha256.derive(&okm_b, "", &secret, "OLM_KEYS");
+        Candidate.hmac.HkdfSha256.derive(&okm_b, "", &secret, "OLM_KEYS");
         try testing.expectEqual(okm_a, okm_b);
 
         var cipher_a: [portable.aes_cbc.paddedLength(100)]u8 = undefined;
         var cipher_b: [portable.aes_cbc.paddedLength(100)]u8 = undefined;
         portable.aes_cbc.aes256.encrypt(secret, &cipher_a, &raw, okm_a[0..16].*);
-        kernel.aes_cbc.aes256.encrypt(secret, &cipher_b, &raw, okm_a[0..16].*);
+        Candidate.aes_cbc.aes256.encrypt(secret, &cipher_b, &raw, okm_a[0..16].*);
         try testing.expectEqualSlices(u8, &cipher_a, &cipher_b);
-        const n = try kernel.aes_cbc.aes256.decrypt(secret, &cipher_b, &cipher_b, okm_a[0..16].*);
+        const n = try Candidate.aes_cbc.aes256.decrypt(secret, &cipher_b, &cipher_b, okm_a[0..16].*);
         try testing.expectEqualSlices(u8, &raw, cipher_b[0..n]);
     }
 }

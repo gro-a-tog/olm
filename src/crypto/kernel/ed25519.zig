@@ -149,7 +149,8 @@ const chunk_length = 64;
 /// refuses it. This one says which, and agrees with the strict check on
 /// every input.
 pub fn verifyBatchWithKey(key: *const BatchKey, msgs: []const []const u8, signatures: []const *const [64]u8, valid: []bool) void {
-    std.debug.assert(msgs.len == signatures.len and msgs.len == valid.len);
+    std.lang.assert(msgs.len == signatures.len);
+    std.lang.assert(msgs.len == valid.len);
     var start: usize = 0;
     while (start < msgs.len) : (start += chunk_length) {
         const end = @min(msgs.len, start + chunk_length);

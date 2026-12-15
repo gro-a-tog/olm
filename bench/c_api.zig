@@ -16,6 +16,8 @@
 //! `bench/olm.zig`, with every key, MAC and message in base64 as libolm's
 //! calls take and give them.
 
+// zlinter-disable no_c_outside_ffi - calls libolm's C API, whose objects are memory the caller passes untyped
+
 const std = @import("std");
 const Io = std.Io;
 const c = @import("libolm");

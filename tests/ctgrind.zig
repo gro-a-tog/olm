@@ -72,7 +72,7 @@ fn expect(ok: bool, comptime what: []const u8) void {
     if (!ok) std.process.fatal("{s} gave a different result from marked inputs", .{what});
 }
 
-fn checkKernel(comptime kernel: type, comptime name: []const u8, all: bool, out: *std.Io.Writer) !void {
+fn checkKernel(comptime Kernel: type, comptime name: []const u8, all: bool, out: *std.Io.Writer) !void {
     var prng: std.Random.DefaultPrng = .init(0xc7);
     const random = prng.random();
     const msg = "a message to sign";
@@ -81,14 +81,14 @@ fn checkKernel(comptime kernel: type, comptime name: []const u8, all: bool, out:
         var expanded: [64]u8 = undefined;
         random.bytes(&expanded);
         std.crypto.ecc.Edwards25519.scalar.clamp(expanded[0..32]);
-        const public_key = kernel.ed25519.publicKey(expanded[0..32].*);
-        const signature = kernel.ed25519.sign(&expanded, public_key, msg);
+        const public_key = Kernel.ed25519.publicKey(expanded[0..32].*);
+        const signature = Kernel.ed25519.sign(&expanded, public_key, msg);
         var marked_expanded = expanded;
         classify(&marked_expanded);
-        var marked_public_key = kernel.ed25519.publicKey(marked_expanded[0..32].*);
+        var marked_public_key = Kernel.ed25519.publicKey(marked_expanded[0..32].*);
         declassify(&marked_public_key);
         expect(std.mem.eql(u8, &public_key, &marked_public_key), "ed25519.publicKey");
-        var marked_signature = kernel.ed25519.sign(&marked_expanded, public_key, msg);
+        var marked_signature = Kernel.ed25519.sign(&marked_expanded, public_key, msg);
         declassify(&marked_signature);
         expect(std.mem.eql(u8, &signature, &marked_signature), "ed25519.sign");
 
@@ -98,29 +98,29 @@ fn checkKernel(comptime kernel: type, comptime name: []const u8, all: bool, out:
         random.bytes(&secret);
         var peer_secret: [32]u8 = undefined;
         random.bytes(&peer_secret);
-        const peer = kernel.x25519.recoverPublicKey(peer_secret);
-        const shared = try kernel.x25519.scalarmult(secret, peer);
+        const peer = Kernel.x25519.recoverPublicKey(peer_secret);
+        const shared = try Kernel.x25519.scalarmult(secret, peer);
         var marked_secret = secret;
         classify(&marked_secret);
-        var marked_x_public = kernel.x25519.recoverPublicKey(marked_secret);
+        var marked_x_public = Kernel.x25519.recoverPublicKey(marked_secret);
         declassify(&marked_x_public);
-        expect(std.mem.eql(u8, &kernel.x25519.recoverPublicKey(secret), &marked_x_public), "x25519.recoverPublicKey");
-        var marked_shared = try kernel.x25519.scalarmult(marked_secret, peer);
+        expect(std.mem.eql(u8, &Kernel.x25519.recoverPublicKey(secret), &marked_x_public), "x25519.recoverPublicKey");
+        var marked_shared = try Kernel.x25519.scalarmult(marked_secret, peer);
         declassify(&marked_shared);
         expect(std.mem.eql(u8, &shared, &marked_shared), "x25519.scalarmult");
         const small_order: [32]u8 = @splat(0);
-        expect(kernel.x25519.scalarmult(marked_secret, small_order) == error.IdentityElement, "x25519.scalarmult of a small order");
+        expect(Kernel.x25519.scalarmult(marked_secret, small_order) == error.IdentityElement, "x25519.scalarmult of a small order");
 
         // base64 of a secret, and back, strict and lax.
-        var encoded: [kernel.base64.encodedLength(expanded.len)]u8 = undefined;
-        kernel.base64.encode(&encoded, &expanded);
+        var encoded: [Kernel.base64.encodedLength(expanded.len)]u8 = undefined;
+        Kernel.base64.encode(&encoded, &expanded);
         var marked_encoded: [encoded.len]u8 = undefined;
-        kernel.base64.encode(&marked_encoded, &marked_expanded);
+        Kernel.base64.encode(&marked_encoded, &marked_expanded);
         var decoded: [expanded.len]u8 = undefined;
-        try kernel.base64.decode(&decoded, &marked_encoded);
+        try Kernel.base64.decode(&decoded, &marked_encoded);
         declassify(&decoded);
         expect(std.mem.eql(u8, &expanded, &decoded), "base64.decode");
-        kernel.base64.decodeLax(&decoded, &marked_encoded);
+        Kernel.base64.decodeLax(&decoded, &marked_encoded);
         declassify(&decoded);
         expect(std.mem.eql(u8, &expanded, &decoded), "base64.decodeLax");
         declassify(&marked_encoded);
@@ -128,26 +128,26 @@ fn checkKernel(comptime kernel: type, comptime name: []const u8, all: bool, out:
 
         // HMAC-SHA-256 and HKDF under a secret key.
         var mac: [32]u8 = undefined;
-        kernel.hmac.HmacSha256.create(&mac, msg, &secret);
+        Kernel.hmac.HmacSha256.create(&mac, msg, &secret);
         var marked_mac: [32]u8 = undefined;
-        kernel.hmac.HmacSha256.create(&marked_mac, msg, &marked_secret);
+        Kernel.hmac.HmacSha256.create(&marked_mac, msg, &marked_secret);
         declassify(&marked_mac);
         expect(std.mem.eql(u8, &mac, &marked_mac), "hmac.HmacSha256.create");
         var okm: [80]u8 = undefined;
-        kernel.hmac.HkdfSha256.derive(&okm, "", &secret, "OLM_KEYS");
+        Kernel.hmac.HkdfSha256.derive(&okm, "", &secret, "OLM_KEYS");
         var marked_okm: [80]u8 = undefined;
-        kernel.hmac.HkdfSha256.derive(&marked_okm, "", &marked_secret, "OLM_KEYS");
+        Kernel.hmac.HkdfSha256.derive(&marked_okm, "", &marked_secret, "OLM_KEYS");
 
         // AES-256-CBC under the derived key, of a secret plaintext.
-        if (kernel.aes_cbc.aes256.has_hardware_support or all) {
-            var ciphertext: [kernel.aes_cbc.paddedLength(expanded.len)]u8 = undefined;
-            kernel.aes_cbc.aes256.encrypt(okm[0..32].*, &ciphertext, &expanded, okm[64..80].*);
+        if (Kernel.aes_cbc.aes256.has_hardware_support or all) {
+            var ciphertext: [Kernel.aes_cbc.paddedLength(expanded.len)]u8 = undefined;
+            Kernel.aes_cbc.aes256.encrypt(okm[0..32].*, &ciphertext, &expanded, okm[64..80].*);
             var marked_ciphertext: [ciphertext.len]u8 = undefined;
-            kernel.aes_cbc.aes256.encrypt(marked_okm[0..32].*, &marked_ciphertext, &marked_expanded, marked_okm[64..80].*);
+            Kernel.aes_cbc.aes256.encrypt(marked_okm[0..32].*, &marked_ciphertext, &marked_expanded, marked_okm[64..80].*);
             declassify(&marked_ciphertext);
             expect(std.mem.eql(u8, &ciphertext, &marked_ciphertext), "aes_cbc.aes256.encrypt");
             var plaintext: [ciphertext.len]u8 = undefined;
-            var length = try kernel.aes_cbc.aes256.decrypt(marked_okm[0..32].*, &plaintext, &ciphertext, marked_okm[64..80].*);
+            var length = try Kernel.aes_cbc.aes256.decrypt(marked_okm[0..32].*, &plaintext, &ciphertext, marked_okm[64..80].*);
             declassify(&length);
             declassify(&plaintext);
             expect(std.mem.eql(u8, &expanded, plaintext[0..length]), "aes_cbc.aes256.decrypt");
@@ -155,7 +155,7 @@ fn checkKernel(comptime kernel: type, comptime name: []const u8, all: bool, out:
     }
     try out.print("checked {s}: ed25519, x25519, base64, hmac and hkdf{s}\n", .{
         name,
-        if (kernel.aes_cbc.aes256.has_hardware_support) ", aes-256-cbc with the processor's AES" else if (all) ", aes-256-cbc in software" else
+        if (Kernel.aes_cbc.aes256.has_hardware_support) ", aes-256-cbc with the processor's AES" else if (all) ", aes-256-cbc in software" else
             \\; not aes-256-cbc, which this build computes in software,
             \\  whose tables std reads at addresses that depend on the secret
         ,

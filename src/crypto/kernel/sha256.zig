@@ -20,7 +20,6 @@ const has_sha_ni = builtin.cpu.arch == .x86_64 and builtin.zig_backend != .stage
 pub const Sha256 = if (has_sha_ni) Sha256Ni else std.crypto.hash.sha2.Sha256;
 
 const Sha256Ni = struct {
-    const Self = @This();
     pub const block_length = 64;
     pub const digest_length = 32;
     pub const Options = struct {};
@@ -33,18 +32,18 @@ const Sha256Ni = struct {
 
     const iv: [8]u32 = .{ 0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19 };
 
-    pub fn init(options: Options) Self {
+    pub fn init(options: Options) Sha256Ni {
         _ = options;
         return .{ .s = iv };
     }
 
     pub fn hash(b: []const u8, out: *[digest_length]u8, options: Options) void {
-        var d = Self.init(options);
+        var d = Sha256Ni.init(options);
         d.update(b);
         d.final(out);
     }
 
-    pub fn update(d: *Self, b: []const u8) void {
+    pub fn update(d: *Sha256Ni, b: []const u8) void {
         var off: usize = 0;
 
         // Partial buffer exists from previous update. Copy into buffer then hash.
@@ -69,7 +68,7 @@ const Sha256Ni = struct {
         d.total_len += b.len;
     }
 
-    pub fn final(d: *Self, out: *[digest_length]u8) void {
+    pub fn final(d: *Sha256Ni, out: *[digest_length]u8) void {
         // The buffer here will never be completely full.
         @memset(d.buf[d.buf_len..], 0);
 
@@ -99,12 +98,13 @@ const Sha256Ni = struct {
         }
     }
 
-    pub fn finalResult(d: *Self) [digest_length]u8 {
+    pub fn finalResult(d: *Sha256Ni) [digest_length]u8 {
         var result: [digest_length]u8 = undefined;
         d.final(&result);
         return result;
     }
 
+    // zlinter-disable-next-line declaration_naming - the round constants, under the name std/crypto/sha2.zig gives them
     const W = [64]u32{
         0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
         0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3, 0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
@@ -116,7 +116,7 @@ const Sha256Ni = struct {
         0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2,
     };
 
-    fn round(d: *Self, b: *const [64]u8) void {
+    fn round(d: *Sha256Ni, b: *const [64]u8) void {
         var s: [64]u32 align(16) = undefined;
         for (0..16) |i| s[i] = std.mem.readInt(u32, b[4 * i ..][0..4], .big);
 
@@ -125,6 +125,7 @@ const Sha256Ni = struct {
         const V4u32 = @Vector(4, u32);
         var x: V4u32 = [_]u32{ d.s[5], d.s[4], d.s[1], d.s[0] };
         var y: V4u32 = [_]u32{ d.s[7], d.s[6], d.s[3], d.s[2] };
+        // zlinter-disable-next-line no_c_outside_ffi - views the schedule as vectors, as std/crypto/sha2.zig does; no C is involved
         const s_v: *[16]V4u32 = @ptrCast(&s);
 
         comptime var k: u8 = 0;
@@ -172,7 +173,7 @@ const Sha256Ni = struct {
     }
 
     /// FIPS 180-4, section 6.2.2, step by step, for compile time.
-    fn roundArithmetic(d: *Self, s: *[64]u32) void {
+    fn roundArithmetic(d: *Sha256Ni, s: *[64]u32) void {
         const rotr = std.math.rotr;
         for (16..64) |i| {
             const s0 = rotr(u32, s[i - 15], 7) ^ rotr(u32, s[i - 15], 18) ^ (s[i - 15] >> 3);
@@ -197,14 +198,14 @@ const Sha256Ni = struct {
 const testing = std.testing;
 
 test "SHA-256 gives std's digests, while compiling too" {
-    const std_sha = std.crypto.hash.sha2.Sha256;
+    const StdSha256 = std.crypto.hash.sha2.Sha256;
     var input: [200]u8 = undefined;
     for (&input, 0..) |*b, i| b.* = @truncate(i *% 31);
     for (0..input.len) |n| {
         var ours: [32]u8 = undefined;
         var theirs: [32]u8 = undefined;
         Sha256.hash(input[0..n], &ours, .{});
-        std_sha.hash(input[0..n], &theirs, .{});
+        StdSha256.hash(input[0..n], &theirs, .{});
         try testing.expectEqualSlices(u8, &theirs, &ours);
     }
     const at_compile_time = comptime blk: {
@@ -214,6 +215,6 @@ test "SHA-256 gives std's digests, while compiling too" {
         break :blk out;
     };
     var expected: [32]u8 = undefined;
-    std_sha.hash("abc", &expected, .{});
+    StdSha256.hash("abc", &expected, .{});
     try testing.expectEqualSlices(u8, &expected, &at_compile_time);
 }

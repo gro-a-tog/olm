@@ -18,6 +18,8 @@
 //! in one switch for each kind of call. `sas.h` and `pk.h` are here too:
 //! the short authentication string, and PK encryption and signing.
 
+// zlinter-disable function_naming no_name_prefix no_c_outside_ffi - libolm's C ABI, whose names are libolm's and whose objects are memory the caller passes untyped
+
 const std = @import("std");
 const x25519 = @import("crypto/x25519.zig");
 const olm = @import("root.zig");
@@ -544,7 +546,7 @@ const Description = struct {
 
     fn print(d: *Description, comptime fmt: []const u8, args: anytype) error{Full}!void {
         var piece_buffer: [32]u8 = undefined;
-        const piece = std.fmt.bufPrint(&piece_buffer, fmt, args) catch unreachable;
+        const piece = std.mem.print(&piece_buffer, fmt, args) catch unreachable;
         const remaining = d.out.len - d.used;
         // snprintf writes what fits before its terminating zero.
         if (remaining > 0) {

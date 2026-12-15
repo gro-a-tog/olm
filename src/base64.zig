@@ -40,7 +40,7 @@ pub fn decodedLength(encoded_length: usize) LengthError!usize {
 /// libolm's API places a raw message before encoding it in place.
 pub fn encode(dst: []u8, src: []const u8) []u8 {
     const len = encodedLength(src.len);
-    std.debug.assert(dst.len >= len);
+    std.lang.assert(dst.len >= len);
     dispatch.base64Encode(dst[0..len], src);
     return dst[0..len];
 }
@@ -54,7 +54,7 @@ pub const DecodeError = LengthError || error{
 /// the bytes.
 pub fn decode(dst: []u8, src: []const u8) DecodeError![]u8 {
     const len = try decodedLength(src.len);
-    std.debug.assert(dst.len >= len);
+    std.lang.assert(dst.len >= len);
     try dispatch.base64Decode(dst[0..len], src);
     return dst[0..len];
 }
@@ -65,7 +65,7 @@ pub fn decode(dst: []u8, src: []const u8) DecodeError![]u8 {
 /// character over is an error.
 pub fn decodeLax(dst: []u8, src: []const u8) LengthError![]u8 {
     const len = try decodedLength(src.len);
-    std.debug.assert(dst.len >= len);
+    std.lang.assert(dst.len >= len);
     dispatch.base64DecodeLax(dst[0..len], src);
     return dst[0..len];
 }
@@ -105,7 +105,7 @@ test "encode and decode round trip, in place both ways" {
 test "a decoder that accepts a character outside the alphabet fails this test" {
     var out: [8]u8 = undefined;
     for (0..256) |char| {
-        const in_alphabet = std.mem.indexOfScalar(u8, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", @intCast(char)) != null;
+        const in_alphabet = std.mem.findScalar(u8, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", @intCast(char)) != null;
         for (0..4) |position| {
             var encoded: [4]u8 = "QUFB".*;
             encoded[position] = @intCast(char);
