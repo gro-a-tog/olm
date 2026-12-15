@@ -21,6 +21,7 @@
 //! a key, since no one knows its discrete logarithm.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Sha512 = std.crypto.hash.sha2.Sha512;
 const StdEdwards25519 = std.crypto.ecc.Edwards25519;
 const scalar = StdEdwards25519.scalar;
@@ -28,14 +29,52 @@ const edwards = @import("edwards.zig");
 const Edwards25519 = edwards.Edwards25519;
 const Fe = @import("field.zig").Fe;
 
+/// How much of the stack `scrubStack` zeroes below the frames of `sign`
+/// and `publicKey`: more than twice what their work writes
+/// there in each release mode, under 3.1 KiB, and more than it writes in
+/// a debug build, about 145 KiB, whose frames hold every temporary. The
+/// probe in `.audit/probes/crypto-review/ed25519` measures it, and the
+/// last test in this file fails if a secret outlives the scrub.
+const scrub_length = if (builtin.mode == .debug) 256 * 1024 else 8 * 1024;
+
+/// Zeroes the `scrub_length` bytes of stack below its caller's frame,
+/// where the functions its caller called kept their locals, which nothing
+/// zeroed when they returned: std's `scalar.reduce64` and `scalar.mulAdd`
+/// leave the nonce there, which with the signature gives the secret
+/// scalar, and `edwards.mulBase` the multiples it selected by the digits
+/// of its scalar. std has nothing that does this; libsodium's
+/// `sodium_stackzero` does.
+noinline fn scrubStack() void {
+    var region: [scrub_length]u8 = undefined;
+    std.crypto.secureZero(u8, &region);
+}
+
 /// The public key of a clamped scalar, or of one reduced modulo the order.
-pub fn publicKey(secret_scalar: [32]u8) [32]u8 {
-    return edwards.mulBase(secret_scalar).toBytes();
+/// The scalar comes by pointer, as `sign`'s key does, so that no frame
+/// above the stack that `scrubStack` zeroes holds a copy of it, as a safe
+/// build's frame holds an array passed by value.
+pub fn publicKey(secret_scalar: *const [32]u8) [32]u8 {
+    defer scrubStack();
+    return publicKeyInner(secret_scalar);
+}
+
+/// `publicKey`'s work, in a frame of its own below `publicKey`'s, as
+/// std/debug.zig puts `captureCurrentStackTraceInner` below
+/// `captureCurrentStackTrace`, so that `scrubStack` reaches all of it.
+noinline fn publicKeyInner(secret_scalar: *const [32]u8) [32]u8 {
+    return edwards.mulBase(secret_scalar.*).toBytes();
 }
 
 /// Signs `msg` with the expanded `secret_key`, the clamped scalar then the
 /// prefix of each nonce, deterministically, as RFC 8032 and libolm do.
 pub fn sign(secret_key: *const [64]u8, public_key: [32]u8, msg: []const u8) [64]u8 {
+    defer scrubStack();
+    return signInner(secret_key, &public_key, msg);
+}
+
+/// `sign`'s work, in a frame of its own below `sign`'s, which
+/// `scrubStack` zeroes with what the calls below it left.
+noinline fn signInner(secret_key: *const [64]u8, public_key: *const [32]u8, msg: []const u8) [64]u8 {
     var h = Sha512.init(.{});
     h.update(secret_key[32..64]);
     h.update(msg);
@@ -49,7 +88,7 @@ pub fn sign(secret_key: *const [64]u8, public_key: [32]u8, msg: []const u8) [64]
 
     h = Sha512.init(.{});
     h.update(&r);
-    h.update(&public_key);
+    h.update(public_key);
     h.update(msg);
     var hram64: [64]u8 = undefined;
     h.final(&hram64);
@@ -273,7 +312,7 @@ test "signatures match std's, and verification agrees with std's verifyStrict" {
         var expanded: [64]u8 = undefined;
         Sha512.hash(&seed, &expanded, .{});
         scalar.clamp(expanded[0..32]);
-        const public_key = publicKey(expanded[0..32].*);
+        const public_key = publicKey(expanded[0..32]);
         try testing.expectEqualSlices(u8, &theirs.public_key.toBytes(), &public_key);
 
         var msg: [100]u8 = undefined;
@@ -378,7 +417,7 @@ test "a batch accepts and refuses each signature as verifyWithKey and std's veri
     var expanded: [64]u8 = undefined;
     Sha512.hash(&seed, &expanded, .{});
     scalar.clamp(expanded[0..32]);
-    const public_key = publicKey(expanded[0..32].*);
+    const public_key = publicKey(expanded[0..32]);
 
     // 150 messages, so that the batch spans three chunks, each signed, and
     // then spoiled in one way or another at random.
@@ -532,7 +571,7 @@ test "signing and making a public key leave no copy of a secret on the stack" {
     var nonce_state: [64]u8 = undefined;
     for (0..8) |i| std.mem.writeInt(u64, nonce_state[8 * i ..][0..8], std.mem.readInt(u64, nonce64[8 * i ..][0..8], .big), .native);
     const nonce = scalar.reduce64(nonce64);
-    const public_key = publicKey(expanded[0..32].*);
+    const public_key = publicKey(expanded[0..32]);
 
     const sp = stackPointer();
     for (stackBelow(sp)) |*byte| byte.* = 0;
@@ -542,7 +581,7 @@ test "signing and making a public key leave no copy of a secret on the stack" {
     try expectNoCopy(stack, &.{ expanded[0..32], expanded[32..64], &nonce64, &nonce_state, &nonce });
 
     for (stackBelow(sp)) |*byte| byte.* = 0;
-    const again = publicKey(expanded[0..32].*);
+    const again = publicKey(expanded[0..32]);
     for (stack, stackBelow(sp)) |*to, from| to.* = from;
     std.mem.doNotOptimizeAway(&again);
     try expectNoCopy(stack, &.{expanded[0..32]});

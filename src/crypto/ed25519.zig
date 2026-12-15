@@ -39,7 +39,7 @@ pub const KeyPair = struct {
         kp.seed = seed;
         Sha512.hash(&seed, &kp.secret_key, .{});
         Curve.scalar.clamp(kp.secret_key[0..32]);
-        kp.public_key = publicKey(kp.secret_key[0..32].*);
+        kp.public_key = publicKey(kp.secret_key[0..32]);
         return kp;
     }
 
@@ -55,7 +55,7 @@ pub const KeyPair = struct {
     pub fn fromSecretKey(secret_key: [secret_length]u8) KeyPair {
         var kp: KeyPair = .{ .public_key = undefined, .secret_key = secret_key, .seed = null };
         Curve.scalar.clamp(kp.secret_key[0..32]);
-        kp.public_key = publicKey(kp.secret_key[0..32].*);
+        kp.public_key = publicKey(kp.secret_key[0..32]);
         return kp;
     }
 
@@ -78,7 +78,7 @@ pub const KeyPair = struct {
 };
 
 /// The public key of a clamped scalar.
-fn publicKey(scalar: [32]u8) [public_length]u8 {
+fn publicKey(scalar: *const [32]u8) [public_length]u8 {
     return dispatch.ed25519PublicKey(scalar);
 }
 

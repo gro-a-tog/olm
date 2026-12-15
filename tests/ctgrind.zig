@@ -81,11 +81,11 @@ fn checkKernel(comptime Kernel: type, comptime name: []const u8, all: bool, out:
         var expanded: [64]u8 = undefined;
         random.bytes(&expanded);
         std.crypto.ecc.Edwards25519.scalar.clamp(expanded[0..32]);
-        const public_key = Kernel.ed25519.publicKey(expanded[0..32].*);
+        const public_key = Kernel.ed25519.publicKey(expanded[0..32]);
         const signature = Kernel.ed25519.sign(&expanded, public_key, msg);
         var marked_expanded = expanded;
         classify(&marked_expanded);
-        var marked_public_key = Kernel.ed25519.publicKey(marked_expanded[0..32].*);
+        var marked_public_key = Kernel.ed25519.publicKey(marked_expanded[0..32]);
         declassify(&marked_public_key);
         expect(std.mem.eql(u8, &public_key, &marked_public_key), "ed25519.publicKey");
         var marked_signature = Kernel.ed25519.sign(&marked_expanded, public_key, msg);
