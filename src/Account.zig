@@ -16,6 +16,7 @@ const ed25519 = @import("crypto/ed25519.zig");
 const base64 = @import("base64.zig");
 const pickling = @import("pickle.zig");
 const json = @import("pickle/json.zig");
+const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 
 const Account = @This();
 
@@ -602,6 +603,156 @@ fn fallbackKeyFromJson(key: *const FallbackKeyJson) error{KeyIdOutOfRange}!OneTi
     };
 }
 
+// Dehydrated devices, MSC3814.
+
+/// The length of the key a dehydrated device is sealed under.
+pub const dehydration_key_length = ChaCha20Poly1305.key_length;
+/// The length of a dehydrated device's nonce, before base64.
+pub const dehydration_nonce_length = ChaCha20Poly1305.nonce_length;
+/// The version of the device's pickle, vodozemac's.
+const dehydrated_pickle_version = 1;
+
+/// The account's pickle as a dehydrated device holds it, in
+/// matrix-pickle's binary form, which is libolm's: the version, the
+/// Curve25519 secret, the Ed25519 seed, the count of one-time keys and
+/// their secrets, and a flag and the secret of the current fallback key.
+fn rawDehydratedLength(account: *const Account) usize {
+    return 4 + x25519.secret_length + ed25519.seed_length + 4 +
+        @as(usize, account.one_time_key_count) * x25519.secret_length +
+        1 + @as(usize, if (account.fallback_key_count >= 1) x25519.secret_length else 0);
+}
+
+/// The length of `dehydrate`'s ciphertext in base64.
+pub fn dehydratedLength(account: *const Account) usize {
+    return base64.encodedLength(account.rawDehydratedLength() + ChaCha20Poly1305.tag_length);
+}
+
+/// A dehydrated device, as the server stores it: both parts in base64.
+pub const Dehydrated = struct {
+    /// In the caller's buffer.
+    ciphertext: []u8,
+    nonce: [base64.encodedLength(dehydration_nonce_length)]u8,
+};
+
+pub const DehydrateError = error{
+    NoSpaceLeft,
+    /// The account's Ed25519 key came from a libolm pickle, which keeps no
+    /// seed, and a dehydrated device holds the seed, so vodozemac refuses
+    /// such an account too.
+    MissingSeed,
+};
+
+/// Writes the account as a dehydrated device, as vodozemac's
+/// `Account::to_dehydrated_device` does: its identity keys, the secrets
+/// of its one-time keys in the order of their IDs, and its current
+/// fallback key, sealed with ChaCha20-Poly1305 under `key` and a random
+/// nonce from `io`. The device holds no sessions.
+pub fn dehydrate(account: *const Account, io: std.Io, key: *const [dehydration_key_length]u8, out: []u8) DehydrateError!Dehydrated {
+    var nonce: [dehydration_nonce_length]u8 = undefined;
+    io.random(&nonce);
+    return account.dehydrateDeterministic(key, nonce, out);
+}
+
+/// `dehydrate` under the nonce given.
+pub fn dehydrateDeterministic(
+    account: *const Account,
+    key: *const [dehydration_key_length]u8,
+    nonce: [dehydration_nonce_length]u8,
+    out: []u8,
+) DehydrateError!Dehydrated {
+    const seed = if (account.ed25519_key.seed) |*seed| seed else return error.MissingSeed;
+    const raw_length = account.rawDehydratedLength();
+    const sealed_length = raw_length + ChaCha20Poly1305.tag_length;
+    const encoded_length = base64.encodedLength(sealed_length);
+    if (out.len < encoded_length) return error.NoSpaceLeft;
+    // The pickle is written at the end of `out`, sealed in place and
+    // encoded in place, as libolm's pickles are.
+    const sealed = out[encoded_length - sealed_length ..][0..sealed_length];
+    const raw = sealed[0..raw_length];
+    var w: pickling.Writer = .fixed(raw);
+    w.writeU32(dehydrated_pickle_version);
+    w.writeBytes(&account.curve25519_key.secret_key);
+    w.writeBytes(seed);
+    const keys = account.one_time_keys[0..account.one_time_key_count];
+    w.writeU32(@intCast(keys.len));
+    // vodozemac writes its keys from a map ordered by ID; ours are newest
+    // first.
+    var order: [max_one_time_keys]u8 = undefined;
+    for (order[0..keys.len], 0..) |*i, j| i.* = @intCast(j);
+    std.mem.sort(u8, order[0..keys.len], keys, lessById);
+    for (order[0..keys.len]) |i| w.writeBytes(&keys[i].key_pair.secret_key);
+    w.writeBool(account.fallback_key_count >= 1);
+    if (account.fallback_key_count >= 1) w.writeBytes(&account.fallback_key.key_pair.secret_key);
+    ChaCha20Poly1305.encrypt(raw, sealed[raw_length..][0..ChaCha20Poly1305.tag_length], raw, "", nonce, key.*);
+    var dehydrated: Dehydrated = .{ .ciphertext = base64.encode(out, sealed), .nonce = undefined };
+    _ = base64.encode(&dehydrated.nonce, &nonce);
+    return dehydrated;
+}
+
+fn lessById(keys: []const OneTimeKey, a: u8, b: u8) bool {
+    return keys[a].id < keys[b].id;
+}
+
+pub const RehydrateError = pickling.Error || error{
+    /// The ciphertext is not base64.
+    InvalidBase64,
+    /// The nonce is not twelve bytes in base64.
+    InvalidNonce,
+    /// The key is wrong, or the device was changed.
+    AuthenticationFailed,
+};
+
+/// Reads a dehydrated device, as vodozemac's
+/// `Account::from_dehydrated_device` does, decrypting `ciphertext` in
+/// place. Both parts may come with base64's padding or without. The
+/// one-time keys take the IDs from 0 in the order the device lists them,
+/// and are marked published, since the server holds them; the fallback
+/// key takes the ID 0, published too. Of more than `max_one_time_keys`
+/// keys, the account keeps the last. As in vodozemac, bytes after the
+/// pickle are ignored.
+pub fn rehydrate(key: *const [dehydration_key_length]u8, ciphertext: []u8, nonce: []const u8) RehydrateError!Account {
+    const unpadded_nonce = base64.trimPadding(nonce) catch return error.InvalidNonce;
+    var nonce_bytes: [dehydration_nonce_length]u8 = undefined;
+    if ((base64.decodedLength(unpadded_nonce.len) catch return error.InvalidNonce) != nonce_bytes.len)
+        return error.InvalidNonce;
+    _ = base64.decode(&nonce_bytes, unpadded_nonce) catch return error.InvalidNonce;
+
+    const unpadded = (base64.trimPadding(ciphertext) catch return error.InvalidBase64).len;
+    const sealed = base64.decode(ciphertext, ciphertext[0..unpadded]) catch return error.InvalidBase64;
+    if (sealed.len < ChaCha20Poly1305.tag_length) return error.AuthenticationFailed;
+    const raw = sealed[0 .. sealed.len - ChaCha20Poly1305.tag_length];
+    const tag = sealed[raw.len..][0..ChaCha20Poly1305.tag_length].*;
+    ChaCha20Poly1305.decrypt(raw, raw, tag, "", nonce_bytes, key.*) catch return error.AuthenticationFailed;
+    defer std.crypto.secureZero(u8, raw);
+
+    var r: pickling.Reader = .fixed(raw);
+    if (try r.readU32() != dehydrated_pickle_version) return error.UnknownPickleVersion;
+    var account: Account = .empty;
+    errdefer account.deinit();
+    account.curve25519_key = x25519.generateDeterministic(try r.readArray(x25519.secret_length));
+    account.ed25519_key = .generateDeterministic(try r.readArray(ed25519.seed_length));
+    const count = try r.readU32();
+    // matrix-pickle refuses a list longer than this.
+    if (count > std.math.maxInt(u16)) return error.CorruptedPickle;
+    for (0..count) |id| {
+        account.insertOneTimeKey(.{
+            .id = @intCast(id),
+            .is_published = true,
+            .key_pair = x25519.generateDeterministic(try r.readArray(x25519.secret_length)),
+        });
+    }
+    account.next_one_time_key_id = count -% 1;
+    if (try r.readBool()) {
+        account.fallback_key = .{
+            .id = 0,
+            .is_published = true,
+            .key_pair = x25519.generateDeterministic(try r.readArray(x25519.secret_length)),
+        };
+        account.fallback_key_count = 1;
+    }
+    return account;
+}
+
 // JSON helpers.
 
 fn writeBase64(w: *std.Io.Writer, bytes: []const u8) void {
@@ -737,11 +888,12 @@ test "signatures match the Matrix specification's test vectors" {
     }
 }
 
-test "an account pickles in vodozemac's format as vodozemac does, byte for byte, and reads its pickles" {
+/// The account of `vodozemac.account`: five one-time keys, three of them
+/// published, and two fallback keys.
+fn vodozemacTestAccount() Account {
     var seed: [seed_length]u8 = undefined;
     for (&seed, 0..) |*byte, i| byte.* = @truncate(i * 5 + 1);
     var account: Account = .generateDeterministic(seed);
-    defer account.deinit();
     var key_seeds: [5][key_seed_length]u8 = undefined;
     for (&key_seeds, 0..) |*key_seed, i| key_seed.* = @splat(@intCast(i + 40));
     account.generateOneTimeKeysDeterministic(key_seeds[0..3]);
@@ -750,6 +902,12 @@ test "an account pickles in vodozemac's format as vodozemac does, byte for byte,
     _ = account.markKeysAsPublished();
     account.generateFallbackKeyDeterministic(@splat(91));
     account.generateOneTimeKeysDeterministic(key_seeds[3..5]);
+    return account;
+}
+
+test "an account pickles in vodozemac's format as vodozemac does, byte for byte, and reads its pickles" {
+    var account = vodozemacTestAccount();
+    defer account.deinit();
 
     var buffer: [8192]u8 = undefined;
     var copy: [8192]u8 = undefined;
@@ -844,4 +1002,66 @@ test "an account's pickle in vodozemac's format refuses IDs past 32 bits, and ke
     try testing.expectEqual(149, many.one_time_keys[0].id);
     try testing.expectEqual(50, many.one_time_keys[max_one_time_keys - 1].id);
     try testing.expectEqual(149, many.next_one_time_key_id);
+}
+
+test "an account dehydrates as vodozemac dehydrates it, byte for byte, and rehydrates what vodozemac wrote" {
+    var account = vodozemacTestAccount();
+    defer account.deinit();
+    var nonce: [dehydration_nonce_length]u8 = undefined;
+    _ = try base64.decode(&nonce, vodozemac.dehydrated_nonce);
+    var buffer: [8192]u8 = undefined;
+    try testing.expectEqual(vodozemac.dehydrated_ciphertext.len, account.dehydratedLength());
+    const dehydrated = try account.dehydrateDeterministic(&vodozemac.key, nonce, &buffer);
+    try testing.expectEqualStrings(vodozemac.dehydrated_ciphertext, dehydrated.ciphertext);
+    try testing.expectEqualStrings(vodozemac.dehydrated_nonce, &dehydrated.nonce);
+
+    var copy: [8192]u8 = undefined;
+    @memcpy(copy[0..vodozemac.dehydrated_ciphertext.len], vodozemac.dehydrated_ciphertext);
+    var rehydrated = try rehydrate(&vodozemac.key, copy[0..vodozemac.dehydrated_ciphertext.len], vodozemac.dehydrated_nonce);
+    defer rehydrated.deinit();
+    try testing.expectEqual(account.identityKeys(), rehydrated.identityKeys());
+    try testing.expectEqualStrings(vodozemac.rehydrated, try rehydrated.pickleJson(&vodozemac.key, &buffer));
+    // vodozemac's IDs went 0 to 4, so the next key is 5.
+    rehydrated.generateOneTimeKeysDeterministic(&.{@splat(7)});
+    try testing.expectEqual(5, rehydrated.one_time_keys[0].id);
+}
+
+test "a dehydrated device refuses a wrong key, a changed byte and a bad nonce, and an account with no seed makes none" {
+    var account = vodozemacTestAccount();
+    defer account.deinit();
+    const key: [dehydration_key_length]u8 = @splat(5);
+    var buffer: [8192]u8 = undefined;
+    var copy: [8192]u8 = undefined;
+    try testing.expectError(error.NoSpaceLeft, account.dehydrate(testing.io, &key, buffer[0 .. account.dehydratedLength() - 1]));
+    const dehydrated = try account.dehydrate(testing.io, &key, &buffer);
+    const n = dehydrated.ciphertext.len;
+
+    @memcpy(copy[0..n], dehydrated.ciphertext);
+    var restored = try rehydrate(&key, copy[0..n], &dehydrated.nonce);
+    try testing.expectEqual(account.identityKeys(), restored.identityKeys());
+    restored.deinit();
+    // Padded base64, as some writers pad it, reads the same.
+    @memcpy(copy[0..n], dehydrated.ciphertext);
+    const padded = std.mem.alignForward(usize, n, 4);
+    @memset(copy[n..padded], '=');
+    var nonce_padded: [dehydrated.nonce.len + 4]u8 = undefined;
+    @memcpy(nonce_padded[0..dehydrated.nonce.len], &dehydrated.nonce);
+    const nonce_padded_length = std.mem.alignForward(usize, dehydrated.nonce.len, 4);
+    @memset(nonce_padded[dehydrated.nonce.len..nonce_padded_length], '=');
+    restored = try rehydrate(&key, copy[0..padded], nonce_padded[0..nonce_padded_length]);
+    restored.deinit();
+
+    @memcpy(copy[0..n], dehydrated.ciphertext);
+    try testing.expectError(error.AuthenticationFailed, rehydrate(&@as([dehydration_key_length]u8, @splat(6)), copy[0..n], &dehydrated.nonce));
+    @memcpy(copy[0..n], dehydrated.ciphertext);
+    copy[n / 2] = if (copy[n / 2] == 'A') 'B' else 'A';
+    try testing.expectError(error.AuthenticationFailed, rehydrate(&key, copy[0..n], &dehydrated.nonce));
+    @memcpy(copy[0..n], dehydrated.ciphertext);
+    try testing.expectError(error.InvalidNonce, rehydrate(&key, copy[0..n], dehydrated.nonce[0..15]));
+    @memcpy(copy[0..n], dehydrated.ciphertext);
+    try testing.expectError(error.InvalidBase64, rehydrate(&key, copy[0 .. n - 1], &dehydrated.nonce));
+
+    var from_libolm = try unpickle("key", try account.pickle("key", &buffer));
+    defer from_libolm.deinit();
+    try testing.expectError(error.MissingSeed, from_libolm.dehydrate(testing.io, &key, &copy));
 }

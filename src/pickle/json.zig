@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const pickling = @import("../pickle.zig");
+const base64 = @import("../base64.zig");
 const message = @import("../message.zig");
 const ed25519 = @import("../crypto/ed25519.zig");
 
@@ -63,7 +64,7 @@ pub fn pickle(value: anytype, key: *const [key_length]u8, out: []u8) error{NoSpa
 pub fn unpickle(comptime T: type, key: *const [key_length]u8, pickled: []u8) UnpickleError!T {
     // vodozemac decodes base64 with or without its padding, and writes it
     // without.
-    const unpadded = pickled[0..std.mem.trimEnd(u8, pickled, "=").len];
+    const unpadded = pickled[0..(base64.trimPadding(pickled) catch return error.InvalidBase64).len];
     const raw = try pickling.open(key, unpadded, .strict);
     defer std.crypto.secureZero(u8, raw);
     return parse(T, raw);
