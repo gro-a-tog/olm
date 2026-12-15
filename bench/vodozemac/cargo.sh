@@ -27,10 +27,18 @@ interop)
     ;;
 bench)
     # Two programs: bench without vodozemac's version 2, as matrix-rust-sdk
-    # builds it, and bench-v2 with it, for the measures of version 2.
+    # builds it, and bench-v2 with it, for the measures of version 2. Each
+    # is built twice: for the native processor, as .cargo/config.toml sets,
+    # and for a generic x86-64 into target/generic, since the native build
+    # stalls in SHA-256 on some processors, which makes its times unfair to
+    # it (.audit/probes/bench-vodozemac-parts/README.md). RUSTFLAGS takes
+    # the place of the file's flags; --config would add to them.
     cd "$(dirname "$0")"
     cargo build --quiet --release --locked --bin bench
-    exec cargo build --quiet --release --locked --features session-v2 --bin bench-v2
+    cargo build --quiet --release --locked --features session-v2 --bin bench-v2
+    export RUSTFLAGS="-C target-cpu=x86-64"
+    cargo build --quiet --release --locked --target-dir target/generic --bin bench
+    exec cargo build --quiet --release --locked --target-dir target/generic --features session-v2 --bin bench-v2
     ;;
 *)
     echo "usage: cargo.sh interop <libolm.a> <libinterop_vodozemac.a> | cargo.sh bench" >&2

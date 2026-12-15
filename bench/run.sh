@@ -13,7 +13,10 @@
 #
 # BENCH_FLAGS passes options to the build of this library's programs and
 # libolm's, such as `-Dcpu=baseline` for the build a distribution ships;
-# vodozemac keeps the native processor that bench/vodozemac/.cargo sets.
+# vodozemac keeps the native processor that bench/vodozemac/.cargo sets,
+# and runs a second time as vodozemac-generic, built for a generic x86-64,
+# since its native build stalls in SHA-256 on some processors; the table
+# compares our time with the faster of the two.
 # It builds every program first, so the rounds time the source as it is.
 # Each run of a measure is a pair under `perf stat`: one that only builds
 # what the operations need, and one that also runs them, so the difference
@@ -60,7 +63,7 @@ if [ $# -gt 0 ]; then
 else
     measures=$all
 fi
-programs="olm:zig-out/bin/bench-olm olm-c:zig-out/bin/bench-olm-c libolm:zig-out/bin/bench-libolm vodozemac:bench/vodozemac/target/release/bench"
+programs="olm:zig-out/bin/bench-olm olm-c:zig-out/bin/bench-olm-c libolm:zig-out/bin/bench-libolm vodozemac:bench/vodozemac/target/release/bench vodozemac-generic:bench/vodozemac/target/generic/release/bench"
 
 flags=${BENCH_FLAGS:-}
 # shellcheck disable=SC2086 # the flags are words
@@ -72,7 +75,7 @@ mkdir -p "$out"
     echo "olm $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- src bench build.zig || echo ' with changes')"
     echo "zig $(zig version)"
     echo "libolm 3.2.16, built by zig c++ -O3"
-    echo "vodozemac 0.12.0, $(rustc --version)"
+    echo "vodozemac 0.12.0, $(rustc --version), native and generic x86-64"
     echo "cpu $(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1), $(nproc) threads"
     echo "runs $runs"
     echo "build flags: ${flags:-none, so the native processor}"
@@ -99,7 +102,7 @@ while [ "$round" -le "$runs" ]; do
             name=${program%%:*}
             path=${program#*:}
             case $name:$measure in
-            vodozemac:*-v2) path=$path-v2 ;;
+            vodozemac*:*-v2) path=$path-v2 ;;
             esac
             perf stat -x, -e instructions:u -o "$out/perf.txt" -- "$path" "$measure" "$count" 0 > "$out/setup.txt"
             # The program lacks the measure.
