@@ -1,11 +1,7 @@
-//! Olm and Megolm between vodozemac and this library's C API, each way:
-//! messages, keys and pickles that one writes, the other reads. Where a
-//! pickle hands vodozemac the same state as ours, both must then write the
-//! same bytes.
-//!
-//! `zig build interop-vodozemac` builds it against this library's static
-//! library and runs it. It prints each check as it passes and panics on
-//! the first that fails.
+//! Olm and Megolm between vodozemac and this library's C API, libolm's,
+//! each way: messages, keys and pickles that one writes, the other reads.
+//! Where a pickle hands vodozemac the same state as ours, both must then
+//! write the same bytes.
 
 use std::ffi::{CStr, c_char, c_void};
 
@@ -16,6 +12,8 @@ use vodozemac::olm::{Account, OlmMessage, Session, SessionConfig};
 use vodozemac::pk_encryption::{Message as PkMessage, PkDecryption, PkEncryption};
 use vodozemac::sas::{Mac, Sas};
 use vodozemac::{Curve25519PublicKey, Curve25519SecretKey, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, base64_decode, base64_encode};
+
+use crate::Check;
 
 unsafe extern "C" {
     fn olm_error() -> usize;
@@ -740,21 +738,14 @@ fn signing_both_ways() {
     }
 }
 
-fn main() {
-    let checks: [(&str, fn()); 9] = [
-        ("olm: our pre-key and normal messages decrypt in vodozemac, and its replies in ours", olm_ours_to_vodozemac),
-        ("olm: vodozemac's pre-key messages start a session in ours, out of order, and the replies cross", olm_vodozemac_to_ours),
-        ("megolm: our messages decrypt in vodozemac at several indexes, and its export imports in ours", megolm_ours_to_vodozemac),
-        ("megolm: vodozemac's messages decrypt in ours at several indexes, and our export imports in vodozemac", megolm_vodozemac_to_ours),
-        ("pickles: accounts both ways, and our Olm and group sessions into vodozemac, which go on", pickles_both_ways),
-        ("same bytes: from the same state, ours and vodozemac sign, encrypt and share keys identically", same_state_same_bytes),
-        ("sas: ours and vodozemac's Sas agree the bytes, and both forms of MAC, which each accepts", sas_both_ways),
-        ("pk: messages of each decrypt in the other, and pickles cross both ways, byte for byte", pk_both_ways),
-        ("pk signing: from one seed, ours and vodozemac make one key and one signature, which each checks", signing_both_ways),
-    ];
-    for (name, check) in checks {
-        check();
-        println!("ok   {name}");
-    }
-    println!("{} checks passed against vodozemac {}", checks.len(), vodozemac::VERSION);
-}
+pub const CHECKS: &[Check] = &[
+    ("olm: our pre-key and normal messages decrypt in vodozemac, and its replies in ours", olm_ours_to_vodozemac),
+    ("olm: vodozemac's pre-key messages start a session in ours, out of order, and the replies cross", olm_vodozemac_to_ours),
+    ("megolm: our messages decrypt in vodozemac at several indexes, and its export imports in ours", megolm_ours_to_vodozemac),
+    ("megolm: vodozemac's messages decrypt in ours at several indexes, and our export imports in vodozemac", megolm_vodozemac_to_ours),
+    ("pickles: accounts both ways, and our Olm and group sessions into vodozemac, which go on", pickles_both_ways),
+    ("same bytes: from the same state, ours and vodozemac sign, encrypt and share keys identically", same_state_same_bytes),
+    ("sas: ours and vodozemac's Sas agree the bytes, and both forms of MAC, which each accepts", sas_both_ways),
+    ("pk: messages of each decrypt in the other, and pickles cross both ways, byte for byte", pk_both_ways),
+    ("pk signing: from one seed, ours and vodozemac make one key and one signature, which each checks", signing_both_ways),
+];
