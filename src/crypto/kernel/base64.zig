@@ -5,8 +5,12 @@
 //! one character at a time with masks, about 60 instructions a byte, and
 //! its decoder stops at the first character outside the alphabet. This
 //! one maps a vector of characters at a time with the same comparisons
-//! and selections: as wide as `std.simd.suggestVectorLength` says the
-//! processor's vectors are, 16 bytes on baseline x86-64 and 32 with AVX2.
+//! and selections: as wide as `std.simd.suggestVectorLengthForCpu` says
+//! the vectors of the processor this build of the kernel is for are, 16
+//! bytes on baseline x86-64 and 32 with AVX2. It asks for the kernel's own
+//! processor, since `std.simd.suggestVectorLength` asks for the root
+//! module's, which a library built for the baseline processor sets for
+//! every build of the kernel in it.
 //! It reads and writes every byte whatever the input, and gathers what is
 //! wrong with the input into a mask that it tests once, at the end. A tail
 //! shorter than a vector goes through the same code from a copy padded
@@ -15,9 +19,10 @@
 //! The callers in `src/base64.zig` check the lengths first.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Characters a step reads or writes.
-const lanes = @max(16, std.simd.suggestVectorLength(u8) orelse 16);
+const lanes = @max(16, std.simd.suggestVectorLengthForCpu(u8, builtin.cpu) orelse 16);
 /// Bytes a step writes or reads.
 const block = lanes / 4 * 3;
 const groups = lanes / 4;
