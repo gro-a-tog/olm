@@ -233,10 +233,14 @@ pub fn createInbound(
     return createInboundWithVersion(account, their_identity_key, pre_key_message, .v1);
 }
 
-/// `createInbound` for a session of `version`. A message of another
-/// version makes a session that cannot decrypt it: `decrypt` fails with
-/// `error.BadMessageVersion`, so a caller that removes the one-time key only
-/// once the message decrypts keeps the key.
+/// `createInbound` for a session of `version`. A pre-key message of the
+/// other version fails in one of two ways. If the message inside it is too
+/// short to hold a ratchet key once `version`'s MAC is cut from its end, as
+/// a short message of version 1 read as version 2 is, this returns
+/// `error.BadMessageFormat`. Otherwise it makes a session that cannot
+/// decrypt the message, and `decrypt` returns `error.BadMessageVersion`.
+/// Either way, a caller that removes the one-time key only once the message
+/// decrypts keeps the key.
 pub fn createInboundWithVersion(
     account: *const Account,
     their_identity_key: ?[32]u8,
@@ -1028,4 +1032,25 @@ test "a session of version 2 keeps its whole MAC, and a session of the other ver
 
     var pickled: [4096]u8 = undefined;
     try testing.expectError(error.UnsupportedVersion, alice_session.pickle("key", &pickled));
+}
+
+test "a pre-key message of version 1 makes no session of version 2 when it is short, and one that refuses it otherwise" {
+    var alice: Account = .generateDeterministic(@splat(1));
+    defer alice.deinit();
+    var bob: Account = .generateDeterministic(@splat(2));
+    defer bob.deinit();
+    bob.generateOneTimeKeysDeterministic(&.{@splat(3)});
+    var v1_session = try createOutboundDeterministic(&alice, bob.curve25519_key.public_key, bob.one_time_keys[0].key_pair.public_key, @splat(4));
+    defer v1_session.deinit();
+
+    // Version 2's MAC is 32 bytes, so cutting it from a message of one block
+    // cuts into the ratchet key.
+    const short = try send(&v1_session, "Hello", 0);
+    try testing.expectError(error.BadMessageFormat, createInboundWithVersion(&bob, alice.curve25519_key.public_key, short.bytes(), .v2));
+
+    const long = try send(&v1_session, "a plaintext of thirty-two bytes!", 1);
+    var bob_session = try createInboundWithVersion(&bob, alice.curve25519_key.public_key, long.bytes(), .v2);
+    defer bob_session.deinit();
+    var out: [512]u8 = undefined;
+    try testing.expectError(error.BadMessageVersion, bob_session.decrypt(long.message_type, long.bytes(), &out));
 }
