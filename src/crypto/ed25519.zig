@@ -44,14 +44,19 @@ pub const KeyPair = struct {
     }
 
     /// The key pair of an expanded secret with no seed, as vodozemac's
-    /// pickles hold a key that came from libolm. The public key is computed
-    /// from the scalar.
+    /// pickles hold a key that came from libolm. The scalar is clamped, as
+    /// ed25519-dalek's `ExpandedSecretKey::from_bytes` clamps it for
+    /// vodozemac, and the public key is computed from it, so that the key
+    /// and every signature are vodozemac's whatever the 64 bytes hold. A
+    /// pickle written again holds the clamped scalar where vodozemac's
+    /// holds the bytes it read; the two differ only for a scalar that
+    /// neither libolm nor vodozemac makes, and both read back as the same
+    /// key.
     pub fn fromSecretKey(secret_key: [secret_length]u8) KeyPair {
-        return .{
-            .public_key = publicKey(secret_key[0..32].*),
-            .secret_key = secret_key,
-            .seed = null,
-        };
+        var kp: KeyPair = .{ .public_key = undefined, .secret_key = secret_key, .seed = null };
+        Curve.scalar.clamp(kp.secret_key[0..32]);
+        kp.public_key = publicKey(kp.secret_key[0..32].*);
+        return kp;
     }
 
     pub fn generate(io: std.Io) KeyPair {
