@@ -204,8 +204,8 @@ pub const Decryption = struct {
 };
 
 /// An Ed25519 key made from a seed, as cross-signing keeps its keys. libolm
-/// keeps the seed's expansion and not the seed, and so does this; the
-/// caller keeps the seed.
+/// keeps only the seed's expansion. This keeps the seed beside it, in
+/// `key_pair.seed`, and `deinit` overwrites both.
 pub const Signing = struct {
     key_pair: ed25519.KeyPair,
 
