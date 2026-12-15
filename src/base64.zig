@@ -59,6 +59,28 @@ pub fn decode(dst: []u8, src: []const u8) DecodeError![]u8 {
     return dst[0..len];
 }
 
+pub const PaddingError = error{
+    /// An '=' stands where no padding can: more of them than the last
+    /// group of four lacks, or one before its second character.
+    InvalidPadding,
+};
+
+/// `src` without the '=' that pad its last group to four characters, for
+/// the decoders that take an encoding padded or not, as vodozemac's do
+/// (the base64 crate's `DecodePaddingMode::Indifferent`): it accepts the
+/// padding std's padded decoder writes, or less of it, or none. `decode`
+/// then reads what is left.
+pub fn trimPadding(src: []const u8) PaddingError![]const u8 {
+    const unpadded = std.mem.trimEnd(u8, src, "=");
+    const padding = src.len - unpadded.len;
+    if (padding == 0) return src;
+    // The last group holds two or three characters, and the padding fills
+    // at most the rest of its four.
+    const rest = unpadded.len % 4;
+    if (rest < 2 or rest + padding > 4) return error.InvalidPadding;
+    return unpadded;
+}
+
 /// Decodes `src` into the start of `dst`, which may be `src`, exactly as
 /// libolm's `decode_base64` does: a character outside the alphabet counts as
 /// 0xff, ORed into the bits around it, and only a length that leaves one
@@ -115,6 +137,30 @@ test "a decoder that accepts a character outside the alphabet fails this test" {
                 try testing.expectError(error.InvalidCharacter, decode(&out, &encoded));
             }
         }
+    }
+}
+
+test "padding is trimmed where the base64 crate's indifferent mode accepts it, and refused where it does not" {
+    for ([_][2][]const u8{
+        .{ "", "" },
+        .{ "QQ", "QQ" },
+        .{ "QQ==", "QQ" },
+        .{ "QQ=", "QQ" },
+        .{ "QUE", "QUE" },
+        .{ "QUE=", "QUE" },
+        .{ "QUFB", "QUFB" },
+        .{ "QUFBQQ==", "QUFBQQ" },
+    }) |case| {
+        const padded, const unpadded = case;
+        try testing.expectEqualStrings(unpadded, try trimPadding(padded));
+        var out: [8]u8 = undefined;
+        var expected: [8]u8 = undefined;
+        const n = try std.base64.standard_no_pad.Decoder.calcSizeForSlice(unpadded);
+        try std.base64.standard_no_pad.Decoder.decode(expected[0..n], unpadded);
+        try testing.expectEqualSlices(u8, expected[0..n], try decode(&out, try trimPadding(padded)));
+    }
+    for ([_][]const u8{ "=", "==", "QUFB=", "QUFB==", "QQ===", "QUE==", "Q=", "QUFBQ=" }) |padded| {
+        try testing.expectError(error.InvalidPadding, trimPadding(padded));
     }
 }
 
