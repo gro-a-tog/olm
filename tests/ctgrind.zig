@@ -13,8 +13,19 @@
 //! both ways, HMAC-SHA-256 and HKDF, AES-256-CBC, the cipher's MAC check,
 //! the Megolm ratchet, the short authentication string from key pair to
 //! MACs and their checks, and PK encryption, decryption, pickling and
-//! signing. Each case computes its result from inputs that are not marked,
-//! then again from marked ones, and compares the two.
+//! signing. Of what vodozemac adds, it checks the whole MAC of version 2
+//! and its check, the ordering and merging of group session copies, a
+//! dehydrated device sealed under a marked key from an account of marked
+//! keys, and ECIES's and HPKE's channels opened from marked keys, and
+//! their messages. Each case computes its result from inputs that are not
+//! marked, then again from marked ones, and compares the two.
+//!
+//! What ChaCha20-Poly1305 decrypts is not checked: std's `decrypt`
+//! (`std/crypto/chacha20.zig`) branches on whether the tag matched without
+//! declassifying it, which memcheck reports, though the caller learns it
+//! anyway. vodozemac's JSON pickles are not checked either: the format
+//! writes each secret byte as decimal digits, whose count shows in the
+//! output (`src/pickle/json.zig`).
 //!
 //! valgrind cannot run the SHA extensions, so the kernel's build for them
 //! is not checked here; it is the build for x86-64-v3 with std's SHA-256 in
@@ -65,6 +76,7 @@ pub fn main(init: std.process.Init) !void {
     }
     try checkLibrary(out);
     try checkSasAndPk(out);
+    try checkVodozemacParts(out);
     try out.flush();
 }
 
@@ -355,4 +367,134 @@ fn checkSasAndPk(out: *std.Io.Writer) !void {
     marked_signing.deinit();
 
     try out.print("checked sas and pk, on the kernel build {s}: the key pair, bytes, MACs and their checks; encryption, decryption, pickles and signing\n", .{olm.kernelBuildName()});
+}
+
+fn checkVodozemacParts(out: *std.Io.Writer) !void {
+    const seed: [32]u8 = @splat(0x3c);
+    var marked_seed = seed;
+    classify(&marked_seed);
+
+    // The whole MAC of version 2, and the check of either length.
+    const data = "a message of version 2";
+    var keys = olm.cipher.Keys.derive(&seed, olm.cipher.info.megolm);
+    defer keys.deinit();
+    var marked_keys = olm.cipher.Keys.derive(&marked_seed, olm.cipher.info.megolm);
+    defer marked_keys.deinit();
+    const mac = keys.authenticateFull(data);
+    var marked_mac = marked_keys.authenticateFull(data);
+    declassify(&marked_mac);
+    expect(std.mem.eql(u8, &mac, &marked_mac), "cipher.Keys.authenticateFull");
+    for ([_]usize{ olm.cipher.mac_length, olm.cipher.full_mac_length }) |length| {
+        var is_authentic = marked_keys.isAuthenticOfLength(data, mac[0..length]);
+        declassify(&is_authentic);
+        expect(is_authentic, "cipher.Keys.isAuthenticOfLength");
+    }
+
+    // Two copies of a group session, whose ratchets are secret: ordered,
+    // merged, and one moved on.
+    var parts: [olm.megolm.Ratchet.length]u8 = undefined;
+    for (&parts, 0..) |*b, i| b.* = @truncate(i *% 29);
+    classify(&parts);
+    const ratchet: olm.megolm.Ratchet = .init(&parts, 3);
+    const earlier: olm.megolm.InboundSession = .{
+        .initial_ratchet = ratchet,
+        .latest_ratchet = ratchet,
+        .signing_key = @splat(0x11),
+        .is_verified = false,
+        .verifying_key = null,
+        .version = .v1,
+    };
+    var later = earlier;
+    later.advanceTo(300);
+    expect(earlier.order(&later) == .lt, "megolm.InboundSession.order");
+    var merged = earlier.merge(&later).?;
+    expect(merged.firstKnownIndex() == 3, "megolm.InboundSession.merge");
+    merged.deinit();
+    later.deinit();
+    std.crypto.secureZero(u8, &parts);
+
+    // A dehydrated device: an account of marked keys, sealed under a
+    // marked key.
+    var account_seed: [olm.Account.seed_length]u8 = @splat(0x42);
+    const key_seeds = [_][olm.Account.key_seed_length]u8{ @splat(1), @splat(2) };
+    var account: olm.Account = .generateDeterministic(account_seed);
+    defer account.deinit();
+    account.generateOneTimeKeysDeterministic(&key_seeds);
+    account.generateFallbackKeyDeterministic(@splat(3));
+    classify(&account_seed);
+    var marked_key_seeds = key_seeds;
+    classify(&marked_key_seeds);
+    var fallback_seed: [olm.Account.key_seed_length]u8 = @splat(3);
+    classify(&fallback_seed);
+    var marked_account: olm.Account = .generateDeterministic(account_seed);
+    defer marked_account.deinit();
+    marked_account.generateOneTimeKeysDeterministic(&marked_key_seeds);
+    marked_account.generateFallbackKeyDeterministic(fallback_seed);
+    const dehydration_key: [olm.Account.dehydration_key_length]u8 = @splat(0x24);
+    var marked_dehydration_key = dehydration_key;
+    classify(&marked_dehydration_key);
+    const nonce: [olm.Account.dehydration_nonce_length]u8 = @splat(0x07);
+    var buffer: [1024]u8 = undefined;
+    var marked_buffer: [1024]u8 = undefined;
+    const dehydrated = try account.dehydrateDeterministic(&dehydration_key, nonce, &buffer);
+    const marked_dehydrated = try marked_account.dehydrateDeterministic(&marked_dehydration_key, nonce, &marked_buffer);
+    declassify(&marked_buffer);
+    expect(std.mem.eql(u8, dehydrated.ciphertext, marked_dehydrated.ciphertext), "Account.dehydrateDeterministic");
+
+    // ECIES: the side that scans opens a channel from a marked ephemeral
+    // key, and the side that shows its key from a marked key pair; each
+    // gives the check code and encrypts a message.
+    const plaintext = "a message over the secure channel";
+    const shown = olm.ecies.KeyPair.generateDeterministic(@splat(0x55));
+    var outbound = try olm.ecies.Channel.initOutboundDeterministic(seed, shown.public_key, .{});
+    defer outbound.deinit();
+    var marked_outbound = try olm.ecies.Channel.initOutboundDeterministic(marked_seed, shown.public_key, .{});
+    defer marked_outbound.deinit();
+    var marked_code = marked_outbound.checkCode();
+    declassify(&marked_code);
+    expect(std.meta.eql(outbound.checkCode(), marked_code), "ecies.Channel.initOutboundDeterministic");
+    const sealed = try outbound.encrypt(plaintext, &buffer);
+    const marked_sealed = try marked_outbound.encrypt(plaintext, &marked_buffer);
+    declassify(&marked_buffer);
+    expect(std.mem.eql(u8, sealed, marked_sealed), "ecies.Channel.encrypt");
+    var pair = shown;
+    var marked_pair = shown;
+    classify(&marked_pair.secret_key.?);
+    var inbound = try olm.ecies.Channel.initInbound(&pair, outbound.publicKey(), .{});
+    defer inbound.deinit();
+    var marked_inbound = try olm.ecies.Channel.initInbound(&marked_pair, outbound.publicKey(), .{});
+    defer marked_inbound.deinit();
+    const reply = try inbound.encrypt(plaintext, &buffer);
+    const marked_reply = try marked_inbound.encrypt(plaintext, &marked_buffer);
+    declassify(&marked_buffer);
+    expect(std.mem.eql(u8, reply, marked_reply), "ecies.Channel.initInbound");
+
+    // HPKE: the sender's channel from a marked seed, and the recipient's
+    // from a marked key pair; each seals a message.
+    const recipient = olm.hpke.KeyPair.generateDeterministic(@splat(0x66));
+    var sender = try olm.hpke.Channel.initSenderDeterministic(seed, recipient.public_key, .{});
+    defer sender.deinit();
+    var marked_sender = try olm.hpke.Channel.initSenderDeterministic(marked_seed, recipient.public_key, .{});
+    defer marked_sender.deinit();
+    const sent = try sender.seal(plaintext, "", &buffer);
+    const marked_sent = try marked_sender.seal(plaintext, "", &marked_buffer);
+    declassify(&marked_buffer);
+    expect(std.mem.eql(u8, sent, marked_sent), "hpke.Channel.initSenderDeterministic");
+    var recipient_pair = recipient;
+    var marked_recipient_pair = recipient;
+    classify(&marked_recipient_pair.secret_key.?);
+    const response_nonce: [olm.hpke.response_nonce_length]u8 = @splat(0x09);
+    var receiving = try olm.hpke.Channel.initRecipientDeterministic(response_nonce, &recipient_pair, sender.encapsulated_key, .{});
+    defer receiving.deinit();
+    var marked_receiving = try olm.hpke.Channel.initRecipientDeterministic(response_nonce, &marked_recipient_pair, sender.encapsulated_key, .{});
+    defer marked_receiving.deinit();
+    var marked_receiving_code = marked_receiving.checkCode();
+    declassify(&marked_receiving_code);
+    expect(std.meta.eql(receiving.checkCode(), marked_receiving_code), "hpke.Channel.initRecipientDeterministic");
+    const answer = try receiving.seal(plaintext, "", &buffer);
+    const marked_answer = try marked_receiving.seal(plaintext, "", &marked_buffer);
+    declassify(&marked_buffer);
+    expect(std.mem.eql(u8, answer, marked_answer), "hpke.Channel.seal");
+
+    try out.print("checked what vodozemac adds, on the kernel build {s}: the whole MAC, ordering and merging, dehydration, and ECIES's and HPKE's channels\n", .{olm.kernelBuildName()});
 }

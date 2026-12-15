@@ -343,7 +343,11 @@ pub fn order(lhs: *const InboundSession, rhs: *const InboundSession) ?std.math.O
     var ratchet = if (earlier.latest_ratchet.counter <= index) earlier.latest_ratchet else earlier.initial_ratchet;
     defer ratchet.deinit();
     ratchet.advanceTo(index);
-    if (!std.crypto.timing_safe.eql([Ratchet.length]u8, ratchet.bytes().*, later.initial_ratchet.bytes().*)) return null;
+    var is_same = std.crypto.timing_safe.eql([Ratchet.length]u8, ratchet.bytes().*, later.initial_ratchet.bytes().*);
+    // Whether the copies connect is what the caller learns, so it is no
+    // secret.
+    std.crypto.timing_safe.declassify(&is_same);
+    if (!is_same) return null;
     return result;
 }
 
