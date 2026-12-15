@@ -11,6 +11,7 @@ const ed25519 = @import("../crypto/ed25519.zig");
 const cipher = @import("../cipher.zig");
 const message = @import("../message.zig");
 const pickling = @import("../pickle.zig");
+const json = @import("../pickle/json.zig");
 
 const OutboundSession = @This();
 
@@ -175,4 +176,51 @@ pub fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) U
     errdefer session.deinit();
     try r.finish();
     return session;
+}
+
+// Pickling, in vodozemac's format.
+
+/// The session as vodozemac's `GroupSessionPickle` writes it.
+const JsonPickle = struct {
+    ratchet: Ratchet.JsonPickle,
+    signing_key: json.SigningKey,
+    config: json.SessionConfig = .v1,
+};
+
+fn jsonPickle(session: *const OutboundSession) JsonPickle {
+    return .{
+        .ratchet = session.ratchet.jsonPickle(),
+        .signing_key = .of(&session.signing_key),
+        .config = .of(session.version),
+    };
+}
+
+/// The length of the session's pickle in vodozemac's format, which
+/// depends on its secrets.
+pub fn pickledJsonLength(session: *const OutboundSession) usize {
+    var pickled = session.jsonPickle();
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
+    return json.pickledLength(pickled);
+}
+
+/// Writes the session's pickle in vodozemac's format, sealed under `key`,
+/// into `out`. A session of either version fits.
+pub fn pickleJson(session: *const OutboundSession, key: *const [json.key_length]u8, out: []u8) error{NoSpaceLeft}![]u8 {
+    var pickled = session.jsonPickle();
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
+    return json.pickle(pickled, key, out);
+}
+
+pub const UnpickleJsonError = json.UnpickleError;
+
+/// Reads a session from a pickle in vodozemac's format, sealed under
+/// `key`, decrypting `pickled` in place.
+pub fn unpickleJson(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!OutboundSession {
+    var p = try json.unpickle(JsonPickle, key, pickled);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&p));
+    return .{
+        .ratchet = .fromJsonPickle(&p.ratchet),
+        .signing_key = p.signing_key.keyPair(),
+        .version = p.config.version.version,
+    };
 }

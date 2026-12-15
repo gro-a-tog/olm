@@ -1,0 +1,399 @@
+//! vodozemac's pickle format, which matrix-rust-sdk's stores hold: JSON as
+//! serde_json writes it, sealed as libolm seals its pickles (`../pickle.zig`)
+//! under a key of 32 bytes.
+//!
+//! serde writes a struct's fields in their order, with no space, a byte
+//! array as an array of decimal numbers, a map keyed by number as an object
+//! whose keys are the numbers in decimal, and an enum by its variant's
+//! name. Each type that vodozemac pickles mirrors its pickle as a struct of
+//! the types here, which `std.json` writes and parses: each type here gives
+//! itself `jsonStringify` and `jsonParse`, as `std.json.ArrayHashMap` does in
+//! `std/json/hashmap.zig`.
+//!
+//! The pickle is written into the caller's buffer, and parsed with a stack
+//! buffer for the scanner's nesting, so nothing is allocated.
+//!
+//! serde writes each byte of a secret as a decimal number of one to three
+//! digits, so the length of the JSON, and where each byte's digits fall in
+//! it, depend on the secret. vodozemac's pickles have this leak too, and no
+//! writer of the format can avoid it. `Bytes` makes and reads the digits by
+//! arithmetic, with no branch and no table index on a byte, but the length
+//! stays; the constant-time check leaves this file out for that reason.
+
+const std = @import("std");
+const pickling = @import("../pickle.zig");
+const message = @import("../message.zig");
+const ed25519 = @import("../crypto/ed25519.zig");
+
+const Stringify = std.json.Stringify;
+const Scanner = std.json.Scanner;
+const ParseOptions = std.json.ParseOptions;
+const ParseError = std.json.ParseError(Scanner);
+
+/// The length of the key a pickle is sealed under, as vodozemac's
+/// `encrypt(&[u8; 32])` takes it.
+pub const key_length = 32;
+
+pub const Error = error{
+    /// The JSON is malformed, or holds a value no object can have.
+    CorruptedPickle,
+};
+
+pub const UnpickleError = Error || pickling.DecryptError;
+
+/// The length of the sealed pickle of `value`, a mirror of some object's
+/// pickle.
+pub fn pickledLength(value: anytype) usize {
+    return pickling.encodedLength(jsonLength(value));
+}
+
+/// Writes `value` as JSON, sealed under `key`, into `out`, and returns the
+/// pickle, which starts at the start of `out`.
+pub fn pickle(value: anytype, key: *const [key_length]u8, out: []u8) error{NoSpaceLeft}![]u8 {
+    const raw_length = jsonLength(value);
+    if (out.len < pickling.encodedLength(raw_length)) return error.NoSpaceLeft;
+    var w: std.Io.Writer = .fixed(out[pickling.rawOffset(raw_length)..][0..raw_length]);
+    Stringify.value(value, .{}, &w) catch unreachable;
+    return pickling.seal(key, out, raw_length);
+}
+
+/// Opens a pickle sealed under `key`, decrypting `pickled` in place, and
+/// parses its JSON as `T`. The result holds the pickle's secrets; the
+/// caller zeroes it.
+pub fn unpickle(comptime T: type, key: *const [key_length]u8, pickled: []u8) UnpickleError!T {
+    // vodozemac decodes base64 with or without its padding, and writes it
+    // without.
+    const unpadded = pickled[0..std.mem.trimEnd(u8, pickled, "=").len];
+    const raw = try pickling.open(key, unpadded, .strict);
+    defer std.crypto.secureZero(u8, raw);
+    return parse(T, raw);
+}
+
+/// Parses `raw`, the JSON of a pickle, as `T`.
+pub fn parse(comptime T: type, raw: []const u8) Error!T {
+    // The scanner keeps one bit for each level of nesting, in a list whose
+    // first growth takes a cache line; a pickle has a few levels.
+    var nesting: [512]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&nesting);
+    // serde ignores fields it does not know, and so does the parse.
+    return std.json.parseFromSliceLeaky(T, fba.allocator(), raw, .{
+        .ignore_unknown_fields = true,
+    }) catch return error.CorruptedPickle;
+}
+
+/// Writes `value` as JSON into `out`, for tests and for callers that seal
+/// the JSON themselves.
+pub fn write(value: anytype, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    return Stringify.value(value, .{}, out);
+}
+
+fn jsonLength(value: anytype) usize {
+    var buffer: [64]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    var counter: std.Io.Writer.Discarding = .init(&buffer);
+    Stringify.value(value, .{}, &counter.writer) catch unreachable;
+    return @intCast(counter.fullCount());
+}
+
+/// A byte array as serde writes one: a JSON array of decimal numbers.
+pub fn Bytes(comptime length: usize) type {
+    return struct {
+        bytes: [length]u8,
+
+        pub fn jsonStringify(b: @This(), jw: *Stringify) Stringify.Error!void {
+            try jw.beginArray();
+            for (b.bytes) |byte| try writeByte(jw, byte);
+            try jw.endArray();
+        }
+
+        pub fn jsonParse(_: std.mem.Allocator, source: *Scanner, _: ParseOptions) ParseError!@This() {
+            if (try source.next() != .array_begin) return error.UnexpectedToken;
+            var b: @This() = undefined;
+            errdefer std.crypto.secureZero(u8, &b.bytes);
+            for (&b.bytes) |*byte| byte.* = try readByte(source);
+            if (try source.next() != .array_end) return error.LengthMismatch;
+            return b;
+        }
+    };
+}
+
+/// Writes `byte` in decimal, with no leading zero. The digits come from
+/// division by constants, which compiles to multiplication, and the count
+/// from comparisons, which compile to flags, so no branch and no table
+/// index depends on the byte; how many digits there are shows in the
+/// output.
+fn writeByte(jw: *Stringify, byte: u8) Stringify.Error!void {
+    const digits: [3]u8 = .{ '0' + byte / 100, '0' + (byte / 10) % 10, '0' + byte % 10 };
+    const count = 1 + @as(usize, @intFromBool(byte >= 10)) + @intFromBool(byte >= 100);
+    try jw.beginWriteRaw();
+    try jw.writer.writeAll(digits[digits.len - count ..]);
+    jw.endWriteRaw();
+}
+
+/// Reads a byte written in decimal. Each digit is checked and added by
+/// arithmetic, and the one branch is on whether the number was valid.
+fn readByte(source: *Scanner) ParseError!u8 {
+    const digits = switch (try source.next()) {
+        .number => |digits| digits,
+        else => return error.UnexpectedToken,
+    };
+    if (digits.len == 0 or digits.len > 3) return error.InvalidNumber;
+    var value: u16 = 0;
+    var invalid: u1 = 0;
+    for (digits) |c| {
+        const digit = c -% '0';
+        invalid |= @intFromBool(digit > 9);
+        value = value * 10 + digit;
+    }
+    invalid |= @intFromBool(value > 255);
+    // serde_json, as JSON, refuses a leading zero.
+    invalid |= @intFromBool(digits.len > 1) & @intFromBool(digits[0] == '0');
+    // Whether the number is a byte is no secret: every number in a pickle
+    // that authenticated is one.
+    std.crypto.timing_safe.declassify(&invalid);
+    if (invalid != 0) return error.InvalidNumber;
+    return @truncate(value);
+}
+
+/// A session's `config`, which vodozemac writes as `{"version":"V1"}` and
+/// takes to be version 1 when a pickle has none.
+pub const SessionConfig = struct {
+    version: Version,
+
+    pub const v1: SessionConfig = .{ .version = .{ .version = .v1 } };
+
+    pub fn of(version: message.Version) SessionConfig {
+        return .{ .version = .{ .version = version } };
+    }
+};
+
+/// A version as vodozemac's `Version` enum writes it: `"V1"` or `"V2"`.
+pub const Version = struct {
+    version: message.Version,
+
+    pub fn jsonStringify(v: Version, jw: *Stringify) Stringify.Error!void {
+        try jw.write(switch (v.version) {
+            .v1 => "V1",
+            .v2 => "V2",
+        });
+    }
+
+    pub fn jsonParse(_: std.mem.Allocator, source: *Scanner, _: ParseOptions) ParseError!Version {
+        const name = switch (try source.next()) {
+            .string => |name| name,
+            else => return error.UnexpectedToken,
+        };
+        if (std.mem.eql(u8, name, "V1")) return .{ .version = .v1 };
+        if (std.mem.eql(u8, name, "V2")) return .{ .version = .v2 };
+        return error.InvalidEnumTag;
+    }
+};
+
+/// An Ed25519 secret as vodozemac's `SecretKeys` writes it: the 32-byte
+/// seed of a key it made, `{"Normal":[...]}`, or the 64-byte expansion of a
+/// key from libolm, which keeps no seed, `{"Expanded":[...]}`.
+pub const SigningKey = union(enum) {
+    normal: Bytes(ed25519.seed_length),
+    expanded: Bytes(ed25519.secret_length),
+
+    /// The seed of `key_pair`, or its expansion when it has no seed.
+    pub fn of(key_pair: *const ed25519.KeyPair) SigningKey {
+        if (key_pair.seed) |seed| return .{ .normal = .{ .bytes = seed } };
+        return .{ .expanded = .{ .bytes = key_pair.secret_key } };
+    }
+
+    pub fn keyPair(key: *const SigningKey) ed25519.KeyPair {
+        return switch (key.*) {
+            .normal => |seed| .generateDeterministic(seed.bytes),
+            .expanded => |expanded| .fromSecretKey(expanded.bytes),
+        };
+    }
+
+    pub fn jsonStringify(key: SigningKey, jw: *Stringify) Stringify.Error!void {
+        try jw.beginObject();
+        switch (key) {
+            .normal => |seed| {
+                try jw.objectField("Normal");
+                try jw.write(seed);
+            },
+            .expanded => |expanded| {
+                try jw.objectField("Expanded");
+                try jw.write(expanded);
+            },
+        }
+        try jw.endObject();
+    }
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: *Scanner, options: ParseOptions) ParseError!SigningKey {
+        if (try source.next() != .object_begin) return error.UnexpectedToken;
+        const name = switch (try source.next()) {
+            .string => |name| name,
+            else => return error.UnexpectedToken,
+        };
+        const key: SigningKey = if (std.mem.eql(u8, name, "Normal"))
+            .{ .normal = try Bytes(ed25519.seed_length).jsonParse(allocator, source, options) }
+        else if (std.mem.eql(u8, name, "Expanded"))
+            .{ .expanded = try Bytes(ed25519.secret_length).jsonParse(allocator, source, options) }
+        else
+            return error.InvalidEnumTag;
+        if (try source.next() != .object_end) return error.UnexpectedToken;
+        return key;
+    }
+};
+
+/// A map keyed by an ID, as serde writes a `BTreeMap<KeyId, V>`: an object
+/// whose keys are the IDs in decimal, in rising order. It holds at most
+/// `capacity` entries; parsing keeps those of the highest IDs, so that an
+/// account from vodozemac, which may hold more one-time keys than ours,
+/// keeps its newest.
+pub fn IdMap(comptime V: type, comptime capacity: usize) type {
+    return struct {
+        ids: [capacity]u64 = undefined,
+        values: [capacity]V = undefined,
+        len: usize = 0,
+
+        const Self = @This();
+
+        pub const empty: Self = .{};
+
+        /// The value of the entry with `id`.
+        pub fn get(map: *const Self, id: u64) ?*const V {
+            const i = std.sort.lowerBound(u64, map.ids[0..map.len], id, orderId);
+            if (i == map.len or map.ids[i] != id) return null;
+            return &map.values[i];
+        }
+
+        pub fn jsonStringify(map: Self, jw: *Stringify) Stringify.Error!void {
+            try jw.beginObject();
+            for (map.ids[0..map.len], map.values[0..map.len]) |id, value| {
+                var digits: [20]u8 = undefined;
+                try jw.objectField(std.mem.print(&digits, "{d}", .{id}) catch unreachable);
+                try jw.write(value);
+            }
+            try jw.endObject();
+        }
+
+        pub fn jsonParse(allocator: std.mem.Allocator, source: *Scanner, options: ParseOptions) ParseError!Self {
+            if (try source.next() != .object_begin) return error.UnexpectedToken;
+            var map: Self = .empty;
+            while (true) {
+                const id = switch (try source.next()) {
+                    .string => |digits| try std.fmt.parseInt(u64, digits, 10),
+                    .object_end => return map,
+                    else => return error.UnexpectedToken,
+                };
+                const value = try std.json.innerParse(V, allocator, source, options);
+                map.put(id, value);
+            }
+        }
+
+        /// Puts the entry in its place by ID, as a `BTreeMap` does, the
+        /// later of two with one ID winning; when the map is full, the
+        /// entry of the lowest ID drops out.
+        pub fn put(map: *Self, id: u64, value: V) void {
+            var i = std.sort.lowerBound(u64, map.ids[0..map.len], id, orderId);
+            if (i < map.len and map.ids[i] == id) {
+                map.values[i] = value;
+                return;
+            }
+            if (map.len == capacity) {
+                if (i == 0) return;
+                // Drop the lowest, and shift the lower ones down a place.
+                std.mem.copyForwards(u64, map.ids[0 .. i - 1], map.ids[1..i]);
+                std.mem.copyForwards(V, map.values[0 .. i - 1], map.values[1..i]);
+                i -= 1;
+            } else {
+                std.mem.copyBackwards(u64, map.ids[i + 1 .. map.len + 1], map.ids[i..map.len]);
+                std.mem.copyBackwards(V, map.values[i + 1 .. map.len + 1], map.values[i..map.len]);
+                map.len += 1;
+            }
+            map.ids[i] = id;
+            map.values[i] = value;
+        }
+
+        fn orderId(a: u64, b: u64) std.math.Order {
+            return std.math.order(a, b);
+        }
+    };
+}
+
+test "a byte array is written as serde writes it, and read back" {
+    var out: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    const b: Bytes(6) = .{ .bytes = .{ 0, 9, 10, 99, 100, 255 } };
+    try write(b, &w);
+    try std.testing.expectEqualStrings("[0,9,10,99,100,255]", w.buffered());
+    try std.testing.expectEqualDeep(b, try parse(Bytes(6), w.buffered()));
+    try std.testing.expectEqualDeep(b, try parse(Bytes(6), " [ 0 ,9, 10,99 ,100,255 ] "));
+}
+
+test "a byte array of the wrong length, or with no byte, is refused" {
+    for ([_][]const u8{
+        "[0,1,2,3,4]",      "[0,1,2,3,4,5,6]", "[0,1,2,3,4,256]", "[0,1,2,3,4,05]",
+        "[0,1,2,3,4,-1]",   "[0,1,2,3,4,1.0]", "[0,1,2,3,4,1e2]", "[0,1,2,3,4,\"5\"]",
+        "[0,1,2,3,4,1000]", "{}",              "[0,1,2,3,4,5]x",
+    }) |bad| {
+        try std.testing.expectError(error.CorruptedPickle, parse(Bytes(6), bad));
+    }
+}
+
+test "every byte is written in decimal and read back" {
+    var b: Bytes(256) = undefined;
+    for (&b.bytes, 0..) |*byte, i| byte.* = @intCast(i);
+    var out: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    try write(b, &w);
+    var expected: [1024]u8 = undefined;
+    var e: std.Io.Writer = .fixed(&expected);
+    try e.writeByte('[');
+    for (0..256) |i| try e.print("{s}{d}", .{ if (i == 0) "" else ",", i });
+    try e.writeByte(']');
+    try std.testing.expectEqualStrings(e.buffered(), w.buffered());
+    try std.testing.expectEqualDeep(b, try parse(Bytes(256), w.buffered()));
+}
+
+test "a map keeps its entries in rising order, and the highest IDs when full" {
+    const Map = IdMap(u8, 3);
+    const parsed = try parse(Map, "{\"7\":7,\"2\":2,\"10\":10,\"5\":5,\"1\":1,\"5\":55}");
+    try std.testing.expectEqualSlices(u64, &.{ 5, 7, 10 }, parsed.ids[0..parsed.len]);
+    try std.testing.expectEqualSlices(u8, &.{ 55, 7, 10 }, parsed.values[0..parsed.len]);
+    var out: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    try write(parsed, &w);
+    try std.testing.expectEqualStrings("{\"5\":55,\"7\":7,\"10\":10}", w.buffered());
+}
+
+test "a signing key and a version are written by their variant's name" {
+    var out: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    const Pickle = struct { signing_key: SigningKey, config: SessionConfig };
+    const p: Pickle = .{ .signing_key = .{ .normal = .{ .bytes = @splat(1) } }, .config = .of(.v2) };
+    try write(p, &w);
+    try std.testing.expectEqualStrings(
+        "{\"signing_key\":{\"Normal\":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]}," ++
+            "\"config\":{\"version\":\"V2\"}}",
+        w.buffered(),
+    );
+    try std.testing.expectEqualDeep(p, try parse(Pickle, w.buffered()));
+    try std.testing.expectError(error.CorruptedPickle, parse(SessionConfig, "{\"version\":\"V3\"}"));
+}
+
+test "a pickle seals and opens, with or without base64's padding" {
+    const Pickle = struct { key: Bytes(3), counter: u32 };
+    const p: Pickle = .{ .key = .{ .bytes = .{ 1, 2, 3 } }, .counter = 7 };
+    const key: [key_length]u8 = @splat(9);
+    var out: [128]u8 = undefined;
+    try std.testing.expectError(error.NoSpaceLeft, pickle(p, &key, out[0 .. pickledLength(p) - 1]));
+    const pickled = try pickle(p, &key, &out);
+    try std.testing.expectEqual(pickledLength(p), pickled.len);
+    var copy: [128]u8 = undefined;
+    @memcpy(copy[0..pickled.len], pickled);
+    try std.testing.expectEqualDeep(p, try unpickle(Pickle, &key, copy[0..pickled.len]));
+    // Padded to a multiple of four, as some writers of base64 pad it.
+    @memcpy(copy[0..pickled.len], pickled);
+    const padded = std.mem.alignForward(usize, pickled.len, 4);
+    @memset(copy[pickled.len..padded], '=');
+    try std.testing.expectEqualDeep(p, try unpickle(Pickle, &key, copy[0..padded]));
+    @memcpy(copy[0..pickled.len], pickled);
+    try std.testing.expectError(error.AuthenticationFailed, unpickle(Pickle, &@as([key_length]u8, @splat(8)), copy[0..pickled.len]));
+}

@@ -15,6 +15,9 @@ const std = @import("std");
 const base64 = @import("base64.zig");
 const cipher = @import("cipher.zig");
 
+/// vodozemac's pickle format: JSON, sealed as this file seals libolm's.
+pub const json = @import("pickle/json.zig");
+
 pub const Error = error{
     /// The pickle ended early or holds a value no object can have.
     CorruptedPickle,
@@ -158,6 +161,10 @@ pub fn open(key: []const u8, buffer: []u8, mode: Base64Mode) DecryptError![]u8 {
     if (!is_authentic) return error.AuthenticationFailed;
     const n = keys.decrypt(buffer, ciphertext) catch return error.AuthenticationFailed;
     return buffer[0..n];
+}
+
+test {
+    _ = json;
 }
 
 test "a pickle seals and opens in place" {

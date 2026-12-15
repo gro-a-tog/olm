@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const HmacSha256 = @import("../crypto/hmac.zig").HmacSha256;
+const json = @import("../pickle/json.zig");
 
 const Ratchet = @This();
 
@@ -39,6 +40,20 @@ pub fn deinit(ratchet: *Ratchet) void {
 /// The four values in a row, the key material of a message.
 pub fn bytes(ratchet: *const Ratchet) *const [length]u8 {
     return std.mem.asBytes(&ratchet.data);
+}
+
+/// The ratchet as vodozemac pickles it: `{"inner":[...],"counter":n}`.
+pub const JsonPickle = struct {
+    inner: json.Bytes(length),
+    counter: u32,
+};
+
+pub fn jsonPickle(ratchet: *const Ratchet) JsonPickle {
+    return .{ .inner = .{ .bytes = ratchet.bytes().* }, .counter = ratchet.counter };
+}
+
+pub fn fromJsonPickle(pickled: *const JsonPickle) Ratchet {
+    return .init(&pickled.inner.bytes, pickled.counter);
 }
 
 /// Sets R(to) to the hash of R(from), for each `to` from 3 down to

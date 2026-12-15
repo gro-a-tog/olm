@@ -14,6 +14,7 @@ const ed25519 = @import("../crypto/ed25519.zig");
 const cipher = @import("../cipher.zig");
 const message = @import("../message.zig");
 const pickling = @import("../pickle.zig");
+const json = @import("../pickle/json.zig");
 
 const InboundSession = @This();
 
@@ -435,4 +436,60 @@ pub fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) U
     errdefer session.deinit();
     try r.finish();
     return session;
+}
+
+// Pickling, in vodozemac's format.
+
+/// The session as vodozemac's `InboundGroupSessionPickle` writes it, which
+/// keeps the ratchet at the first known index and not the latest.
+const JsonPickle = struct {
+    initial_ratchet: Ratchet.JsonPickle,
+    signing_key: json.Bytes(ed25519.public_length),
+    signing_key_verified: bool,
+    config: json.SessionConfig = .v1,
+};
+
+fn jsonPickle(session: *const InboundSession) JsonPickle {
+    return .{
+        .initial_ratchet = session.initial_ratchet.jsonPickle(),
+        .signing_key = .{ .bytes = session.signing_key },
+        .signing_key_verified = session.is_verified,
+        .config = .of(session.version),
+    };
+}
+
+/// The length of the session's pickle in vodozemac's format, which
+/// depends on its secrets.
+pub fn pickledJsonLength(session: *const InboundSession) usize {
+    var pickled = session.jsonPickle();
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
+    return json.pickledLength(pickled);
+}
+
+/// Writes the session's pickle in vodozemac's format, sealed under `key`,
+/// into `out`. A session of either version fits. As in vodozemac, the
+/// pickle keeps the ratchet at the first known index, so a session read
+/// back starts its search for each message's key from there.
+pub fn pickleJson(session: *const InboundSession, key: *const [json.key_length]u8, out: []u8) error{NoSpaceLeft}![]u8 {
+    var pickled = session.jsonPickle();
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
+    return json.pickle(pickled, key, out);
+}
+
+pub const UnpickleJsonError = json.UnpickleError;
+
+/// Reads a session from a pickle in vodozemac's format, sealed under
+/// `key`, decrypting `pickled` in place.
+pub fn unpickleJson(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!InboundSession {
+    var p = try json.unpickle(JsonPickle, key, pickled);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&p));
+    const ratchet: Ratchet = .fromJsonPickle(&p.initial_ratchet);
+    return .{
+        .initial_ratchet = ratchet,
+        .latest_ratchet = ratchet,
+        .signing_key = p.signing_key.bytes,
+        .is_verified = p.signing_key_verified,
+        .verifying_key = null,
+        .version = p.config.version.version,
+    };
 }

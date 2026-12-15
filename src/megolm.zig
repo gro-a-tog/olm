@@ -7,6 +7,7 @@ pub const Ratchet = @import("megolm/Ratchet.zig");
 pub const OutboundSession = @import("megolm/OutboundSession.zig");
 pub const InboundSession = @import("megolm/InboundSession.zig");
 const ed25519 = @import("crypto/ed25519.zig");
+const base64 = @import("base64.zig");
 
 /// A message of a batch across sessions, for `decryptBatch`.
 pub const BatchItem = struct {
@@ -44,6 +45,7 @@ test {
 
 const std = @import("std");
 const testing = std.testing;
+const vodozemac = @import("pickle/vectors.zig");
 
 /// A message and the buffer it lives in.
 const Sent = struct {
@@ -468,4 +470,67 @@ test "a session advanced to an index no longer decrypts what came before it" {
     try testing.expectError(error.UnknownMessageIndex, inbound.decrypt(sent[1].bytes(), &out));
     try expectReceived(&inbound, &sent[3], 3, "message");
     try expectReceived(&inbound, &sent[2], 2, "message");
+}
+
+test "group sessions pickle in vodozemac's format as vodozemac does, byte for byte, and read its pickles" {
+    var seed: [OutboundSession.seed_length]u8 = undefined;
+    for (&seed, 0..) |*byte, i| byte.* = @truncate(i * 7 + 3);
+    var buffer: [2048]u8 = undefined;
+
+    var outbound: OutboundSession = .generateDeterministic(seed);
+    defer outbound.deinit();
+    for (0..3) |_| outbound.ratchet.advance();
+    try expectPickleJson(OutboundSession, &outbound, vodozemac.group_v1);
+    var outbound_v2: OutboundSession = .generateDeterministicWithVersion(seed, .v2);
+    defer outbound_v2.deinit();
+    for (0..3) |_| outbound_v2.ratchet.advance();
+    try expectPickleJson(OutboundSession, &outbound_v2, vodozemac.group_v2);
+    // libolm's pickle keeps no seed, so vodozemac's has the expansion.
+    var outbound_from_libolm = try OutboundSession.unpickle(vodozemac.libolm_key, try outbound.pickle(vodozemac.libolm_key, &buffer));
+    defer outbound_from_libolm.deinit();
+    try expectPickleJson(OutboundSession, &outbound_from_libolm, vodozemac.group_from_libolm);
+
+    var inbound: InboundSession = try .init(&outbound.sessionKey());
+    defer inbound.deinit();
+    try expectPickleJson(InboundSession, &inbound, vodozemac.inbound);
+    var inbound_from_libolm = try InboundSession.unpickle(vodozemac.libolm_key, try inbound.pickle(vodozemac.libolm_key, &buffer));
+    defer inbound_from_libolm.deinit();
+    try expectPickleJson(InboundSession, &inbound_from_libolm, vodozemac.inbound_from_libolm);
+    var imported: InboundSession = try .import(&try inbound.exportAt(5));
+    defer imported.deinit();
+    try expectPickleJson(InboundSession, &imported, vodozemac.inbound_imported);
+
+    // What vodozemac wrote back reads as the sessions it came from.
+    var copy: [2048]u8 = undefined;
+    @memcpy(copy[0..vodozemac.group_v1.len], vodozemac.group_v1);
+    var outbound_restored = try OutboundSession.unpickleJson(&vodozemac.key, copy[0..vodozemac.group_v1.len]);
+    defer outbound_restored.deinit();
+    try testing.expectEqual(outbound.sessionKey(), outbound_restored.sessionKey());
+    @memcpy(copy[0..vodozemac.inbound.len], vodozemac.inbound);
+    var inbound_restored = try InboundSession.unpickleJson(&vodozemac.key, copy[0..vodozemac.inbound.len]);
+    defer inbound_restored.deinit();
+    const sent = try send(&outbound_restored, "after the pickles");
+    try expectReceived(&inbound_restored, &sent, 3, "after the pickles");
+
+    // A session vodozemac made gives the session key it reported.
+    @memcpy(copy[0..vodozemac.group_native.len], vodozemac.group_native);
+    var native = try OutboundSession.unpickleJson(&vodozemac.key, copy[0..vodozemac.group_native.len]);
+    defer native.deinit();
+    var session_key: [OutboundSession.session_key_length]u8 = undefined;
+    try testing.expectEqualSlices(u8, try base64.decode(&session_key, vodozemac.group_native_session_key), &native.sessionKey());
+    try testing.expectEqual(2, native.messageIndex());
+    try testing.expectEqualStrings(vodozemac.group_native, try native.pickleJson(&vodozemac.key, &buffer));
+}
+
+/// `session`'s pickle in vodozemac's format is `expected`, and reading
+/// `expected` gives a session whose pickle is `expected` again.
+fn expectPickleJson(comptime Session: type, session: *const Session, expected: []const u8) !void {
+    var buffer: [2048]u8 = undefined;
+    try testing.expectEqual(expected.len, session.pickledJsonLength());
+    try testing.expectEqualStrings(expected, try session.pickleJson(&vodozemac.key, &buffer));
+    var copy: [2048]u8 = undefined;
+    @memcpy(copy[0..expected.len], expected);
+    var restored = try Session.unpickleJson(&vodozemac.key, copy[0..expected.len]);
+    defer restored.deinit();
+    try testing.expectEqualStrings(expected, try restored.pickleJson(&vodozemac.key, &buffer));
 }

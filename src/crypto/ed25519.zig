@@ -27,15 +27,31 @@ pub const KeyPair = struct {
     public_key: [public_length]u8,
     /// The clamped scalar, then the prefix that seeds each nonce.
     secret_key: [secret_length]u8,
+    /// The seed the secret was expanded from, which vodozemac's pickles and
+    /// dehydrated devices hold. A key pair from a libolm pickle has none,
+    /// since libolm keeps only the expansion.
+    seed: ?[seed_length]u8,
 
     /// Expands `seed` as RFC 8032 does, as libolm's `ed25519_create_keypair`
     /// does with its 32 random bytes.
     pub fn generateDeterministic(seed: [seed_length]u8) KeyPair {
         var kp: KeyPair = undefined;
+        kp.seed = seed;
         Sha512.hash(&seed, &kp.secret_key, .{});
         Curve.scalar.clamp(kp.secret_key[0..32]);
         kp.public_key = publicKey(kp.secret_key[0..32].*);
         return kp;
+    }
+
+    /// The key pair of an expanded secret with no seed, as vodozemac's
+    /// pickles hold a key that came from libolm. The public key is computed
+    /// from the scalar.
+    pub fn fromSecretKey(secret_key: [secret_length]u8) KeyPair {
+        return .{
+            .public_key = publicKey(secret_key[0..32].*),
+            .secret_key = secret_key,
+            .seed = null,
+        };
     }
 
     pub fn generate(io: std.Io) KeyPair {
