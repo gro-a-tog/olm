@@ -399,6 +399,46 @@ test "a batch of one, two and none agrees, with each signature spoiled in turn" 
     }
 }
 
+test "an R of small order is refused, one by one and in a batch, as vodozemac refuses it" {
+    // Signatures that the owner of a key with a part of order 8, aB + T,
+    // can make, from `craft` in `.audit/probes/crypto-review/ed25519/probe.zig`,
+    // with vodozemac 0.12.0's verdict on each, which is ed25519-dalek's
+    // `verify_strict`: an R of small order, [S]B − [k]A = −[k]T, which
+    // vodozemac refuses and std's `verifyStrict` accepts unless x is zero;
+    // an R with a part of small order that the equation without the
+    // cofactor holds for; and an R of prime order, which holds only when
+    // [k]T is the identity.
+    const mixed_order_key = hexToBytes("70800703461b8dcbf9a4a6661ef74b8f946a38ccda26da8f3a8a8f5fcd945766");
+    const mixed_order_cases = [_]struct { msg: []const u8, signature: [64]u8, is_valid: bool }{
+        .{ .msg = "taming-2-2-1", .signature = hexToBytes("0000000000000000000000000000000000000000000000000000000000000000dada7190bfe9476adc8e57e688494821c317b0d59335e16eeaf0ffe8d2b02b02"), .is_valid = false },
+        .{ .msg = "taming-2-3-26", .signature = hexToBytes("0000000000000000000000000000000000000000000000000000000000000080f05d09e6fe2a0f8684bae912896f04e43c1c10ef0db057d38be4f5540658e902"), .is_valid = false },
+        .{ .msg = "taming-2-4-0", .signature = hexToBytes("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a176c97f22c7412f27d41cd353f20f9e523f8aec8c6d38e5c21c0dabec03d690a"), .is_valid = false },
+        .{ .msg = "taming-2-5-0", .signature = hexToBytes("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa5e41e617d1a9946338d110a1b70756b644dccb12c67fe1c33d439a6161511004"), .is_valid = false },
+        .{ .msg = "taming-2-6-0", .signature = hexToBytes("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05f41d51adef7fd97207317d8c58061fcb7f63569b9dd1ae745c9d4d683a45ff03"), .is_valid = false },
+        .{ .msg = "taming-2-7-7", .signature = hexToBytes("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc852e5a7647b7616c114639bce0c3465117b58c6dcc2ae9d5d31e54d59a3efdd20d"), .is_valid = false },
+        .{ .msg = "taming-3-1-2", .signature = hexToBytes("d6abb15d1aff06fd8e8e1a25f5dd79f84c729218561dda2200aaa582ddc9075342c4d437dc1e7ff36a9c69fdefaf8f1e62c0c60c78873b09fd216377b7b1310f"), .is_valid = true },
+        .{ .msg = "taming-5-0", .signature = hexToBytes("17544ea2e500f9027171e5da0a228607b38d6de7a9e225ddff555a7d2236f8acbf0a47af120cd88acc62e08ac5d40b73a51142b7f05277a17fc60a1d5c057502"), .is_valid = false },
+        .{ .msg = "taming-5-2", .signature = hexToBytes("17544ea2e500f9027171e5da0a228607b38d6de7a9e225ddff555a7d2236f8ac9b9a4619403a8e97ef65bc92e0d5be417b43233f26f05bdfc4a01ff429a32f04"), .is_valid = true },
+    };
+    const key = try PublicKey.fromBytes(mixed_order_key);
+    const batch_key: *BatchKey = try testing.allocator.create(BatchKey);
+    defer testing.allocator.destroy(batch_key);
+    batch_key.init(key);
+    var msgs: [mixed_order_cases.len][]const u8 = undefined;
+    var signatures: [mixed_order_cases.len]*const [64]u8 = undefined;
+    var valid: [mixed_order_cases.len]bool = undefined;
+    for (&mixed_order_cases, &msgs, &signatures) |*case, *msg, *signature| {
+        msg.* = case.msg;
+        signature.* = &case.signature;
+    }
+    verifyBatchWithKey(batch_key, &msgs, &signatures, &valid);
+    for (mixed_order_cases, valid) |case, is_valid_in_batch| {
+        const is_valid = if (verify(mixed_order_key, case.msg, case.signature)) |_| true else |_| false;
+        try testing.expectEqual(case.is_valid, is_valid);
+        try testing.expectEqual(case.is_valid, is_valid_in_batch);
+    }
+}
+
 test "RFC 8032, test 1 and test 3" {
     const sig1 = hexToBytes("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
     const pk1 = hexToBytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
