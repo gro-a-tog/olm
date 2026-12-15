@@ -6,19 +6,22 @@ olm is Matrix's end-to-end encryption, Olm and Megolm, written in Zig on `std.cr
 
 Zig speaks the C ABI, so everything this library does is offered through a C header as well as through Zig. The owner said on 2026-12-02 that this is the real benefit of the work: the whole software world can take it. The C surface aims to be a drop-in replacement for libolm's: the same function names, arguments, errors and pickle format, so that a program still on libolm, which matrix.org deprecated in July 2024, can swap the library and change nothing. The build installs a shared and a static library, the headers, and a pkg-config file.
 
-## Faster than Rust is the point
+## Security comes first
+
+The owner said on 2026-12-15: "We want to be fast but we have to always put security first since this is the point of encryption." Where speed and security pull apart, take security, and report what it costs in speed.
+
+- No branch and no table index depends on a secret. Use `std.crypto`'s primitives, and compare MACs with `std.crypto.timing_safe`.
+- Zero a secret when it is freed or overwritten, with `std.crypto.secureZero`.
+- Every format matches the specification and vodozemac byte for byte, and tests show it both ways.
+- A change under `src/crypto/` is done when tests against std's results and the standards' vectors, and `zig build ctgrind`, show it as safe as the code it replaces.
+
+## Faster than Rust
 
 The owner set the bar on 2026-12-02: faster than vodozemac, matrix.org's Rust implementation, by enough to be the obvious answer, as zui is beside gpui, Tauri and Electron. libolm stands beside vodozemac. `bench/` builds both only to measure against and to check correctness against, and nothing of either ships or links into the library. No Rust goes into what ships.
 
 - Speed is how the built code runs: instructions and time per operation, and memory per session. Build times are no measure.
 - A report of a speed puts vodozemac's and libolm's numbers beside ours: the median, the range, the number of runs, and `uptime`. Where we lose, say so and why.
 - Encrypt and decrypt allocate nothing that a caller's buffer can hold.
-
-## Secrets
-
-- No branch and no table index depends on a secret. Use `std.crypto`'s primitives, and compare MACs with `std.crypto.timing_safe`.
-- Zero a secret when it is freed or overwritten, with `std.crypto.secureZero`.
-- Every format matches the specification and vodozemac byte for byte, and tests show it both ways.
 
 ## Zig master is the only Zig
 
