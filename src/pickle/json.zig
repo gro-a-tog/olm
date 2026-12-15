@@ -49,12 +49,25 @@ pub fn pickledLength(value: anytype) usize {
 }
 
 /// Writes `value` as JSON, sealed under `key`, into `out`, and returns the
-/// pickle, which starts at the start of `out`.
+/// pickle, which starts at the start of `out`. On `error.NoSpaceLeft`,
+/// `out` holds nothing of the JSON.
 pub fn pickle(value: anytype, key: *const [key_length]u8, out: []u8) error{NoSpaceLeft}![]u8 {
-    const raw_length = jsonLength(value);
-    if (out.len < pickling.encodedLength(raw_length)) return error.NoSpaceLeft;
-    var w: std.Io.Writer = .fixed(out[pickling.rawOffset(raw_length)..][0..raw_length]);
-    Stringify.value(value, .{}, &w) catch unreachable;
+    // `seal` wants the JSON at an offset that its length sets, so it is
+    // written at the start and then moved, where writing it twice, once to
+    // count it, would cost as much again.
+    var w: std.Io.Writer = .fixed(out);
+    Stringify.value(value, .{}, &w) catch {
+        std.crypto.secureZero(u8, out);
+        return error.NoSpaceLeft;
+    };
+    const raw_length = w.end;
+    if (out.len < pickling.encodedLength(raw_length)) {
+        std.crypto.secureZero(u8, out[0..raw_length]);
+        return error.NoSpaceLeft;
+    }
+    std.mem.copyBackwards(u8, out[pickling.rawOffset(raw_length)..][0..raw_length], out[0..raw_length]);
+    // `seal` writes its base64 over the whole of `out[0..encodedLength]`,
+    // where the JSON was.
     return pickling.seal(key, out, raw_length);
 }
 
@@ -101,10 +114,21 @@ pub fn Bytes(comptime length: usize) type {
     return struct {
         bytes: [length]u8,
 
+        /// Writes the array as one raw value, as minified JSON has it, so
+        /// that a byte costs a few stores rather than a value's round
+        /// through `Stringify`.
         pub fn jsonStringify(b: @This(), jw: *Stringify) Stringify.Error!void {
-            try jw.beginArray();
-            for (b.bytes) |byte| try writeByte(jw, byte);
-            try jw.endArray();
+            var text: [2 + 4 * length]u8 = undefined;
+            defer std.crypto.secureZero(u8, &text);
+            text[0] = '[';
+            var end: usize = 1;
+            for (b.bytes) |byte| end += writeDecimal(text[end..][0..4], byte);
+            // The comma after the last byte closes the array.
+            if (length == 0) end += 1;
+            text[end - 1] = ']';
+            try jw.beginWriteRaw();
+            try jw.writer.writeAll(text[0..end]);
+            jw.endWriteRaw();
         }
 
         pub fn jsonParse(_: std.mem.Allocator, source: *Scanner, _: ParseOptions) ParseError!@This() {
@@ -118,17 +142,18 @@ pub fn Bytes(comptime length: usize) type {
     };
 }
 
-/// Writes `byte` in decimal, with no leading zero. The digits come from
-/// division by constants, which compiles to multiplication, and the count
-/// from comparisons, which compile to flags, so no branch and no table
-/// index depends on the byte; how many digits there are shows in the
-/// output.
-fn writeByte(jw: *Stringify, byte: u8) Stringify.Error!void {
-    const digits: [3]u8 = .{ '0' + byte / 100, '0' + (byte / 10) % 10, '0' + byte % 10 };
+/// Writes `byte` in decimal, with no leading zero, and a comma after it,
+/// into `out`, and returns how many of its four bytes that took. The
+/// digits come from division by constants, which compiles to
+/// multiplication, the count from comparisons, which compile to flags, and
+/// the leading zeros go by a shift, so no branch and no table index depends
+/// on the byte; how many digits there are shows in the output.
+fn writeDecimal(out: *[4]u8, byte: u8) usize {
     const count = 1 + @as(usize, @intFromBool(byte >= 10)) + @intFromBool(byte >= 100);
-    try jw.beginWriteRaw();
-    try jw.writer.writeAll(digits[digits.len - count ..]);
-    jw.endWriteRaw();
+    const word = @as(u32, '0' + byte / 100) | (@as(u32, '0' + (byte / 10) % 10) << 8) |
+        (@as(u32, '0' + byte % 10) << 16) | (@as(u32, ',') << 24);
+    std.mem.writeInt(u32, out, word >> @intCast(8 * (3 - count)), .little);
+    return count + 1;
 }
 
 /// Reads a byte written in decimal. Each digit is checked and added by
@@ -503,7 +528,14 @@ test "a pickle seals and opens, with or without base64's padding" {
     const p: Pickle = .{ .key = .{ .bytes = .{ 1, 2, 3 } }, .counter = 7 };
     const key: [key_length]u8 = @splat(9);
     var out: [128]u8 = undefined;
-    try std.testing.expectError(error.NoSpaceLeft, pickle(p, &key, out[0 .. pickledLength(p) - 1]));
+    // A buffer too short for the JSON, or for the sealed pickle, keeps
+    // none of the JSON.
+    const json_length = "{\"key\":[1,2,3],\"counter\":7}".len;
+    for ([_]usize{ json_length - 1, pickledLength(p) - 1 }) |length| {
+        @memset(&out, 0xaa);
+        try std.testing.expectError(error.NoSpaceLeft, pickle(p, &key, out[0..length]));
+        try std.testing.expect(std.mem.allEqual(u8, out[0..@min(length, json_length)], 0));
+    }
     const pickled = try pickle(p, &key, &out);
     try std.testing.expectEqual(pickledLength(p), pickled.len);
     var copy: [128]u8 = undefined;
