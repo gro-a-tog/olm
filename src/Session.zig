@@ -218,7 +218,7 @@ pub fn createOutboundDeterministicWithVersion(
     session.bob_one_time_key = their_one_time_key;
     var derived: [64]u8 = undefined;
     defer std.crypto.secureZero(u8, &derived);
-    HkdfSha256.derive(&derived, "", &secret, root_info);
+    HkdfSha256.derive(derived.len, &derived, "", &secret, root_info);
     session.root_key = derived[0..32].*;
     session.ratchet_count = 0;
     session.has_sender_chain = true;
@@ -316,7 +316,7 @@ pub fn createInboundWithVersion(
     session.bob_one_time_key = bob_one_time_key;
     var derived: [64]u8 = undefined;
     defer std.crypto.secureZero(u8, &derived);
-    HkdfSha256.derive(&derived, "", &secret, root_info);
+    HkdfSha256.derive(derived.len, &derived, "", &secret, root_info);
     session.root_key = derived[0..32].*;
     session.ratchet_count = 0;
     session.receiver_chain_count = 1;
@@ -449,7 +449,7 @@ fn advanceRoot(root_key: *[32]u8, our_secret: [32]u8, their_public: [32]u8, chai
     defer std.crypto.secureZero(u8, &shared);
     var derived: [64]u8 = undefined;
     defer std.crypto.secureZero(u8, &derived);
-    HkdfSha256.derive(&derived, root_key, &shared, ratchet_info);
+    HkdfSha256.derive(derived.len, &derived, root_key, &shared, ratchet_info);
     root_key.* = derived[0..32].*;
     chain_key.* = derived[32..64].*;
 }

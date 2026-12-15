@@ -333,15 +333,15 @@ pub fn hkdfExtract(salt: []const u8, ikm: []const u8) [32]u8 {
     };
 }
 
-pub fn hkdfExpand(out: []u8, ctx: []const u8, prk: [32]u8) void {
+pub fn hkdfExpand(comptime length: usize, out: *[length]u8, ctx: []const u8, prk: [32]u8) void {
     return switch (level()) {
-        inline else => |l| Kernel(l).hmac.HkdfSha256.expand(out, ctx, prk),
+        inline else => |l| Kernel(l).hmac.HkdfSha256.expand(length, out, ctx, prk),
     };
 }
 
-pub fn hkdfDerive(out: []u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
+pub fn hkdfDerive(comptime length: usize, out: *[length]u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
     return switch (level()) {
-        inline else => |l| Kernel(l).hmac.HkdfSha256.derive(out, salt, ikm, ctx),
+        inline else => |l| Kernel(l).hmac.HkdfSha256.derive(length, out, salt, ikm, ctx),
     };
 }
 
@@ -424,8 +424,8 @@ fn expectSameAsTarget(comptime Candidate: type) !void {
         try testing.expectEqual(mac_a, mac_b);
         var okm_a: [80]u8 = undefined;
         var okm_b: [80]u8 = undefined;
-        portable.hmac.HkdfSha256.derive(&okm_a, "", &secret, "OLM_KEYS");
-        Candidate.hmac.HkdfSha256.derive(&okm_b, "", &secret, "OLM_KEYS");
+        portable.hmac.HkdfSha256.derive(okm_a.len, &okm_a, "", &secret, "OLM_KEYS");
+        Candidate.hmac.HkdfSha256.derive(okm_b.len, &okm_b, "", &secret, "OLM_KEYS");
         try testing.expectEqual(okm_a, okm_b);
 
         // Long enough for the wide decryption of every build: groups of 16

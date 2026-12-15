@@ -153,9 +153,9 @@ fn checkKernel(comptime Kernel: type, comptime name: []const u8, out: *std.Io.Wr
         declassify(&marked_mac);
         expect(std.mem.eql(u8, &mac, &marked_mac), "hmac.HmacSha256.create");
         var okm: [80]u8 = undefined;
-        Kernel.hmac.HkdfSha256.derive(&okm, "", &secret, "OLM_KEYS");
+        Kernel.hmac.HkdfSha256.derive(okm.len, &okm, "", &secret, "OLM_KEYS");
         var marked_okm: [80]u8 = undefined;
-        Kernel.hmac.HkdfSha256.derive(&marked_okm, "", &marked_secret, "OLM_KEYS");
+        Kernel.hmac.HkdfSha256.derive(marked_okm.len, &marked_okm, "", &marked_secret, "OLM_KEYS");
         var revealed_okm = marked_okm;
         declassify(&revealed_okm);
         expect(std.mem.eql(u8, &okm, &revealed_okm), "hmac.HkdfSha256.derive");

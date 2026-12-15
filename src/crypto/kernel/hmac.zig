@@ -143,14 +143,28 @@ pub const HkdfSha256 = struct {
         return stack.callThenBurn(keying_burn_length, extractInner, .{ salt, ikm });
     }
 
-    /// Fills `out` with key material derived from `prk` and the context `ctx`.
-    pub fn expand(out: []u8, ctx: []const u8, prk: [prk_length]u8) void {
+    /// The longest output of an expansion: 255 blocks, since RFC 5869
+    /// counts them in a byte.
+    pub const max_length = 255 * prk_length;
+
+    /// Fills `out` with key material derived from `prk` and the context
+    /// `ctx`. The output's length is a parameter of its own, as in
+    /// `std.leb128.writeUnsignedFixed`, so that a length over `max_length`
+    /// fails to compile, where std's `Hkdf.expand` asserts at run time.
+    /// Every caller in olm knows its length while compiling.
+    pub fn expand(comptime length: usize, out: *[length]u8, ctx: []const u8, prk: [prk_length]u8) void {
+        comptime checkLength(length);
         stack.callThenBurn(keying_burn_length, expandInner, .{ out, ctx, prk });
     }
 
     /// Extract and expand in one call.
-    pub fn derive(out: []u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
+    pub fn derive(comptime length: usize, out: *[length]u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
+        comptime checkLength(length);
         stack.callThenBurn(keying_burn_length, deriveInner, .{ out, salt, ikm, ctx });
+    }
+
+    fn checkLength(comptime length: usize) void {
+        if (length > max_length) @compileError("HKDF-SHA-256 gives at most 8160 bytes, 255 blocks of 32");
     }
 
     fn extractInner(salt: []const u8, ikm: []const u8) [prk_length]u8 {
@@ -161,7 +175,7 @@ pub const HkdfSha256 = struct {
     }
 
     fn expandInner(out: []u8, ctx: []const u8, prk: [prk_length]u8) void {
-        std.lang.assert(out.len <= prk_length * 255);
+        std.lang.assert(out.len <= max_length);
         var keyed: HmacSha256 = .init(&prk);
         defer keyed.deinit();
         var block: [prk_length]u8 = undefined;
@@ -295,25 +309,33 @@ test HkdfSha256 {
     const salt = hexToBytes("000102030405060708090a0b0c");
     const info = hexToBytes("f0f1f2f3f4f5f6f7f8f9");
     var okm: [42]u8 = undefined;
-    HkdfSha256.derive(&okm, &salt, &ikm, &info);
+    HkdfSha256.derive(okm.len, &okm, &salt, &ikm, &info);
     try testing.expectEqualSlices(u8, &hexToBytes("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"), &okm);
 
     // RFC 5869, test case 3: an empty salt, which the precomputed keys serve.
-    HkdfSha256.derive(&okm, "", &ikm, "");
+    HkdfSha256.derive(okm.len, &okm, "", &ikm, "");
     try testing.expectEqualSlices(u8, &hexToBytes("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"), &okm);
 
     // 32 zero bytes of salt are the same salt as none.
     var okm_zero: [42]u8 = undefined;
-    HkdfSha256.derive(&okm_zero, &@as([32]u8, @splat(0)), &ikm, "");
+    HkdfSha256.derive(okm_zero.len, &okm_zero, &@as([32]u8, @splat(0)), &ikm, "");
     try testing.expectEqualSlices(u8, &okm, &okm_zero);
 
     // std's HKDF agrees for an output of several blocks.
     var ours: [80]u8 = undefined;
     var theirs: [80]u8 = undefined;
-    HkdfSha256.derive(&ours, "salt", "input", "OLM_KEYS");
+    HkdfSha256.derive(ours.len, &ours, "salt", "input", "OLM_KEYS");
     const std_hkdf = std.crypto.kdf.hkdf.HkdfSha256;
     std_hkdf.expand(&theirs, "OLM_KEYS", std_hkdf.extract("salt", "input"));
     try testing.expectEqualSlices(u8, &theirs, &ours);
+
+    // And at the longest output, whose last block's counter is 255.
+    var longest_ours: [HkdfSha256.max_length]u8 = undefined;
+    var longest_theirs: [HkdfSha256.max_length]u8 = undefined;
+    const prk = HkdfSha256.extract("salt", "input");
+    HkdfSha256.expand(longest_ours.len, &longest_ours, "OLM_KEYS", prk);
+    std_hkdf.expand(&longest_theirs, "OLM_KEYS", prk);
+    try testing.expectEqualSlices(u8, &longest_theirs, &longest_ours);
 }
 
 fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
