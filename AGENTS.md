@@ -6,6 +6,8 @@ olm is Matrix's end-to-end encryption, Olm and Megolm, written in Zig on `std.cr
 
 Zig speaks the C ABI, so everything this library does is offered through a C header as well as through Zig. The owner said on 2026-12-02 that this is the real benefit of the work: the whole software world can take it. The C surface aims to be a drop-in replacement for libolm's: the same function names, arguments, errors and pickle format, so that a program still on libolm, which matrix.org deprecated in July 2024, can swap the library and change nothing. The build installs a shared and a static library, the headers, and a pkg-config file.
 
+On 2026-12-15 the owner deferred C for what libolm never had: "we don't need to be reachable by C yet. that can be deferred." A new part, such as vodozemac's ECIES or dehydrated devices, is built in Zig alone until the owner asks for its C functions. libolm's own C API stays a drop-in, and its tests keep passing.
+
 ## Faster than Rust is the point
 
 The owner set the bar on 2026-12-02: faster than vodozemac, matrix.org's Rust implementation, by enough to be the obvious answer, as zui is beside gpui, Tauri and Electron. libolm stands beside vodozemac. `bench/` builds both only to measure against and to check correctness against, and nothing of either ships or links into the library. No Rust goes into what ships.
