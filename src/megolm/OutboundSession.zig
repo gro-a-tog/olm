@@ -16,6 +16,8 @@ const OutboundSession = @This();
 
 ratchet: Ratchet,
 signing_key: ed25519.KeyPair,
+/// The version of Megolm the session speaks; libolm's is `v1`.
+version: message.Version,
 
 /// The random bytes a session is made from: the ratchet, then the seed of
 /// the signing key.
@@ -30,18 +32,32 @@ pub const session_key_length = 1 + 4 + Ratchet.length + ed25519.public_length + 
 /// makes one.
 pub const empty: OutboundSession = std.mem.zeroes(OutboundSession);
 
+/// Makes a session from `seed_length` random bytes, as libolm's
+/// `olm_init_outbound_group_session` does: of version `v1`.
 pub fn generateDeterministic(seed: [seed_length]u8) OutboundSession {
+    return generateDeterministicWithVersion(seed, .v1);
+}
+
+/// `generateDeterministic` with random bytes from `io`.
+pub fn generate(io: std.Io) OutboundSession {
+    return generateWithVersion(io, .v1);
+}
+
+/// `generateDeterministic` for a session of `version`.
+pub fn generateDeterministicWithVersion(seed: [seed_length]u8, version: message.Version) OutboundSession {
     return .{
         .ratchet = .init(seed[0..Ratchet.length], 0),
         .signing_key = .generateDeterministic(seed[Ratchet.length..].*),
+        .version = version,
     };
 }
 
-pub fn generate(io: std.Io) OutboundSession {
+/// `generateDeterministicWithVersion` with random bytes from `io`.
+pub fn generateWithVersion(io: std.Io, version: message.Version) OutboundSession {
     var seed: [seed_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &seed);
     io.random(&seed);
-    return generateDeterministic(seed);
+    return generateDeterministicWithVersion(seed, version);
 }
 
 pub fn deinit(session: *OutboundSession) void {
@@ -77,7 +93,7 @@ pub fn encryptedLength(session: *const OutboundSession, plaintext_length: usize)
     return message.GroupMessage.encodedLength(
         session.ratchet.counter,
         cipher.ciphertextLength(plaintext_length),
-        cipher.mac_length,
+        session.version.macLength(),
         ed25519.signature_length,
     );
 }
@@ -88,13 +104,15 @@ pub fn encrypt(session: *OutboundSession, plaintext: []const u8, out: []u8) erro
     const length = session.encryptedLength(plaintext.len);
     if (out.len < length) return error.NoSpaceLeft;
     const ciphertext_length = cipher.ciphertextLength(plaintext.len);
-    const ciphertext = message.GroupMessage.encode(out, session.ratchet.counter, ciphertext_length);
+    const ciphertext = message.GroupMessage.encode(out, session.version.toByte(), session.ratchet.counter, ciphertext_length);
     var keys: cipher.Keys = .derive(session.ratchet.bytes(), cipher.info.megolm);
     defer keys.deinit();
     keys.encrypt(ciphertext, plaintext);
+    const mac_length = session.version.macLength();
     const macced_length = length - ed25519.signature_length;
-    const authenticated = out[0 .. macced_length - cipher.mac_length];
-    out[authenticated.len..][0..cipher.mac_length].* = keys.authenticate(authenticated);
+    const authenticated = out[0 .. macced_length - mac_length];
+    const mac = keys.authenticateFull(authenticated);
+    @memcpy(out[authenticated.len..][0..mac_length], mac[0..mac_length]);
     session.ratchet.advance();
     out[macced_length..][0..ed25519.signature_length].* = session.signing_key.sign(out[0..macced_length]);
     return out[0..length];
@@ -126,7 +144,15 @@ pub fn readPickle(r: *pickling.Reader) pickling.Error!OutboundSession {
 
 pub const pickled_length = pickling.encodedLength(raw_pickle_length);
 
-pub fn pickle(session: *const OutboundSession, key: []const u8, out: []u8) error{NoSpaceLeft}![]u8 {
+pub const PickleError = error{
+    NoSpaceLeft,
+    /// libolm's pickle has no room for a version, so it holds only `v1`
+    /// sessions.
+    UnsupportedVersion,
+};
+
+pub fn pickle(session: *const OutboundSession, key: []const u8, out: []u8) PickleError![]u8 {
+    if (session.version != .v1) return error.UnsupportedVersion;
     if (out.len < pickled_length) return error.NoSpaceLeft;
     var w: pickling.Writer = .fixed(out[pickling.rawOffset(raw_pickle_length)..][0..raw_pickle_length]);
     session.writePickle(&w);

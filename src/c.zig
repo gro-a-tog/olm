@@ -31,6 +31,7 @@ const base64 = olm.base64;
 const cipher = olm.cipher;
 const ed25519 = olm.ed25519;
 const message = olm.message;
+const Version = message.Version;
 const pickling = olm.pickle;
 const sas = olm.sas;
 const pk = olm.pk;
@@ -909,6 +910,9 @@ fn groupDecryptErrorCode(err: InboundGroupSession.DecryptError) ErrorCode {
 
 export fn olm_group_decrypt_max_plaintext_length(session: *OlmInboundGroupSession, msg: ?[*]u8, message_length: usize) usize {
     const raw = decodeInPlace(bytes(msg, message_length)) orelse return fail(session, .invalid_base64);
+    // A session of the C API is libolm's, of version 1, and libolm refuses
+    // a message of another version here.
+    if (Version.of(raw) != .v1) return fail(session, .bad_message_version);
     return InboundGroupSession.maxPlaintextLength(raw) catch |err| fail(session, groupDecryptErrorCode(err));
 }
 
@@ -925,7 +929,7 @@ export fn olm_group_decrypt(
     const raw = decodeInPlace(bytes(msg, message_length)) orelse return fail(session, .invalid_base64);
     if (message_index) |index| {
         const decoded = message.GroupMessage.decode(raw, cipher.mac_length + ed25519.signature_length);
-        if (decoded.version == message.version and decoded.ciphertext != null) {
+        if (decoded.version == message.Version.v1.toByte() and decoded.ciphertext != null) {
             if (decoded.message_index) |i| index.* = i;
         }
     }
@@ -978,7 +982,7 @@ fn groupDecryptBatch(batch: GroupBatch, sessions: anytype) usize {
             const raw = decodeInPlace(bytes(batch.messages.?[i], batch.message_lengths.?[i])) orelse continue;
             if (batch.message_indexes) |indexes| {
                 const decoded = message.GroupMessage.decode(raw, cipher.mac_length + ed25519.signature_length);
-                if (decoded.version == message.version and decoded.ciphertext != null) {
+                if (decoded.version == message.Version.v1.toByte() and decoded.ciphertext != null) {
                     if (decoded.message_index) |index| indexes[i] = index;
                 }
             }

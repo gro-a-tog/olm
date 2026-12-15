@@ -26,6 +26,8 @@ is_verified: bool,
 /// `signing_key` decoded, once its first signature is checked, so that
 /// each message's check skips the decoding. A pickle leaves it out.
 verifying_key: ?ed25519.VerifyingKey,
+/// The version of Megolm the session speaks; libolm's is `v1`.
+version: message.Version,
 
 /// The version byte of an exported key.
 pub const export_version = 1;
@@ -47,26 +49,38 @@ pub const InitError = error{
     SignatureVerificationFailed,
 };
 
-/// Starts a session from a session key that the sender shared, checking
-/// its signature.
+/// Starts a session from a session key that the sender shared, checking its
+/// signature, as libolm's `olm_init_inbound_group_session` does: of version
+/// `v1`.
 pub fn init(session_key: *const [session_key_length]u8) InitError!InboundSession {
+    return initWithVersion(session_key, .v1);
+}
+
+/// `init` for a session of `version`.
+pub fn initWithVersion(session_key: *const [session_key_length]u8, version: message.Version) InitError!InboundSession {
     if (session_key[0] != OutboundSession.session_key_version) return error.BadSessionKey;
     const signed = session_key[0 .. session_key_length - ed25519.signature_length];
-    var session = fromParts(signed[1..]);
+    var session = fromParts(signed[1..], version);
     errdefer session.deinit();
     try (try session.verifyingKey()).verify(signed, session_key[signed.len..].*);
     session.is_verified = true;
     return session;
 }
 
-/// Starts a session from a key that `exportAt` gave, which is not signed.
+/// Starts a session from a key that `exportAt` gave, which is not signed,
+/// as libolm's `olm_import_inbound_group_session` does: of version `v1`.
 pub fn import(exported: *const [export_length]u8) error{BadSessionKey}!InboundSession {
+    return importWithVersion(exported, .v1);
+}
+
+/// `import` for a session of `version`.
+pub fn importWithVersion(exported: *const [export_length]u8, version: message.Version) error{BadSessionKey}!InboundSession {
     if (exported[0] != export_version) return error.BadSessionKey;
-    return fromParts(exported[1..]);
+    return fromParts(exported[1..], version);
 }
 
 /// The index, ratchet and public key that both kinds of key hold.
-fn fromParts(parts: []const u8) InboundSession {
+fn fromParts(parts: []const u8, version: message.Version) InboundSession {
     const counter = std.mem.readInt(u32, parts[0..4], .big);
     const ratchet: Ratchet = .init(parts[4..][0..Ratchet.length], counter);
     return .{
@@ -75,6 +89,7 @@ fn fromParts(parts: []const u8) InboundSession {
         .signing_key = parts[4 + Ratchet.length ..][0..ed25519.public_length].*,
         .is_verified = false,
         .verifying_key = null,
+        .version = version,
     };
 }
 
@@ -119,10 +134,11 @@ pub const DecryptError = error{
     NoSpaceLeft,
 };
 
-/// The most bytes of plaintext `bytes`, a message before base64, can hold.
+/// The most bytes of plaintext `bytes`, a message before base64 of either
+/// version, can hold.
 pub fn maxPlaintextLength(bytes: []const u8) DecryptError!usize {
-    const m = message.GroupMessage.decode(bytes, cipher.mac_length + ed25519.signature_length);
-    if (m.version != message.version) return error.BadMessageVersion;
+    const version = message.Version.of(bytes) orelse return error.BadMessageVersion;
+    const m = message.GroupMessage.decode(bytes, version.macLength() + ed25519.signature_length);
     const ciphertext = m.ciphertext orelse return error.BadMessageFormat;
     return cipher.maxPlaintextLength(ciphertext.len);
 }
@@ -140,9 +156,11 @@ const Parsed = struct {
     signed: []const u8,
     signature: *const [ed25519.signature_length]u8,
 
-    fn read(bytes: []const u8) DecryptError!Parsed {
-        const m = message.GroupMessage.decode(bytes, cipher.mac_length + ed25519.signature_length);
-        if (m.version != message.version) return error.BadMessageVersion;
+    /// Reads a message of `version`. One of the other version fails as a
+    /// bad version, as libolm fails one of a version it does not know.
+    fn read(bytes: []const u8, version: message.Version) DecryptError!Parsed {
+        const m = message.GroupMessage.decode(bytes, version.macLength() + ed25519.signature_length);
+        if (m.version != version.toByte()) return error.BadMessageVersion;
         const index = m.message_index orelse return error.BadMessageFormat;
         const ciphertext = m.ciphertext orelse return error.BadMessageFormat;
         const signed = bytes[0 .. bytes.len - ed25519.signature_length];
@@ -155,7 +173,7 @@ const Parsed = struct {
 /// Remembers the furthest index decrypted, so that decrypting in order
 /// costs one step a message.
 pub fn decrypt(session: *InboundSession, bytes: []const u8, out: []u8) DecryptError!Decrypted {
-    const parsed = try Parsed.read(bytes);
+    const parsed = try Parsed.read(bytes, session.version);
     // libolm checks the signature after the version, so that a later
     // version with another kind of signature reads as a bad version.
     try (try session.verifyingKey()).verify(parsed.signed, parsed.signature.*);
@@ -170,8 +188,9 @@ fn open(session: *InboundSession, parsed: Parsed, out: []u8) DecryptError!Decryp
     defer ratchet.deinit();
     var keys: cipher.Keys = .derive(ratchet.bytes(), cipher.info.megolm);
     defer keys.deinit();
-    const authenticated = parsed.signed[0 .. parsed.signed.len - cipher.mac_length];
-    if (!keys.isAuthentic(authenticated, parsed.signed[authenticated.len..][0..cipher.mac_length])) return error.AuthenticationFailed;
+    const mac_length = session.version.macLength();
+    const authenticated = parsed.signed[0 .. parsed.signed.len - mac_length];
+    if (!keys.isAuthenticOfLength(authenticated, parsed.signed[authenticated.len..])) return error.AuthenticationFailed;
     const n = keys.decrypt(out, parsed.ciphertext) catch return error.AuthenticationFailed;
 
     // libolm moves the latest ratchet before the MAC is checked; this moves
@@ -221,7 +240,7 @@ pub fn decryptItems(comptime Item: type, items: []Item, context: anytype) void {
     // A message that reads keeps an empty plaintext until it is decrypted,
     // and one whose signature fails becomes that error.
     for (items) |*item| {
-        const parsed = Parsed.read(item.message) catch |err| {
+        const parsed = Parsed.read(item.message, context.sessionOf(item).version) catch |err| {
             item.result = err;
             continue;
         };
@@ -237,7 +256,8 @@ pub fn decryptItems(comptime Item: type, items: []Item, context: anytype) void {
     }
     for (items) |*item| {
         _ = item.result catch continue;
-        item.result = context.sessionOf(item).open(Parsed.read(item.message) catch unreachable, item.out);
+        const session = context.sessionOf(item);
+        item.result = session.open(Parsed.read(item.message, session.version) catch unreachable, item.out);
     }
 }
 
@@ -261,7 +281,7 @@ fn verifyItems(session: *InboundSession, comptime Item: type, items: []Item, con
         for (items) |*item| {
             if (context.sessionOf(item) != session) continue;
             _ = item.result catch continue;
-            const parsed = Parsed.read(item.message) catch unreachable;
+            const parsed = Parsed.read(item.message, session.version) catch unreachable;
             key.verify(parsed.signed, parsed.signature.*) catch {
                 item.result = error.SignatureVerificationFailed;
             };
@@ -279,7 +299,7 @@ fn verifyItems(session: *InboundSession, comptime Item: type, items: []Item, con
     for (items, 0..) |*item, i| {
         if (context.sessionOf(item) == session) {
             if (item.result) |_| {
-                const parsed = Parsed.read(item.message) catch unreachable;
+                const parsed = Parsed.read(item.message, session.version) catch unreachable;
                 chunk[n] = item;
                 msgs[n] = parsed.signed;
                 signatures[n] = parsed.signature;
@@ -294,6 +314,50 @@ fn verifyItems(session: *InboundSession, comptime Item: type, items: []Item, con
             n = 0;
         }
     }
+}
+
+/// Moves the session on to `index` for good, so that it can no longer
+/// decrypt the messages before it. Does nothing when the session already
+/// starts at or after `index`.
+pub fn advanceTo(session: *InboundSession, index: u32) void {
+    if (session.initial_ratchet.counter >= index) return;
+    session.initial_ratchet.advanceTo(index);
+    if (session.latest_ratchet.counter < index) session.latest_ratchet = session.initial_ratchet;
+}
+
+/// How two copies of one session compare, as `std.mem.Alignment.order`
+/// compares two alignments: by the first index each can decrypt, so that
+/// `.lt` means `lhs` decrypts more messages than `rhs`. Null when they are
+/// not copies of one session: of another version, another signing key, or
+/// a ratchet that the earlier one's does not reach. Neither changes, and
+/// the ratchets compare in constant time.
+pub fn order(lhs: *const InboundSession, rhs: *const InboundSession) ?std.math.Order {
+    if (lhs.version != rhs.version) return null;
+    // Public keys, so an ordinary comparison.
+    if (!std.mem.eql(u8, &lhs.signing_key, &rhs.signing_key)) return null;
+    const result = std.math.order(lhs.firstKnownIndex(), rhs.firstKnownIndex());
+    const earlier, const later = if (result == .gt) .{ rhs, lhs } else .{ lhs, rhs };
+    const index = later.firstKnownIndex();
+    // Move on from whichever of the earlier copy's ratchets is closer.
+    var ratchet = if (earlier.latest_ratchet.counter <= index) earlier.latest_ratchet else earlier.initial_ratchet;
+    defer ratchet.deinit();
+    ratchet.advanceTo(index);
+    if (!std.crypto.timing_safe.eql([Ratchet.length]u8, ratchet.bytes().*, later.initial_ratchet.bytes().*)) return null;
+    return result;
+}
+
+/// The better of two copies of one session: the one that decrypts more,
+/// verified when either is. Null when `order` finds them no copies of one
+/// session.
+pub fn merge(lhs: *const InboundSession, rhs: *const InboundSession) ?InboundSession {
+    const better, const other = switch (lhs.order(rhs) orelse return null) {
+        .lt, .eq => .{ lhs, rhs },
+        .gt => .{ rhs, lhs },
+    };
+    var merged = better.*;
+    merged.is_verified = better.is_verified or other.is_verified;
+    if (merged.verifying_key == null) merged.verifying_key = other.verifying_key;
+    return merged;
 }
 
 /// The key of the session from `index` on, which must not come before
@@ -342,7 +406,15 @@ pub fn readPickle(r: *pickling.Reader) pickling.Error!InboundSession {
 
 pub const pickled_length = pickling.encodedLength(raw_pickle_length);
 
-pub fn pickle(session: *const InboundSession, key: []const u8, out: []u8) error{NoSpaceLeft}![]u8 {
+pub const PickleError = error{
+    NoSpaceLeft,
+    /// libolm's pickle has no room for a version, so it holds only `v1`
+    /// sessions.
+    UnsupportedVersion,
+};
+
+pub fn pickle(session: *const InboundSession, key: []const u8, out: []u8) PickleError![]u8 {
+    if (session.version != .v1) return error.UnsupportedVersion;
     if (out.len < pickled_length) return error.NoSpaceLeft;
     var w: pickling.Writer = .fixed(out[pickling.rawOffset(raw_pickle_length)..][0..raw_pickle_length]);
     session.writePickle(&w);

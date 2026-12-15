@@ -383,3 +383,89 @@ test "a batch reports each kind of failure as decrypt does, and moves the ratche
     decryptBatch(&items);
     try testing.expectError(error.NoSpaceLeft, items[0].result);
 }
+
+test "a session of version 2 keeps its whole MAC, and a session of the other version refuses its messages" {
+    var outbound: OutboundSession = .generateDeterministicWithVersion(@splat(9), .v2);
+    defer outbound.deinit();
+    const key = outbound.sessionKey();
+    const sent = try send(&outbound, "whole MAC");
+    try testing.expectEqual(4, sent.bytes()[0]);
+    var v1_outbound: OutboundSession = .generateDeterministic(@splat(9));
+    defer v1_outbound.deinit();
+    try testing.expectEqual(v1_outbound.encryptedLength(9) + 24, outbound.encryptedLength(9));
+
+    var inbound: InboundSession = try .initWithVersion(&key, .v2);
+    defer inbound.deinit();
+    try expectReceived(&inbound, &sent, 0, "whole MAC");
+
+    var out: [256]u8 = undefined;
+    var v1: InboundSession = try .init(&key);
+    defer v1.deinit();
+    try testing.expectError(error.BadMessageVersion, v1.decrypt(sent.bytes(), &out));
+    var imported: InboundSession = try .importWithVersion(&(try inbound.exportAt(0)), .v2);
+    defer imported.deinit();
+    try expectReceived(&imported, &sent, 0, "whole MAC");
+
+    var pickled: [InboundSession.pickled_length]u8 = undefined;
+    try testing.expectError(error.UnsupportedVersion, inbound.pickle("key", &pickled));
+    var outbound_pickled: [OutboundSession.pickled_length]u8 = undefined;
+    try testing.expectError(error.UnsupportedVersion, outbound.pickle("key", &outbound_pickled));
+}
+
+test "two copies of one session order by their first index, and merge into the better" {
+    var outbound: OutboundSession = .generateDeterministic(@splat(10));
+    defer outbound.deinit();
+    var full: InboundSession = try .init(&outbound.sessionKey());
+    defer full.deinit();
+    var sent: [5]Sent = undefined;
+    for (&sent) |*s| s.* = try send(&outbound, "message");
+    // The full copy has moved its latest ratchet past the other's start.
+    try expectReceived(&full, &sent[4], 4, "message");
+    var later: InboundSession = try .import(&(try full.exportAt(3)));
+    defer later.deinit();
+
+    try testing.expectEqual(.lt, full.order(&later));
+    try testing.expectEqual(.gt, later.order(&full));
+    try testing.expectEqual(.eq, later.order(&later));
+
+    var merged = later.merge(&full).?;
+    defer merged.deinit();
+    try testing.expectEqual(0, merged.firstKnownIndex());
+    try testing.expect(merged.is_verified);
+    try expectReceived(&merged, &sent[1], 1, "message");
+
+    // Another session, the same session under another version, and a copy
+    // whose ratchet is not the session's are no copies of it.
+    var other_outbound: OutboundSession = .generateDeterministic(@splat(11));
+    defer other_outbound.deinit();
+    var other: InboundSession = try .init(&other_outbound.sessionKey());
+    defer other.deinit();
+    try testing.expectEqual(null, full.order(&other));
+    try testing.expectEqual(null, full.merge(&other));
+    var v2: InboundSession = try .importWithVersion(&(try full.exportAt(3)), .v2);
+    defer v2.deinit();
+    try testing.expectEqual(null, full.order(&v2));
+    var forged_key = try full.exportAt(3);
+    forged_key[5] ^= 1;
+    var forged: InboundSession = try .import(&forged_key);
+    defer forged.deinit();
+    try testing.expectEqual(null, full.order(&forged));
+    try testing.expectEqual(null, forged.order(&full));
+}
+
+test "a session advanced to an index no longer decrypts what came before it" {
+    var outbound: OutboundSession = .generateDeterministic(@splat(12));
+    defer outbound.deinit();
+    var inbound: InboundSession = try .init(&outbound.sessionKey());
+    defer inbound.deinit();
+    var sent: [4]Sent = undefined;
+    for (&sent) |*s| s.* = try send(&outbound, "message");
+    inbound.advanceTo(2);
+    try testing.expectEqual(2, inbound.firstKnownIndex());
+    inbound.advanceTo(1);
+    try testing.expectEqual(2, inbound.firstKnownIndex());
+    var out: [256]u8 = undefined;
+    try testing.expectError(error.UnknownMessageIndex, inbound.decrypt(sent[1].bytes(), &out));
+    try expectReceived(&inbound, &sent[3], 3, "message");
+    try expectReceived(&inbound, &sent[2], 2, "message");
+}

@@ -35,6 +35,8 @@ const Session = @This();
 /// Whether a message from the other side has decrypted, after which
 /// messages are no longer pre-key messages.
 has_received_message: bool,
+/// The version of Olm the session speaks; libolm's is `v1`.
+version: message.Version,
 alice_identity_key: [32]u8,
 alice_base_key: [32]u8,
 bob_one_time_key: [32]u8,
@@ -139,12 +141,24 @@ pub const CreateError = error{
 };
 
 /// Starts a session with the owner of `their_identity_key`, using one of
-/// their one-time keys, from `outbound_seed_length` random bytes.
+/// their one-time keys, from `outbound_seed_length` random bytes, as
+/// libolm's `olm_create_outbound_session` does: of version `v1`.
 pub fn createOutboundDeterministic(
     account: *const Account,
     their_identity_key: [32]u8,
     their_one_time_key: [32]u8,
     seed: [outbound_seed_length]u8,
+) CreateError!Session {
+    return createOutboundDeterministicWithVersion(account, their_identity_key, their_one_time_key, seed, .v1);
+}
+
+/// `createOutboundDeterministic` for a session of `version`.
+pub fn createOutboundDeterministicWithVersion(
+    account: *const Account,
+    their_identity_key: [32]u8,
+    their_one_time_key: [32]u8,
+    seed: [outbound_seed_length]u8,
+    version: message.Version,
 ) CreateError!Session {
     var base_key = x25519.generateDeterministic(seed[0..32].*);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&base_key));
@@ -157,6 +171,7 @@ pub fn createOutboundDeterministic(
     secret[64..96].* = try x25519.scalarmult(base_key.secret_key, their_one_time_key);
 
     var session: Session = .empty;
+    session.version = version;
     session.alice_identity_key = account.curve25519_key.public_key;
     session.alice_base_key = base_key.public_key;
     session.bob_one_time_key = their_one_time_key;
@@ -182,6 +197,20 @@ pub fn createOutbound(
     return createOutboundDeterministic(account, their_identity_key, their_one_time_key, seed);
 }
 
+/// `createOutboundDeterministicWithVersion` with random bytes from `io`.
+pub fn createOutboundWithVersion(
+    io: std.Io,
+    account: *const Account,
+    their_identity_key: [32]u8,
+    their_one_time_key: [32]u8,
+    version: message.Version,
+) CreateError!Session {
+    var seed: [outbound_seed_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
+    io.random(&seed);
+    return createOutboundDeterministicWithVersion(account, their_identity_key, their_one_time_key, seed, version);
+}
+
 pub const CreateInboundError = CreateError || error{
     /// The pre-key message lacks a key or its message, or a key has the
     /// wrong length.
@@ -201,13 +230,26 @@ pub fn createInbound(
     their_identity_key: ?[32]u8,
     pre_key_message: []const u8,
 ) CreateInboundError!Session {
+    return createInboundWithVersion(account, their_identity_key, pre_key_message, .v1);
+}
+
+/// `createInbound` for a session of `version`. A message of another
+/// version makes a session that cannot decrypt it: `decrypt` fails with
+/// `error.BadMessageVersion`, so a caller that removes the one-time key only
+/// once the message decrypts keeps the key.
+pub fn createInboundWithVersion(
+    account: *const Account,
+    their_identity_key: ?[32]u8,
+    pre_key_message: []const u8,
+    version: message.Version,
+) CreateInboundError!Session {
     const pre_key = message.PreKeyMessage.decode(pre_key_message);
     if (!hasPreKeyFields(pre_key, their_identity_key != null)) return error.BadMessageFormat;
     const alice_identity_key: [32]u8 = if (pre_key.identity_key) |key| key[0..32].* else their_identity_key.?;
     if (their_identity_key) |key| {
         if (!std.mem.eql(u8, &key, &alice_identity_key)) return error.BadMessageKeyId;
     }
-    const inner = message.Message.decode(pre_key.message.?, cipher.mac_length);
+    const inner = message.Message.decode(pre_key.message.?, version.macLength());
     const their_ratchet_key = inner.ratchet_key orelse return error.BadMessageFormat;
     if (their_ratchet_key.len != 32) return error.BadMessageFormat;
 
@@ -222,6 +264,7 @@ pub fn createInbound(
     secret[64..96].* = try x25519.scalarmult(our_one_time_key.key_pair.secret_key, alice_base_key);
 
     var session: Session = .empty;
+    session.version = version;
     session.alice_identity_key = alice_identity_key;
     session.alice_base_key = alice_base_key;
     session.bob_one_time_key = bob_one_time_key;
@@ -286,7 +329,7 @@ pub fn encryptRandomLength(session: *const Session) usize {
 /// `plaintext_length` bytes.
 pub fn encryptedLength(session: *const Session, plaintext_length: usize) usize {
     const counter = if (session.has_sender_chain) session.sender_chain.chain_key.index else 0;
-    const body = message.Message.encodedLength(counter, 32, cipher.ciphertextLength(plaintext_length), cipher.mac_length);
+    const body = message.Message.encodedLength(counter, 32, cipher.ciphertextLength(plaintext_length), session.version.macLength());
     if (session.has_received_message) return body;
     return message.PreKeyMessage.encodedLength(32, body);
 }
@@ -324,15 +367,17 @@ pub fn encryptDeterministic(
     defer keys.deinit();
 
     const ciphertext_length = cipher.ciphertextLength(plaintext.len);
-    const body_length = message.Message.encodedLength(message_key.index, 32, ciphertext_length, cipher.mac_length);
+    const mac_length = session.version.macLength();
+    const body_length = message.Message.encodedLength(message_key.index, 32, ciphertext_length, mac_length);
     const body = if (session.has_received_message)
         out[0..body_length]
     else
         message.PreKeyMessage.encode(out, &session.bob_one_time_key, &session.alice_base_key, &session.alice_identity_key, body_length);
-    const ciphertext = message.Message.encode(body, message_key.index, &session.sender_chain.ratchet_key.public_key, ciphertext_length);
+    const ciphertext = message.Message.encode(body, session.version.toByte(), message_key.index, &session.sender_chain.ratchet_key.public_key, ciphertext_length);
     keys.encrypt(ciphertext, plaintext);
-    const authenticated = body[0 .. body_length - cipher.mac_length];
-    body[authenticated.len..][0..cipher.mac_length].* = keys.authenticate(authenticated);
+    const authenticated = body[0 .. body_length - mac_length];
+    const mac = keys.authenticateFull(authenticated);
+    @memcpy(body[authenticated.len..][0..mac_length], mac[0..mac_length]);
     return .{ .message_type = session.messageType(), .bytes = out[0..length] };
 }
 
@@ -372,7 +417,10 @@ pub const DecryptError = error{
 /// base64, can hold.
 pub fn maxPlaintextLength(message_type: MessageType, bytes: []const u8) DecryptError!usize {
     const body = try messageBody(message_type, bytes);
-    const m = message.Message.decode(body, cipher.mac_length);
+    // A first byte of no version reads as version 1, as libolm reads every
+    // message here.
+    const version: message.Version = message.Version.of(body) orelse .v1;
+    const m = message.Message.decode(body, version.macLength());
     const ciphertext = m.ciphertext orelse return error.BadMessageFormat;
     return cipher.maxPlaintextLength(ciphertext.len);
 }
@@ -389,14 +437,16 @@ fn messageBody(message_type: MessageType, bytes: []const u8) DecryptError![]cons
 /// plaintext. Leaves the session as it was on an error.
 pub fn decrypt(session: *Session, message_type: MessageType, bytes: []const u8, out: []u8) DecryptError![]u8 {
     const body = try messageBody(message_type, bytes);
-    const m = message.Message.decode(body, cipher.mac_length);
-    if (m.version != message.version) return error.BadMessageVersion;
+    // A message of the other version fails as a bad version, as libolm
+    // fails a message of a version it does not know.
+    const m = message.Message.decode(body, session.version.macLength());
+    if (m.version != session.version.toByte()) return error.BadMessageVersion;
     const counter = m.counter orelse return error.BadMessageFormat;
     const ratchet_key = m.ratchet_key orelse return error.BadMessageFormat;
     const ciphertext = m.ciphertext orelse return error.BadMessageFormat;
     if (out.len < cipher.maxPlaintextLength(ciphertext.len)) return error.NoSpaceLeft;
     if (ratchet_key.len != 32) return error.BadMessageFormat;
-    const sealed: Sealed = .{ .authenticated = m.authenticated, .mac = m.mac.?[0..cipher.mac_length], .ciphertext = ciphertext };
+    const sealed: Sealed = .{ .authenticated = m.authenticated, .mac = m.mac.?, .ciphertext = ciphertext };
 
     const chains = session.receiver_chains[0..session.receiver_chain_count];
     const n = for (chains, 0..) |*chain, i| {
@@ -408,13 +458,14 @@ pub fn decrypt(session: *Session, message_type: MessageType, bytes: []const u8, 
 
 const Sealed = struct {
     authenticated: []const u8,
-    mac: *const [cipher.mac_length]u8,
+    /// `Version.macLength` bytes.
+    mac: []const u8,
     ciphertext: []const u8,
 
     fn open(sealed: Sealed, message_key: *const [32]u8, out: []u8) DecryptError!usize {
         var keys: cipher.Keys = .derive(message_key, cipher.info.olm);
         defer keys.deinit();
-        if (!keys.isAuthentic(sealed.authenticated, sealed.mac)) return error.AuthenticationFailed;
+        if (!keys.isAuthenticOfLength(sealed.authenticated, sealed.mac)) return error.AuthenticationFailed;
         return keys.decrypt(out, sealed.ciphertext) catch error.AuthenticationFailed;
     }
 };
@@ -619,8 +670,16 @@ pub fn pickledLength(session: *const Session) usize {
     return pickling.encodedLength(session.rawPickleLength());
 }
 
+pub const PickleError = error{
+    NoSpaceLeft,
+    /// libolm's pickle has no room for a version, so it holds only `v1`
+    /// sessions.
+    UnsupportedVersion,
+};
+
 /// Writes the session's pickle, encrypted under `key`, into `out`.
-pub fn pickle(session: *const Session, key: []const u8, out: []u8) error{NoSpaceLeft}![]u8 {
+pub fn pickle(session: *const Session, key: []const u8, out: []u8) PickleError![]u8 {
+    if (session.version != .v1) return error.UnsupportedVersion;
     const raw_length = session.rawPickleLength();
     if (out.len < pickling.encodedLength(raw_length)) return error.NoSpaceLeft;
     var w: pickling.Writer = .fixed(out[pickling.rawOffset(raw_length)..][0..raw_length]);
@@ -926,4 +985,47 @@ test "a session survives its pickle, skipped keys and all" {
     try testing.expectError(error.AuthenticationFailed, unpickle("wrong", copy[0..pickled.len]));
     @memcpy(copy[0..pickled.len], pickled);
     try testing.expectError(error.InvalidBase64, unpickle("secret", copy[0 .. pickled.len - 1]));
+}
+
+test "a session of version 2 keeps its whole MAC, and a session of the other version refuses its messages" {
+    var alice: Account = .generateDeterministic(@splat(1));
+    defer alice.deinit();
+    var bob: Account = .generateDeterministic(@splat(2));
+    defer bob.deinit();
+    bob.generateOneTimeKeysDeterministic(&.{@splat(3)});
+    const one_time_key = bob.one_time_keys[0].key_pair.public_key;
+    var alice_session = try createOutboundDeterministicWithVersion(&alice, bob.curve25519_key.public_key, one_time_key, @splat(4), .v2);
+    defer alice_session.deinit();
+    var v1_session = try createOutboundDeterministic(&alice, bob.curve25519_key.public_key, one_time_key, @splat(4));
+    defer v1_session.deinit();
+    try testing.expectEqual(v1_session.encryptedLength(5) + 24, alice_session.encryptedLength(5));
+
+    const first = try send(&alice_session, "Hello", 0);
+    // The pre-key message keeps version 1's byte around a message of version 2.
+    try testing.expectEqual(3, first.bytes()[0]);
+    try testing.expectEqual(.v2, message.Version.of(message.PreKeyMessage.decode(first.bytes()).message.?));
+
+    // A session of version 1 cannot read it, so the one-time key stays.
+    var out: [512]u8 = undefined;
+    if (createInbound(&bob, alice.curve25519_key.public_key, first.bytes())) |session| {
+        var wrong = session;
+        defer wrong.deinit();
+        try testing.expectError(error.BadMessageVersion, wrong.decrypt(first.message_type, first.bytes(), &out));
+    } else |err| try testing.expectEqual(error.BadMessageFormat, err);
+
+    var bob_session = try createInboundWithVersion(&bob, alice.curve25519_key.public_key, first.bytes(), .v2);
+    defer bob_session.deinit();
+    try expectReceived(&bob_session, &first, "Hello");
+    try testing.expect(bob.removeOneTimeKey(one_time_key) != null);
+
+    const reply = try send(&bob_session, "Hi", 5);
+    try testing.expectEqual(.message, reply.message_type);
+    try testing.expectEqual(4, reply.bytes()[0]);
+    try expectReceived(&alice_session, &reply, "Hi");
+    // A message of version 1 to a session of version 2 is refused too.
+    const v1_message = try send(&v1_session, "Hello", 0);
+    try testing.expectError(error.BadMessageVersion, bob_session.decrypt(v1_message.message_type, v1_message.bytes(), &out));
+
+    var pickled: [4096]u8 = undefined;
+    try testing.expectError(error.UnsupportedVersion, alice_session.pickle("key", &pickled));
 }

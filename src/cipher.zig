@@ -14,6 +14,9 @@ const HkdfSha256 = @import("crypto/hmac.zig").HkdfSha256;
 
 /// The length of the truncated MAC that ends each message and pickle.
 pub const mac_length = 8;
+/// The length of the whole MAC, which ends a message of version `v2`
+/// (`message.Version`).
+pub const full_mac_length = HmacSha256.mac_length;
 
 /// The HKDF info of each use of the cipher.
 pub const info = struct {
@@ -45,14 +48,31 @@ pub const Keys = struct {
 
     /// The truncated MAC of `data`.
     pub fn authenticate(keys: *const Keys, data: []const u8) [mac_length]u8 {
-        var full: [HmacSha256.mac_length]u8 = undefined;
+        return keys.authenticateFull(data)[0..mac_length].*;
+    }
+
+    /// The whole MAC of `data`.
+    pub fn authenticateFull(keys: *const Keys, data: []const u8) [full_mac_length]u8 {
+        var full: [full_mac_length]u8 = undefined;
         HmacSha256.create(&full, data, &keys.mac_key);
-        return full[0..mac_length].*;
+        return full;
     }
 
     /// Whether `mac` is the truncated MAC of `data`, compared in constant time.
     pub fn isAuthentic(keys: *const Keys, data: []const u8, mac: *const [mac_length]u8) bool {
         return std.crypto.timing_safe.eql([mac_length]u8, keys.authenticate(data), mac.*);
+    }
+
+    /// Whether `mac`, `mac_length` or `full_mac_length` bytes, is the MAC
+    /// of `data` of its length, compared in constant time. Its length is
+    /// public: the message's version fixes it.
+    pub fn isAuthenticOfLength(keys: *const Keys, data: []const u8, mac: []const u8) bool {
+        const expected = keys.authenticateFull(data);
+        return switch (mac.len) {
+            mac_length => std.crypto.timing_safe.eql([mac_length]u8, expected[0..mac_length].*, mac[0..mac_length].*),
+            full_mac_length => std.crypto.timing_safe.eql([full_mac_length]u8, expected, mac[0..full_mac_length].*),
+            else => false,
+        };
     }
 
     /// Decrypts `ciphertext` into `plaintext`, which holds at least as many
