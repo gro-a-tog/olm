@@ -208,6 +208,35 @@ test "keys and signatures match RFC 8032, test 1 and test 3" {
     try testing.expectError(error.SignatureVerificationFailed, verify(kp3.public_key, "af83", sig3));
 }
 
+/// The public key and the signature of "message" that vodozemac 0.12.0
+/// gives for each expanded key in the two tests below: its
+/// `Ed25519Keypair::from_expanded_key` reads a key from a pickle through
+/// ed25519-dalek's `ExpandedSecretKey::from_bytes`, which clamps the
+/// scalar, so a scalar that differs only in the bits clamping sets is the
+/// same key to it.
+const vodozemac_expanded_public_key = "55c9c434f99e057c7b3e2ed9c3ea3f4591f293c23c068b0d581209f3fa860a3d";
+const vodozemac_expanded_signature = "6f90ceb872b9d19d26af8558c5bca3175331b99967f7228e461f5f854c85912917ec06545a759fd144bbe89c326cc00054b592a883f51ec47e88ee89a7e74d07";
+
+fn expectVodozemacExpanded(secret_key: [secret_length]u8) !void {
+    const kp: KeyPair = .fromSecretKey(secret_key);
+    try testing.expectEqualSlices(u8, &hexToBytes(vodozemac_expanded_public_key), &kp.public_key);
+    const signature = kp.sign("message");
+    try testing.expectEqualSlices(u8, &hexToBytes(vodozemac_expanded_signature), &signature);
+    try verify(kp.public_key, "message", signature);
+}
+
+test "an expanded key from a pickle signs as vodozemac does, which clamps its scalar" {
+    // The scalar clamped, then with its three low bits set, then with
+    // bit 254 clear; the prefix the same in each.
+    try expectVodozemacExpanded(hexToBytes("78f2e5730cdea22f7c2f6e8fb926ff738464b20ec61a5b8a1c83f4facecdae706f29a2b768522d5cf0f367747f30ce39c74863278fae6c27e17ce9e30b6ccbd9"));
+    try expectVodozemacExpanded(hexToBytes("7ff2e5730cdea22f7c2f6e8fb926ff738464b20ec61a5b8a1c83f4facecdae706f29a2b768522d5cf0f367747f30ce39c74863278fae6c27e17ce9e30b6ccbd9"));
+    try expectVodozemacExpanded(hexToBytes("78f2e5730cdea22f7c2f6e8fb926ff738464b20ec61a5b8a1c83f4facecdae306f29a2b768522d5cf0f367747f30ce39c74863278fae6c27e17ce9e30b6ccbd9"));
+}
+
+test "an expanded key whose scalar has its top bit set signs as vodozemac does" {
+    try expectVodozemacExpanded(hexToBytes("78f2e5730cdea22f7c2f6e8fb926ff738464b20ec61a5b8a1c83f4facecdaef06f29a2b768522d5cf0f367747f30ce39c74863278fae6c27e17ce9e30b6ccbd9"));
+}
+
 test "signatures agree with std's Ed25519 for the same seed" {
     const seed: [32]u8 = @splat(0x5a);
     const ours = KeyPair.generateDeterministic(seed);
