@@ -78,6 +78,8 @@ const Lacking = enum {
     @"unpickle-megolm-outbound-json",
     @"pickle-megolm-inbound-json",
     @"unpickle-megolm-inbound-json",
+    @"pickle-session-json",
+    @"unpickle-session-json",
     dehydrate,
     rehydrate,
     @"megolm-merge",

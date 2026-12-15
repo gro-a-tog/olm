@@ -73,6 +73,8 @@ pub const Measure = enum {
     @"unpickle-megolm-outbound-json",
     @"pickle-megolm-inbound-json",
     @"unpickle-megolm-inbound-json",
+    @"pickle-session-json",
+    @"unpickle-session-json",
     dehydrate,
     rehydrate,
     @"megolm-merge",
@@ -657,6 +659,16 @@ const measures = struct {
         return unpickleJson(b, &session);
     }
 
+    fn @"pickle-session-json"(b: *Bench) !?f64 {
+        const pair: Pair = try .init(b.io, .v1);
+        return pickleJson(b, &pair.alice_session);
+    }
+
+    fn @"unpickle-session-json"(b: *Bench) !?f64 {
+        const pair: Pair = try .init(b.io, .v1);
+        return unpickleJson(b, &pair.alice_session);
+    }
+
     /// A session from a new outbound session's key, verified.
     fn inboundGroupSession(io: Io) !InboundGroupSession {
         var outbound_session: OutboundGroupSession = .generate(io);
@@ -705,6 +717,7 @@ const measures = struct {
             OutboundGroupSession => std.mem.eql(u8, &value.sessionKey(), &restored.sessionKey()),
             InboundGroupSession => value.is_verified == restored.is_verified and
                 std.mem.eql(u8, &try value.exportAt(value.firstKnownIndex()), &try restored.exportAt(restored.firstKnownIndex())),
+            Session => std.mem.eql(u8, &value.id(), &restored.id()),
             else => @compileError("no check for " ++ @typeName(T)),
         };
         if (!same) return error.WrongPickle;

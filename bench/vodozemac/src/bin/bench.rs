@@ -317,6 +317,39 @@ fn unpickle_session(b: &mut Bench) -> Option<f64> {
     b.end()
 }
 
+/// Fails unless the session's pickle reads back with its ID.
+fn check_session_pickle(session: &Session) {
+    let pickled = session.pickle().encrypt(&PICKLE_KEY);
+    let restored = Session::from_pickle(SessionPickle::from_encrypted(&pickled, &PICKLE_KEY).unwrap());
+    assert_eq!(restored.session_id(), session.session_id());
+}
+
+/// The same work as `pickle-session`, which is also vodozemac's format.
+fn pickle_session_json(b: &mut Bench) -> Option<f64> {
+    let (alice, _bob) = pair(SessionConfig::version_1());
+    check_session_pickle(&alice);
+    if !b.begin() {
+        return None;
+    }
+    for _ in 0..b.count {
+        black_box(alice.pickle().encrypt(&PICKLE_KEY));
+    }
+    b.end()
+}
+
+fn unpickle_session_json(b: &mut Bench) -> Option<f64> {
+    let (alice, _bob) = pair(SessionConfig::version_1());
+    check_session_pickle(&alice);
+    let pickled = alice.pickle().encrypt(&PICKLE_KEY);
+    if !b.begin() {
+        return None;
+    }
+    for _ in 0..b.count {
+        black_box(Session::from_pickle(SessionPickle::from_encrypted(&pickled, &PICKLE_KEY).unwrap()));
+    }
+    b.end()
+}
+
 /// An account with fifty unpublished one-time keys.
 fn account_with_keys() -> Account {
     let mut account = Account::new();
@@ -754,6 +787,8 @@ fn measure(b: &mut Bench, name: &str) -> Option<f64> {
         "unpickle-megolm-outbound-json" => unpickle_megolm_outbound_json(b),
         "pickle-megolm-inbound-json" => pickle_megolm_inbound_json(b),
         "unpickle-megolm-inbound-json" => unpickle_megolm_inbound_json(b),
+        "pickle-session-json" => pickle_session_json(b),
+        "unpickle-session-json" => unpickle_session_json(b),
         "dehydrate" => dehydrate(b),
         "rehydrate" => rehydrate(b),
         "megolm-merge" => megolm_merge(b),

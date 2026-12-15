@@ -45,6 +45,7 @@ pickle-session:20000 unpickle-session:20000 pickle-account:2000 unpickle-account
 pickle-account-json:2000 unpickle-account-json:200
 pickle-megolm-outbound-json:20000 unpickle-megolm-outbound-json:10000
 pickle-megolm-inbound-json:20000 unpickle-megolm-inbound-json:25000
+pickle-session-json:20000 unpickle-session-json:10000
 dehydrate:50000 rehydrate:200
 megolm-each-1:2000 megolm-batch-1:2000 megolm-each-10:200 megolm-batch-10:200
 megolm-each-100:20 megolm-batch-100:20 megolm-each-1000:2 megolm-batch-1000:2
