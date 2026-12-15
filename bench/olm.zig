@@ -25,8 +25,8 @@ const Io = std.Io;
 const olm = @import("olm");
 const Account = olm.Account;
 const Session = olm.Session;
-const OutboundGroupSession = olm.megolm.OutboundSession;
-const InboundGroupSession = olm.megolm.InboundSession;
+const OutboundGroupSession: type = olm.megolm.OutboundSession;
+const InboundGroupSession: type = olm.megolm.InboundSession;
 
 pub const Measure = enum {
     account,
