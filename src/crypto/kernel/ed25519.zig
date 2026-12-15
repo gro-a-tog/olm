@@ -549,7 +549,7 @@ inline fn stackBelow(sp: usize) *volatile [window_length]u8 {
 }
 
 fn expectNoCopy(stack: []const u8, secrets: []const []const u8) !void {
-    for (secrets) |secret| try testing.expect(std.mem.indexOf(u8, stack, secret) == null);
+    for (secrets) |secret| try testing.expect(std.mem.find(u8, stack, secret) == null);
 }
 
 test "signing and making a public key leave no copy of a secret on the stack" {
