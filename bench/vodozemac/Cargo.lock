@@ -719,6 +719,7 @@ dependencies = [
 name = "vodozemac-harness"
 version = "0.0.0"
 dependencies = [
+ "serde_json",
  "vodozemac",
 ]
 

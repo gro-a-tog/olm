@@ -49,7 +49,8 @@ in its doc comment alone, which says where olm meets C.
 
 ## Where olm meets C
 
-olm meets C only at libolm's ABI, in four files:
+olm meets C at libolm's ABI, in four files, and in one more that only a
+test links:
 
 | File | What it is |
 |---|---|
@@ -57,9 +58,12 @@ olm meets C only at libolm's ABI, in four files:
 | `tests/libolm_api.zig` | libolm's C API declared for Zig, under the names of its headers. |
 | `tests/interop/libolm.zig` | The test that this library and libolm read what each other writes. |
 | `bench/c_api.zig` | The benchmark's program on libolm's C API, linked to either C library. |
+| `tests/interop/vodozemac.zig` | The parts of the Zig API that libolm's C API lacks, exported under C names for the test against vodozemac alone, which is a Rust program. Nothing installs it, and it is no part of olm's API. |
 
-Each turns off, below its doc comment, the rules that libolm's names and
-untyped objects break, with the reason. zui keeps such code in an FFI
+Each turns off, below its doc comment, the rules that C's names and
+untyped objects break, with the reason. The last takes each of olm's values
+as a typed pointer, so it casts nothing and turns off only the rule on
+names. zui keeps such code in an FFI
 directory whose `zlinter.zon` turns the rule off. olm departs from that
 because `src/c.zig` is the root of the C library's module and imports the
 library's files by path, which it could not do from a directory of its own.

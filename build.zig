@@ -67,7 +67,7 @@ pub fn build(b: *std.Build) void {
     if (b.package.isRoot()) {
         addLibolmTests(b, target, optimize, shared);
         addLibolmInterop(b, target, optimize, olm);
-        addVodozemacInterop(b, static);
+        addVodozemacInterop(b, target, optimize, static);
         addBenchPrograms(b, target);
         addCtgrind(b);
         addLint(b);
@@ -319,16 +319,46 @@ fn addLibolmInterop(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     step.dependOn(&run.step);
 }
 
-/// Tests that messages, keys and pickles cross between this library's C API
-/// and vodozemac each way, and match byte for byte where both hold the same
-/// state. `bench/vodozemac/cargo.sh` builds vodozemac in its own harness and
-/// target directory, and passes cargo the library's path.
-fn addVodozemacInterop(b: *std.Build, static: *std.Build.Step.Compile) void {
+/// Tests that messages, keys and pickles cross between this library and
+/// vodozemac each way, and match byte for byte where both hold the same
+/// state: through libolm's C API, in `static`, and through the parts of the
+/// Zig API that have no C API yet, which `tests/interop/vodozemac.zig`
+/// exports for this test alone, in a static library of its own that
+/// nothing installs. `bench/vodozemac/cargo.sh` builds vodozemac in its own
+/// harness and target directory, and passes cargo both libraries' paths.
+fn addVodozemacInterop(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    static: *std.Build.Step.Compile,
+) void {
     const step = b.step("interop-vodozemac", "Check that this library and vodozemac 0.12.0 read what each other writes");
+    // Built as `static` is, for the same program: position-independent,
+    // and on the program's libc.
+    const olm = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
+    });
+    addKernels(b, target, optimize, .{ .pic = true }).importInto(olm);
+    const exports = b.addLibrary(.{
+        .linkage = .static,
+        .name = "interop_vodozemac",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/interop/vodozemac.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .pic = true,
+            .imports = &.{.{ .name = "olm", .module = olm }},
+        }),
+    });
     const run = b.addSystemCommand(&.{"sh"});
     run.addFileArg(b.path("bench/vodozemac/cargo.sh"));
     run.addArg("interop");
     run.addArtifactArg(static);
+    run.addArtifactArg(exports);
     run.has_side_effects = true;
     step.dependOn(&run.step);
 }
