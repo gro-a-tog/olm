@@ -15,15 +15,18 @@ const IdentityElementError = std.crypto.errors.IdentityElementError;
 /// clamped `secret_key`, as std's `X25519.scalarmult` does, top bit of
 /// the point ignored and all.
 pub fn scalarmult(secret_key: [32]u8, public_key: [32]u8) IdentityElementError![32]u8 {
-    var s = secret_key;
-    defer std.crypto.secureZero(u8, &s);
-    std.crypto.ecc.Curve25519.scalar.clamp(&s);
-    return ladder(Fe.fromBytes(public_key), &s, 255);
+    return ladder(Fe.fromBytes(public_key), &secret_key, 255);
 }
 
-/// Takes the scalar by pointer, as std's `scalar.clamp` does, so that the
-/// call makes no copy of it that the zeroing above would miss.
-fn ladder(x1: Fe, s: *const [32]u8, comptime bits: usize) IdentityElementError![32]u8 {
+/// Takes the secret key by pointer, as std's `scalar.clamp` takes the
+/// scalar, and clamps it into its own frame, which it zeroes on return, so
+/// that no copy of the scalar outlives the call. The loop reads the scalar
+/// from that frame: read through a pointer instead, it cost 8 instructions
+/// a step more in a release-fast build for a baseline processor.
+fn ladder(x1: Fe, secret_key: *const [32]u8, comptime bits: usize) IdentityElementError![32]u8 {
+    var s = secret_key.*;
+    defer std.crypto.secureZero(u8, &s);
+    std.crypto.ecc.Curve25519.scalar.clamp(&s);
     var x2 = Fe.one;
     var z2 = Fe.zero;
     var x3 = x1;
