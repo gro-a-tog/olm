@@ -487,3 +487,63 @@ test "RFC 8032, test 1 and test 3" {
     try verify(pk3, &hexToBytes("af82"), sig3);
     try testing.expectError(error.SignatureVerificationFailed, verify(pk3, "af83", sig3));
 }
+
+/// The stack pointer of the function this is inlined into, below which
+/// the functions it calls keep their frames, read as std/Thread.zig reads
+/// a segment register.
+inline fn stackPointer() usize {
+    return asm volatile ("movq %%rsp, %[sp]"
+        : [sp] "=r" (-> usize),
+    );
+}
+
+/// How much of the stack below a test's frame it reads: more than three
+/// times what signing writes in a debug build, whose frames hold every
+/// temporary, and over a hundred times what it writes in a release build.
+const window_length = 512 * 1024;
+
+/// The `window_length` bytes below `sp`, through a volatile pointer, so
+/// that the test reads and clears them from its own frame: a function
+/// called to do it would cover the top of them with its own frame.
+inline fn stackBelow(sp: usize) *volatile [window_length]u8 {
+    return @ptrFromInt(sp - window_length);
+}
+
+fn expectNoCopy(stack: []const u8, secrets: []const []const u8) !void {
+    for (secrets) |secret| try testing.expect(std.mem.indexOf(u8, stack, secret) == null);
+}
+
+test "signing and making a public key leave no copy of a secret on the stack" {
+    if (@import("builtin").cpu.arch != .x86_64) return error.SkipZigTest;
+    const stack = try testing.allocator.create([window_length]u8);
+    defer testing.allocator.destroy(stack);
+    var expanded: [64]u8 = undefined;
+    Sha512.hash("a key whose nonce must not outlive its signature", &expanded, .{});
+    scalar.clamp(expanded[0..32]);
+    const msg = "a message to sign";
+    var nonce64: [64]u8 = undefined;
+    var h = Sha512.init(.{});
+    h.update(expanded[32..64]);
+    h.update(msg);
+    h.final(&nonce64);
+    // The nonce as SHA-512's state holds it, in words of the machine's
+    // order, and reduced: with the signature, any copy of it gives the
+    // secret scalar.
+    var nonce_state: [64]u8 = undefined;
+    for (0..8) |i| std.mem.writeInt(u64, nonce_state[8 * i ..][0..8], std.mem.readInt(u64, nonce64[8 * i ..][0..8], .big), .native);
+    const nonce = scalar.reduce64(nonce64);
+    const public_key = publicKey(expanded[0..32].*);
+
+    const sp = stackPointer();
+    for (stackBelow(sp)) |*byte| byte.* = 0;
+    const signature = sign(&expanded, public_key, msg);
+    for (stack, stackBelow(sp)) |*to, from| to.* = from;
+    std.mem.doNotOptimizeAway(&signature);
+    try expectNoCopy(stack, &.{ expanded[0..32], expanded[32..64], &nonce64, &nonce_state, &nonce });
+
+    for (stackBelow(sp)) |*byte| byte.* = 0;
+    const again = publicKey(expanded[0..32].*);
+    for (stack, stackBelow(sp)) |*to, from| to.* = from;
+    std.mem.doNotOptimizeAway(&again);
+    try expectNoCopy(stack, &.{expanded[0..32]});
+}
