@@ -32,7 +32,7 @@ extern fn olm_group_decrypt_batch(
     max_plaintext_lengths: [*]const usize,
     plaintext_lengths: [*]usize,
     message_indexes: ?[*]u32,
-    errors: ?[*]c.enum_OlmErrorCode,
+    errors: ?[*]c.OlmErrorCode,
 ) usize;
 
 const Measure = enum {

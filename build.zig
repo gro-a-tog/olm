@@ -64,7 +64,7 @@ pub fn build(b: *std.Build) void {
 
     // The steps that build the rivals exist only in olm's own build, and
     // each fetches what it needs only when it runs.
-    if (b.isRoot()) {
+    if (b.package.isRoot()) {
         addLibolmTests(b, target, optimize, shared);
         addLibolmInterop(b, target, optimize, olm);
         addVodozemacInterop(b, static);
@@ -267,14 +267,13 @@ fn addLibolmTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
 fn addLibolmInterop(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, olm: *std.Build.Module) void {
     const step = b.step("interop-libolm", "Check that this library and libolm 3.2.16 read what each other writes");
     const libolm = addLibolm(b, step, target) orelse return;
-    const header = libolm.translateApi(b, target, optimize);
     const module = b.createModule(.{
         .root_source_file = b.path("tests/interop/libolm.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "olm", .module = olm },
-            .{ .name = "libolm", .module = header.createModule() },
+            .{ .name = "libolm", .module = libolmApi(b, target, optimize) },
         },
     });
     module.linkLibrary(libolm.library);
@@ -319,8 +318,7 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
     }) });
     step.dependOn(&b.addInstallArtifact(zig_api, .{}).step);
 
-    // One program on libolm's headers, linked to either C library.
-    const header = libolm.translateApi(b, target, .fast);
+    // One program on libolm's API, linked to either C library.
     const c_api = b.createModule(.{
         .root_source_file = b.path("src/c.zig"),
         .target = target,
@@ -334,7 +332,7 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
             .root_source_file = b.path("bench/c_api.zig"),
             .target = target,
             .optimize = .fast,
-            .imports = &.{.{ .name = "libolm", .module = header.createModule() }},
+            .imports = &.{.{ .name = "libolm", .module = libolmApi(b, target, .fast) }},
         });
         // Only this library has the batch call that libolm's header lacks.
         const options = b.addOptions();
@@ -357,21 +355,18 @@ const Libolm = struct {
     /// The release's source tree.
     source: *std.Build.Dependency,
     library: *std.Build.Step.Compile,
-
-    /// libolm's public headers for Zig: its API, SAS and PK, which olm.h
-    /// does not include.
-    fn translateApi(libolm: Libolm, b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Step.TranslateC {
-        const root = b.addWriteFiles().add("libolm.h",
-            \\#include "olm/olm.h"
-            \\#include "olm/sas.h"
-            \\#include "olm/pk.h"
-            \\
-        );
-        const header = b.addTranslateC(.{ .root_source_file = root, .target = target, .optimize = optimize });
-        header.addIncludePath(libolm.source.path("include"));
-        return header;
-    }
 };
+
+/// libolm's C API for Zig (`tests/libolm_api.zig`), which the program that
+/// imports it links to libolm or to this library's C library.
+fn libolmApi(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("tests/libolm_api.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+}
 
 fn addLibolm(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTarget) ?Libolm {
     const libolm = b.dependencyStep(step, "libolm", .{}) orelse return null;
