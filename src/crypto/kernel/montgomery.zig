@@ -112,6 +112,36 @@ test "RFC 7748, section 6.1: both shared secrets" {
     try testing.expectEqualSlices(u8, &shared, &try scalarmult(bob_secret, alice_public));
 }
 
+test "RFC 7748, section 5.2: both vectors, the second with u's top bit set, and one iteration" {
+    // std/crypto/25519/x25519.zig tests the same three.
+    const vectors = [_][3][]const u8{
+        .{
+            "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",
+            "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c",
+            "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+        },
+        .{
+            "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d",
+            "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493",
+            "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
+        },
+        .{
+            "0900000000000000000000000000000000000000000000000000000000000000",
+            "0900000000000000000000000000000000000000000000000000000000000000",
+            "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079",
+        },
+    };
+    for (vectors) |vector| {
+        var secret: [32]u8 = undefined;
+        var public: [32]u8 = undefined;
+        var shared: [32]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&secret, vector[0]);
+        _ = try std.fmt.hexToBytes(&public, vector[1]);
+        _ = try std.fmt.hexToBytes(&shared, vector[2]);
+        try testing.expectEqualSlices(u8, &shared, &try scalarmult(secret, public));
+    }
+}
+
 test "recoverPublicKey gives std's X25519 public keys" {
     var prng: std.Random.DefaultPrng = .init(0x02cd);
     const random = prng.random();
