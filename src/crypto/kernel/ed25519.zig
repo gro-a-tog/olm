@@ -4,13 +4,21 @@
 //!
 //! Signing takes the steps of std's private `Signer`
 //! (std/crypto/25519/ed25519.zig) with `edwards.mulBase`'s table.
-//! Verification accepts exactly what std's `Signature.verifyStrict`
-//! accepts, and refuses the rest, as vodozemac's `verify_strict` does:
-//! a scalar s that is not canonical, a public key that is not canonical,
-//! not on the curve or of small order, and an R that is not the encoding
-//! of [s]B − [k]A or whose x is zero. Since R is compared with the
-//! encoding of a point that the multiplication computed, which is
-//! canonical and on the curve, it needs no decoding of its own.
+//! Verification accepts what ed25519-dalek's `verify_strict`, which
+//! vodozemac calls, accepts, and refuses the rest: a scalar s that is not
+//! canonical, a public key that is not canonical, not on the curve or of
+//! small order, an R of small order, and an R that is not the encoding of
+//! [s]B − [k]A. Since R is compared with the encoding of a point that the
+//! multiplication computed, which is canonical and on the curve, it needs
+//! no decoding of its own, and it is of small order exactly when it is one
+//! of the eight canonical encodings of such points.
+//!
+//! std's `Signature.verifyStrict` refuses only the two of those eight
+//! whose x is zero, so it accepts what the owner of a key with a part of
+//! small order can sign with an R of order 4 or 8, which dalek refuses.
+//! dalek accepts a public key whose y is not canonical and that is not of
+//! small order, which this refuses, as std does; no one can sign for such
+//! a key, since no one knows its discrete logarithm.
 
 const std = @import("std");
 const Sha512 = std.crypto.hash.sha2.Sha512;
@@ -53,6 +61,30 @@ pub fn sign(secret_key: *const [64]u8, public_key: [32]u8, msg: []const u8) [64]
 
 pub const VerifyError = error{SignatureVerificationFailed};
 
+/// The canonical encodings of the eight points of small order: the
+/// identity, the point of order 2, and those of orders 4 and 8.
+const small_order_encodings = [8][32]u8{
+    .{ 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+    .{ 0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f },
+    .{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+    .{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80 },
+    .{ 0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a },
+    .{ 0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0xfa },
+    .{ 0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05 },
+    .{ 0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x85 },
+};
+
+/// Whether `r`, an R that verification compares with the encoding of a
+/// point it computed, names a point of small order, which dalek's
+/// `verify_strict` refuses as R, as std's `rejectLowOrder` refuses such a
+/// point.
+fn isSmallOrder(r: *const [32]u8) bool {
+    for (&small_order_encodings) |encoding| {
+        if (std.mem.eql(u8, &encoding, r)) return true;
+    }
+    return false;
+}
+
 /// A public key decoded for verification: −A, which the verification
 /// adds, after checking that A is canonical, on the curve and not of
 /// small order, as std's `Signature.verifyStrict` checks it. Its layout is
@@ -94,11 +126,9 @@ pub fn verifyWithKey(public_key: PublicKey, msg: []const u8, signature: [64]u8) 
     const r = signature[0..32];
     const s = signature[32..64].*;
     scalar.rejectNonCanonical(s) catch return error.SignatureVerificationFailed;
+    if (isSmallOrder(r)) return error.SignatureVerificationFailed;
     const hram = challenge(r, &public_key.bytes, msg);
     const expected_r = edwards.mulDoubleBaseVartime(hram, public_key.neg_a, s);
-    // std decodes R and refuses one whose x is zero; the encoding of a
-    // point whose x is zero is such an R.
-    if (expected_r.x.isZero()) return error.SignatureVerificationFailed;
     if (!std.mem.eql(u8, &expected_r.toBytesPublic(), r)) return error.SignatureVerificationFailed;
 }
 
@@ -136,8 +166,8 @@ const chunk_length = 64;
 /// Checks each signature of a batch under one key *IN VARIABLE TIME*, and
 /// sets `valid[i]` to whether `signatures[i]` over `msgs[i]` holds. It
 /// accepts and refuses exactly what `verifyWithKey` does, one by one: it
-/// computes the same point [s]B − [k]A for each signature, refuses it
-/// where x is zero, and compares its encoding with R. Only the way
+/// refuses an R of small order, computes the same point [s]B − [k]A for
+/// each signature, and compares its encoding with R. Only the way
 /// differs: the comb, and one inversion for each 64 points by Montgomery's
 /// trick.
 ///
@@ -164,11 +194,12 @@ fn verifyChunk(key: *const BatchKey, msgs: []const []const u8, signatures: []con
     const n = msgs.len;
     for (msgs, signatures, valid, points[0..n]) |msg, signature, *ok, *point| {
         const s = signature[32..64].*;
-        if (scalar.rejectNonCanonical(s)) |_| {
+        const is_canonical = if (scalar.rejectNonCanonical(s)) |_| true else |_| false;
+        if (is_canonical and !isSmallOrder(signature[0..32])) {
             const hram = challenge(signature[0..32], &key.bytes, msg);
             point.* = edwards.mulDoubleBaseComb(hram, &key.neg_a, s).toProjective();
             ok.* = true;
-        } else |_| {
+        } else {
             point.* = .identityElement;
             ok.* = false;
         }
@@ -186,12 +217,6 @@ fn verifyChunk(key: *const BatchKey, msgs: []const []const u8, signatures: []con
         const z_inverse = inverse.mul(products[k]);
         inverse = inverse.mul(p.z);
         if (!valid[k]) continue;
-        // As `verifyWithKey`: no R is the encoding of a point whose x is
-        // zero.
-        if (p.x.isZero()) {
-            valid[k] = false;
-            continue;
-        }
         var encoded = p.y.mul(z_inverse).toBytes();
         encoded[31] ^= @as(u8, @intFromBool(p.x.mul(z_inverse).isNegative())) << 7;
         valid[k] = std.mem.eql(u8, &encoded, signatures[k][0..32]);
@@ -223,6 +248,9 @@ fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
     return bytes;
 }
 
+/// std's `verifyStrict`, which gives the kernel's verdict on every input
+/// but a signature with an R of order 4 or 8 that holds, which only the
+/// owner of a key with a part of small order can make.
 fn stdVerify(public_key: [32]u8, msg: []const u8, signature: [64]u8) bool {
     const pk = Ed25519.PublicKey.fromBytes(public_key) catch return false;
     Ed25519.Signature.fromBytes(signature).verifyStrict(msg, pk) catch return false;
@@ -396,6 +424,17 @@ test "a batch of one, two and none agrees, with each signature spoiled in turn" 
         var spoiled = good;
         spoiled[bit % 2][bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
         try expectBatchAgrees(public_key, &msgs, &spoiled);
+    }
+}
+
+test "the encodings of small order are the eight canonical encodings of points whose eightfold is the identity" {
+    for (small_order_encodings, 0..) |encoding, i| {
+        try StdEdwards25519.rejectNonCanonical(encoding);
+        const p = try StdEdwards25519.fromBytes(encoding);
+        try testing.expectError(error.WeakPublicKey, p.rejectLowOrder());
+        const eightfold = p.clearCofactor();
+        try testing.expect(eightfold.x.isZero() and eightfold.y.equivalent(eightfold.z));
+        for (small_order_encodings[0..i]) |before| try testing.expect(!std.mem.eql(u8, &before, &encoding));
     }
 }
 

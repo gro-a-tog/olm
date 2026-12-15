@@ -195,7 +195,8 @@ pub fn ed25519Sign(secret_key: *const [64]u8, public_key: [32]u8, msg: []const u
     };
 }
 
-/// Strict Ed25519 verification, as std's `verifyStrict`.
+/// Strict Ed25519 verification, as ed25519-dalek's `verify_strict`, which
+/// vodozemac calls.
 pub fn ed25519Verify(public_key: [32]u8, msg: []const u8, signature: [64]u8) VerifyError!void {
     return switch (level()) {
         inline else => |l| Kernel(l).ed25519.verify(public_key, msg, signature),

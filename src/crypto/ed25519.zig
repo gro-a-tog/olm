@@ -8,8 +8,8 @@
 //! signs from it in the steps std's private `Signer` takes. The kernel
 //! (`kernel/ed25519.zig`, by way of `dispatch.zig`) does the arithmetic:
 //! the base point from a table of its multiples, and a verification that
-//! accepts what std's `verifyStrict` accepts, strict as vodozemac's is,
-//! in under half std's instructions.
+//! accepts what vodozemac's accepts, ed25519-dalek's `verify_strict`, in
+//! under half the instructions of std's `verifyStrict`.
 
 const std = @import("std");
 const Sha512 = std.crypto.hash.sha2.Sha512;
@@ -80,8 +80,9 @@ fn publicKey(scalar: [32]u8) [public_length]u8 {
 pub const VerifyError = error{SignatureVerificationFailed};
 
 /// Checks `signature` over `msg` under `public_key`, rejecting
-/// non-canonical encodings and small-order keys, as std's `verifyStrict`
-/// and ed25519-dalek's `verify_strict` do for vodozemac.
+/// non-canonical encodings, a key of small order and an R of small order,
+/// as ed25519-dalek's `verify_strict` does for vodozemac. std's
+/// `verifyStrict` refuses an R of small order only when its x is zero.
 pub fn verify(public_key: [public_length]u8, msg: []const u8, signature: [signature_length]u8) VerifyError!void {
     return dispatch.ed25519Verify(public_key, msg, signature);
 }
