@@ -4,9 +4,11 @@
 //! Olm session between two devices, and `megolm` has the group sessions of
 //! a room. `sas` has the short authentication string that device
 //! verification compares, and `pk` libolm's PK encryption, which key backup
-//! uses, and PK signing, which cross-signing uses. Each has a fixed size and allocates nothing: messages go into
-//! buffers the caller provides, and each operation that needs random bytes
-//! takes an `std.Io` or, in its `Deterministic` form, the bytes.
+//! uses, and PK signing, which cross-signing uses. `ecies` and `hpke` have
+//! vodozemac's secure channels for logging in with a QR code (MSC4108).
+//! Each has a fixed size and allocates nothing: messages go into buffers
+//! the caller provides, and each operation that needs random bytes takes an
+//! `std.Io` or, in its `Deterministic` form, the bytes.
 //!
 //! Beneath them are the primitives std lacks in the form libolm uses (HMAC
 //! and HKDF over SHA-256 that keep their keyed state, AES-256-CBC with
@@ -22,6 +24,8 @@ pub const Session = @import("Session.zig");
 pub const megolm = @import("megolm.zig");
 pub const sas = @import("sas.zig");
 pub const pk = @import("pk.zig");
+pub const ecies = @import("ecies.zig");
+pub const hpke = @import("hpke.zig");
 pub const base64 = @import("base64.zig");
 pub const cipher = @import("cipher.zig");
 pub const message = @import("message.zig");
@@ -57,6 +61,8 @@ test {
     _ = megolm;
     _ = sas;
     _ = pk;
+    _ = ecies;
+    _ = hpke;
     _ = base64;
     _ = cipher;
     _ = message;
