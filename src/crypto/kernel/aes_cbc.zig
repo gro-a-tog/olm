@@ -128,9 +128,8 @@ pub fn decrypt(
 pub const aes256 = struct {
     pub const key_length = aes.Aes256.key_bits / 8;
     /// Whether this build computes AES with the processor's instructions.
-    /// Without them, std's software AES reads its tables at addresses that
-    /// depend on the key and the data, within a cache line or two, as
-    /// `std.options.side_channels_mitigations` sets.
+    /// Without them, it computes AES bitsliced (`aes_soft.zig`), in
+    /// constant time and more slowly.
     pub const has_hardware_support = aes.has_hardware_support;
 
     /// `encrypt` under `key`.

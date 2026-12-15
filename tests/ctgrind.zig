@@ -30,9 +30,8 @@
 //! valgrind cannot run the SHA extensions, so the kernel's build for them
 //! is not checked here; it is the build for x86-64-v3 with std's SHA-256 in
 //! the processor's instructions. A build without AES-NI computes AES in
-//! software, which reads tables at addresses that depend on the secret
-//! (`std/crypto/aes/soft.zig`); the program says so and checks it only
-//! when given the argument `all`, which shows memcheck's reports.
+//! software, bitsliced, and sets its key up without a table
+//! (`src/crypto/kernel/aes_soft.zig`), so AES is checked on every build.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -45,21 +44,19 @@ const declassify = std.crypto.timing_safe.declassify;
 
 pub fn main(init: std.process.Init) !void {
     if (std.valgrind.runningOnValgrind() == 0) std.process.fatal("run this under valgrind, as `zig build ctgrind` does", .{});
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const all = args.len > 1 and std.mem.eql(u8, args[1], "all");
 
     var stdout_buffer: [1024]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writer(init.io, &stdout_buffer);
     const out = &stdout_writer.interface;
 
-    try checkKernel(portable, "the target's kernel", all, out);
+    try checkKernel(portable, "the target's kernel", out);
     if (x86_64_v2_aes != portable) {
         // valgrind's processor runs x86-64-v2 with AES-NI and PCLMUL when
         // the library chose a build at least that high, or the target has
         // them already.
         const target_has_v2_aes = std.Target.x86.featureSetHasAll(builtin.cpu.features, .{ .aes, .pclmul, .sse4_2, .popcnt });
         if (target_has_v2_aes or !std.mem.eql(u8, olm.kernelBuildName(), "the target's")) {
-            try checkKernel(x86_64_v2_aes, "the x86-64-v2 kernel with AES-NI", all, out);
+            try checkKernel(x86_64_v2_aes, "the x86-64-v2 kernel with AES-NI", out);
         } else {
             try out.print("skipped the x86-64-v2 kernel with AES-NI: valgrind's processor lacks a feature it needs\n", .{});
         }
@@ -69,7 +66,7 @@ pub fn main(init: std.process.Init) !void {
         // chose a build at least that high, or the target has it already.
         const target_has_v3 = std.Target.x86.featureSetHasAll(builtin.cpu.features, .{ .aes, .avx2, .bmi2, .fma, .movbe });
         if (target_has_v3 or !std.mem.eql(u8, olm.kernelBuildName(), "the target's")) {
-            try checkKernel(x86_64_v3, "the x86-64-v3 kernel", all, out);
+            try checkKernel(x86_64_v3, "the x86-64-v3 kernel", out);
         } else {
             try out.print("skipped the x86-64-v3 kernel: valgrind's processor lacks a feature it needs\n", .{});
         }
@@ -84,7 +81,7 @@ fn expect(ok: bool, comptime what: []const u8) void {
     if (!ok) std.process.fatal("{s} gave a different result from marked inputs", .{what});
 }
 
-fn checkKernel(comptime Kernel: type, comptime name: []const u8, all: bool, out: *std.Io.Writer) !void {
+fn checkKernel(comptime Kernel: type, comptime name: []const u8, out: *std.Io.Writer) !void {
     var prng: std.Random.DefaultPrng = .init(0xc7);
     const random = prng.random();
     const msg = "a message to sign";
@@ -151,26 +148,21 @@ fn checkKernel(comptime Kernel: type, comptime name: []const u8, all: bool, out:
         Kernel.hmac.HkdfSha256.derive(&marked_okm, "", &marked_secret, "OLM_KEYS");
 
         // AES-256-CBC under the derived key, of a secret plaintext.
-        if (Kernel.aes_cbc.aes256.has_hardware_support or all) {
-            var ciphertext: [Kernel.aes_cbc.paddedLength(expanded.len)]u8 = undefined;
-            Kernel.aes_cbc.aes256.encrypt(okm[0..32].*, &ciphertext, &expanded, okm[64..80].*);
-            var marked_ciphertext: [ciphertext.len]u8 = undefined;
-            Kernel.aes_cbc.aes256.encrypt(marked_okm[0..32].*, &marked_ciphertext, &marked_expanded, marked_okm[64..80].*);
-            declassify(&marked_ciphertext);
-            expect(std.mem.eql(u8, &ciphertext, &marked_ciphertext), "aes_cbc.aes256.encrypt");
-            var plaintext: [ciphertext.len]u8 = undefined;
-            var length = try Kernel.aes_cbc.aes256.decrypt(marked_okm[0..32].*, &plaintext, &ciphertext, marked_okm[64..80].*);
-            declassify(&length);
-            declassify(&plaintext);
-            expect(std.mem.eql(u8, &expanded, plaintext[0..length]), "aes_cbc.aes256.decrypt");
-        }
+        var ciphertext: [Kernel.aes_cbc.paddedLength(expanded.len)]u8 = undefined;
+        Kernel.aes_cbc.aes256.encrypt(okm[0..32].*, &ciphertext, &expanded, okm[64..80].*);
+        var marked_ciphertext: [ciphertext.len]u8 = undefined;
+        Kernel.aes_cbc.aes256.encrypt(marked_okm[0..32].*, &marked_ciphertext, &marked_expanded, marked_okm[64..80].*);
+        declassify(&marked_ciphertext);
+        expect(std.mem.eql(u8, &ciphertext, &marked_ciphertext), "aes_cbc.aes256.encrypt");
+        var plaintext: [ciphertext.len]u8 = undefined;
+        var length = try Kernel.aes_cbc.aes256.decrypt(marked_okm[0..32].*, &plaintext, &ciphertext, marked_okm[64..80].*);
+        declassify(&length);
+        declassify(&plaintext);
+        expect(std.mem.eql(u8, &expanded, plaintext[0..length]), "aes_cbc.aes256.decrypt");
     }
-    try out.print("checked {s}: ed25519, x25519, base64, hmac and hkdf{s}\n", .{
+    try out.print("checked {s}: ed25519, x25519, base64, hmac, hkdf and aes-256-cbc {s}\n", .{
         name,
-        if (Kernel.aes_cbc.aes256.has_hardware_support) ", aes-256-cbc with the processor's AES" else if (all) ", aes-256-cbc in software" else
-            \\; not aes-256-cbc, which this build computes in software,
-            \\  whose tables std reads at addresses that depend on the secret
-        ,
+        if (Kernel.aes_cbc.aes256.has_hardware_support) "with the processor's AES" else "in software",
     });
 }
 

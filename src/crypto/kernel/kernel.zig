@@ -23,5 +23,7 @@ test {
     _ = hmac;
     _ = aes_cbc;
     _ = @import("aes.zig");
+    _ = @import("aes_soft.zig");
+    _ = @import("aes_bitsliced.zig");
     _ = @import("sha256.zig");
 }
