@@ -191,7 +191,10 @@ fn open(session: *InboundSession, parsed: Parsed, out: []u8) DecryptError!Decryp
     defer keys.deinit();
     const mac_length = session.version.macLength();
     const authenticated = parsed.signed[0 .. parsed.signed.len - mac_length];
-    if (!keys.isAuthenticOfLength(authenticated, parsed.signed[authenticated.len..])) return error.AuthenticationFailed;
+    var is_authentic = keys.isAuthenticOfLength(authenticated, parsed.signed[authenticated.len..]);
+    // The caller learns whether the MAC matched, so it is no secret.
+    std.crypto.timing_safe.declassify(&is_authentic);
+    if (!is_authentic) return error.AuthenticationFailed;
     const n = keys.decrypt(out, parsed.ciphertext) catch return error.AuthenticationFailed;
 
     // libolm moves the latest ratchet before the MAC is checked; this moves

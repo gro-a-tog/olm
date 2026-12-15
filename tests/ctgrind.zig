@@ -10,9 +10,12 @@
 //! AES-NI and x86-64-v3, whichever the processor would choose, and the
 //! library's API above them: Ed25519 key generation and
 //! signing, X25519 key generation and shared secrets, base64 of a secret
-//! both ways, HMAC-SHA-256 and HKDF, AES-256-CBC, the cipher's MAC check,
-//! the Megolm ratchet, the short authentication string from key pair to
-//! MACs and their checks, and PK encryption, decryption, pickling and
+//! both ways, HMAC-SHA-256 and HKDF, AES-256-CBC of a message long enough
+//! for the wide decryption of every build and of a wrong padding, the
+//! cipher's MAC check of a right MAC and of a wrong one, the Megolm ratchet
+//! and a group message's decryption, whose MAC check passes and fails, the
+//! short authentication string from key pair to MACs and their checks of
+//! right and wrong MACs, and PK encryption, decryption, pickling and
 //! signing. Of what vodozemac adds, it checks the whole MAC of version 2
 //! and its check, the ordering and merging of group session copies, a
 //! dehydrated device sealed under a marked key from an account of marked
@@ -28,8 +31,12 @@
 //! output (`src/pickle/json.zig`).
 //!
 //! valgrind cannot run the SHA extensions, so the kernel's build for them
-//! is not checked here; it is the build for x86-64-v3 with std's SHA-256 in
-//! the processor's instructions. A build without AES-NI computes AES in
+//! is not checked here, and the program says so; it is the build for
+//! x86-64-v3 with std's SHA-256 in the processor's instructions. On a
+//! processor with them, the dispatch's agreement test
+//! (`src/crypto/dispatch.zig`) and the review's vectors
+//! (`.audit/probes/crypto-review/symmetric/`) check that it gives the
+//! results the other builds give. A build without AES-NI computes AES in
 //! software, bitsliced, and sets its key up without a table
 //! (`src/crypto/kernel/aes_soft.zig`), so AES is checked on every build.
 
@@ -70,6 +77,9 @@ pub fn main(init: std.process.Init) !void {
         } else {
             try out.print("skipped the x86-64-v3 kernel: valgrind's processor lacks a feature it needs\n", .{});
         }
+    }
+    if (builtin.cpu.arch == .x86_64) {
+        try out.print("not checked: the x86-64-v3 kernel with the SHA extensions, which valgrind cannot run\n", .{});
     }
     try checkLibrary(out);
     try checkSasAndPk(out);
@@ -146,6 +156,9 @@ fn checkKernel(comptime Kernel: type, comptime name: []const u8, out: *std.Io.Wr
         Kernel.hmac.HkdfSha256.derive(&okm, "", &secret, "OLM_KEYS");
         var marked_okm: [80]u8 = undefined;
         Kernel.hmac.HkdfSha256.derive(&marked_okm, "", &marked_secret, "OLM_KEYS");
+        var revealed_okm = marked_okm;
+        declassify(&revealed_okm);
+        expect(std.mem.eql(u8, &okm, &revealed_okm), "hmac.HkdfSha256.derive");
 
         // AES-256-CBC under the derived key, of a secret plaintext.
         var ciphertext: [Kernel.aes_cbc.paddedLength(expanded.len)]u8 = undefined;
@@ -159,8 +172,33 @@ fn checkKernel(comptime Kernel: type, comptime name: []const u8, out: *std.Io.Wr
         declassify(&length);
         declassify(&plaintext);
         expect(std.mem.eql(u8, &expanded, plaintext[0..length]), "aes_cbc.aes256.decrypt");
+
+        // A ciphertext whose padding is wrong: a flipped bit in the block
+        // before the last makes the last byte 17.
+        var spoiled = ciphertext;
+        spoiled[spoiled.len - 17] ^= 0x01;
+        expect(Kernel.aes_cbc.aes256.decrypt(marked_okm[0..32].*, &plaintext, &spoiled, marked_okm[64..80].*) == error.InvalidPadding, "aes_cbc.aes256.decrypt of a wrong padding");
+
+        // A secret plaintext long enough that decryption runs the wide
+        // path of every build: groups of 16 blocks in software and of 8
+        // with AES-NI.
+        var long: [300]u8 = undefined;
+        random.bytes(&long);
+        var marked_long = long;
+        classify(&marked_long);
+        var long_ciphertext: [Kernel.aes_cbc.paddedLength(long.len)]u8 = undefined;
+        Kernel.aes_cbc.aes256.encrypt(okm[0..32].*, &long_ciphertext, &long, okm[64..80].*);
+        var marked_long_ciphertext: [long_ciphertext.len]u8 = undefined;
+        Kernel.aes_cbc.aes256.encrypt(marked_okm[0..32].*, &marked_long_ciphertext, &marked_long, marked_okm[64..80].*);
+        declassify(&marked_long_ciphertext);
+        expect(std.mem.eql(u8, &long_ciphertext, &marked_long_ciphertext), "aes_cbc.aes256.encrypt of 300 bytes");
+        var long_plaintext: [long_ciphertext.len]u8 = undefined;
+        length = try Kernel.aes_cbc.aes256.decrypt(marked_okm[0..32].*, &long_plaintext, &long_ciphertext, marked_okm[64..80].*);
+        declassify(&length);
+        declassify(&long_plaintext);
+        expect(std.mem.eql(u8, &long, long_plaintext[0..length]), "aes_cbc.aes256.decrypt of 300 bytes");
     }
-    try out.print("checked {s}: ed25519, x25519, base64, hmac, hkdf and aes-256-cbc {s}\n", .{
+    try out.print("checked {s}: ed25519, x25519, base64, hmac, hkdf, and aes-256-cbc {s}, wide and narrow, with a wrong padding\n", .{
         name,
         if (Kernel.aes_cbc.aes256.has_hardware_support) "with the processor's AES" else "in software",
     });
@@ -228,6 +266,11 @@ fn checkLibrary(out: *std.Io.Writer) !void {
     var is_authentic = marked_keys.isAuthentic(&ciphertext, &mac);
     declassify(&is_authentic);
     expect(is_authentic, "cipher.Keys.isAuthentic");
+    var wrong_mac = mac;
+    wrong_mac[mac.len - 1] ^= 0x80;
+    is_authentic = marked_keys.isAuthentic(&ciphertext, &wrong_mac);
+    declassify(&is_authentic);
+    expect(!is_authentic, "cipher.Keys.isAuthentic of a wrong MAC");
     var decrypted: [ciphertext.len]u8 = undefined;
     var length = try marked_keys.decrypt(&decrypted, &ciphertext);
     declassify(&length);
@@ -250,7 +293,32 @@ fn checkLibrary(out: *std.Io.Writer) !void {
     declassify(marked_ratchet.bytes());
     expect(std.mem.eql(u8, ratchet.bytes(), marked_ratchet.bytes()), "megolm.Ratchet.advanceTo");
 
-    try out.print("checked the library, on the kernel build {s}: ed25519, x25519, base64, the cipher and the megolm ratchet\n", .{olm.kernelBuildName()});
+    // A group message of 300 bytes, which AES decrypts in wide groups,
+    // opened by a session whose ratchet is marked, and by one whose
+    // ratchet is wrong under the right signing key, so that the signature
+    // holds and the MAC check fails.
+    var group: olm.megolm.OutboundSession = .generateDeterministic(@splat(0x21));
+    defer group.deinit();
+    var group_inbound = try olm.megolm.InboundSession.init(&group.sessionKey());
+    var exported = try group_inbound.exportAt(0);
+    group_inbound.deinit();
+    const long_plaintext: [300]u8 = @splat('p');
+    var group_buffer: [512]u8 = undefined;
+    const group_message = try group.encrypt(&long_plaintext, &group_buffer);
+    classify(exported[5..][0..olm.megolm.Ratchet.length]);
+    var marked_inbound = try olm.megolm.InboundSession.import(&exported);
+    defer marked_inbound.deinit();
+    var group_out: [group_buffer.len]u8 = undefined;
+    const opened = try marked_inbound.decrypt(group_message, &group_out);
+    declassify(&group_out);
+    expect(std.mem.eql(u8, &long_plaintext, opened.plaintext), "megolm.InboundSession.decrypt");
+    exported[5] ^= 0x01;
+    var wrong_inbound = try olm.megolm.InboundSession.import(&exported);
+    defer wrong_inbound.deinit();
+    expect(wrong_inbound.decrypt(group_message, &group_out) == error.AuthenticationFailed, "megolm.InboundSession.decrypt of a wrong MAC");
+    std.crypto.secureZero(u8, &exported);
+
+    try out.print("checked the library, on the kernel build {s}: ed25519, x25519, base64, the cipher, the megolm ratchet, and megolm's decryption and its MAC check, passed and failed\n", .{olm.kernelBuildName()});
 }
 
 fn checkSasAndPk(out: *std.Io.Writer) !void {
@@ -284,6 +352,12 @@ fn checkSasAndPk(out: *std.Io.Writer) !void {
     }
     var raw_mac = established.calculateMac("input", info);
     expect(if (marked_established.verifyMac("input", info, raw_mac)) |_| true else |_| false, "sas.Established.verifyMac");
+    var wrong_raw_mac = raw_mac;
+    wrong_raw_mac[0] ^= 0x01;
+    expect(marked_established.verifyMac("input", info, wrong_raw_mac) == error.AuthenticationFailed, "sas.Established.verifyMac of a wrong MAC");
+    var wrong_base64_mac = established.calculateMacBase64("ed25519:ALICEDEVICE", info, .hkdf_hmac_sha256_v2);
+    wrong_base64_mac[0] = if (wrong_base64_mac[0] == 'A') 'B' else 'A';
+    expect(marked_established.verifyMacBase64("ed25519:ALICEDEVICE", info, .hkdf_hmac_sha256_v2, &wrong_base64_mac) == error.AuthenticationFailed, "sas.Established.verifyMacBase64 of a wrong MAC");
     var marked_raw_mac = raw_mac;
     classify(&marked_raw_mac);
     var legacy = olm.sas.encodeMacInPlace(marked_raw_mac);
@@ -376,10 +450,15 @@ fn checkVodozemacParts(out: *std.Io.Writer) !void {
     var marked_mac = marked_keys.authenticateFull(data);
     declassify(&marked_mac);
     expect(std.mem.eql(u8, &mac, &marked_mac), "cipher.Keys.authenticateFull");
+    var wrong_mac = mac;
+    wrong_mac[0] ^= 0x01;
     for ([_]usize{ olm.cipher.mac_length, olm.cipher.full_mac_length }) |length| {
         var is_authentic = marked_keys.isAuthenticOfLength(data, mac[0..length]);
         declassify(&is_authentic);
         expect(is_authentic, "cipher.Keys.isAuthenticOfLength");
+        is_authentic = marked_keys.isAuthenticOfLength(data, wrong_mac[0..length]);
+        declassify(&is_authentic);
+        expect(!is_authentic, "cipher.Keys.isAuthenticOfLength of a wrong MAC");
     }
 
     // Two copies of a group session, whose ratchets are secret: ordered,

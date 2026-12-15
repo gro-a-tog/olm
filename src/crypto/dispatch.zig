@@ -368,13 +368,25 @@ pub fn aes256CbcDecrypt(key: [32]u8, dst: []u8, src: []const u8, iv: [16]u8) Aes
 }
 
 test "each build the processor can run agrees with the target's" {
-    if (target_level == .x86_64_v3_sha) return error.SkipZigTest;
-    const chosen = level();
-    inline for (.{ Level.x86_64_v2_aes, Level.x86_64_v3, Level.x86_64_v3_sha }) |l| {
-        if (@backingInt(l) > @backingInt(target_level) and @backingInt(l) <= @backingInt(chosen)) {
-            try expectSameAsTarget(Kernel(l));
+    // The builds themselves, not `Kernel`'s choice among them, which is the
+    // target's own build for each level the target has: on a target with
+    // the SHA extensions that would compare the target's build with
+    // itself. Other architectures have only the target's build.
+    if (!is_x86_64) return error.SkipZigTest;
+    const runnable = processorLevel();
+    var compared: usize = 0;
+    inline for (.{
+        .{ Level.x86_64_v2_aes, x86_64_v2_aes },
+        .{ Level.x86_64_v3, x86_64_v3 },
+        .{ Level.x86_64_v3_sha, x86_64_v3_sha },
+    }) |build| {
+        if (@backingInt(build[0]) <= @backingInt(runnable)) {
+            try expectSameAsTarget(build[1]);
+            compared += 1;
         }
     }
+    // A processor without AES-NI runs no build but the target's.
+    if (compared == 0) return error.SkipZigTest;
 }
 
 fn expectSameAsTarget(comptime Candidate: type) !void {
@@ -416,12 +428,18 @@ fn expectSameAsTarget(comptime Candidate: type) !void {
         Candidate.hmac.HkdfSha256.derive(&okm_b, "", &secret, "OLM_KEYS");
         try testing.expectEqual(okm_a, okm_b);
 
-        var cipher_a: [portable.aes_cbc.paddedLength(100)]u8 = undefined;
-        var cipher_b: [portable.aes_cbc.paddedLength(100)]u8 = undefined;
-        portable.aes_cbc.aes256.encrypt(secret, &cipher_a, &raw, okm_a[0..16].*);
-        Candidate.aes_cbc.aes256.encrypt(secret, &cipher_b, &raw, okm_a[0..16].*);
+        // Long enough for the wide decryption of every build: groups of 16
+        // blocks in software and of 8 with AES-NI.
+        var long: [300]u8 = undefined;
+        random.bytes(&long);
+        var cipher_a: [portable.aes_cbc.paddedLength(long.len)]u8 = undefined;
+        var cipher_b: [portable.aes_cbc.paddedLength(long.len)]u8 = undefined;
+        portable.aes_cbc.aes256.encrypt(secret, &cipher_a, &long, okm_a[0..16].*);
+        Candidate.aes_cbc.aes256.encrypt(secret, &cipher_b, &long, okm_a[0..16].*);
         try testing.expectEqualSlices(u8, &cipher_a, &cipher_b);
         const n = try Candidate.aes_cbc.aes256.decrypt(secret, &cipher_b, &cipher_b, okm_a[0..16].*);
-        try testing.expectEqualSlices(u8, &raw, cipher_b[0..n]);
+        try testing.expectEqualSlices(u8, &long, cipher_b[0..n]);
+        const m = try portable.aes_cbc.aes256.decrypt(secret, &cipher_a, &cipher_a, okm_a[0..16].*);
+        try testing.expectEqualSlices(u8, &long, cipher_a[0..m]);
     }
 }
