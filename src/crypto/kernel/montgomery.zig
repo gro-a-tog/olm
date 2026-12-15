@@ -18,10 +18,12 @@ pub fn scalarmult(secret_key: [32]u8, public_key: [32]u8) IdentityElementError![
     var s = secret_key;
     defer std.crypto.secureZero(u8, &s);
     std.crypto.ecc.Curve25519.scalar.clamp(&s);
-    return ladder(Fe.fromBytes(public_key), s, 255);
+    return ladder(Fe.fromBytes(public_key), &s, 255);
 }
 
-fn ladder(x1: Fe, s: [32]u8, comptime bits: usize) IdentityElementError![32]u8 {
+/// Takes the scalar by pointer, as std's `scalar.clamp` does, so that the
+/// call makes no copy of it that the zeroing above would miss.
+fn ladder(x1: Fe, s: *const [32]u8, comptime bits: usize) IdentityElementError![32]u8 {
     var x2 = Fe.one;
     var z2 = Fe.zero;
     var x3 = x1;
