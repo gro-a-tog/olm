@@ -241,6 +241,49 @@ pub const SigningKey = union(enum) {
     }
 };
 
+/// A list of at most `capacity` items, as serde writes an `ArrayVec`: a
+/// JSON array. Parsing refuses a longer one, as arrayvec does, and as
+/// `std.json` refuses too many items for an array of fixed length
+/// (`internalParseArray` in `std/json/static.zig`).
+pub fn List(comptime T: type, comptime capacity: usize) type {
+    return struct {
+        buffer: [capacity]T = undefined,
+        len: usize = 0,
+
+        const Self = @This();
+
+        pub const empty: Self = .{};
+
+        pub fn items(list: *const Self) []const T {
+            return list.buffer[0..list.len];
+        }
+
+        /// Adds `item` at the end. Asserts that there is room, as
+        /// `std.ArrayList.appendAssumeCapacity` does.
+        pub fn appendAssumeCapacity(list: *Self, item: T) void {
+            list.buffer[list.len] = item;
+            list.len += 1;
+        }
+
+        pub fn jsonStringify(list: Self, jw: *Stringify) Stringify.Error!void {
+            try jw.beginArray();
+            for (list.items()) |item| try jw.write(item);
+            try jw.endArray();
+        }
+
+        pub fn jsonParse(allocator: std.mem.Allocator, source: *Scanner, options: ParseOptions) ParseError!Self {
+            if (try source.next() != .array_begin) return error.UnexpectedToken;
+            var list: Self = .empty;
+            while (try source.peekNextTokenType() != .array_end) {
+                if (list.len == capacity) return error.LengthMismatch;
+                list.appendAssumeCapacity(try std.json.innerParse(T, allocator, source, options));
+            }
+            _ = try source.next();
+            return list;
+        }
+    };
+}
+
 /// A map keyed by an ID, as serde writes a `BTreeMap<KeyId, V>`: an object
 /// whose keys are the IDs in decimal, in rising order. It holds at most
 /// `capacity` entries; parsing keeps those of the highest IDs, so that an
@@ -350,6 +393,25 @@ test "every byte is written in decimal and read back" {
     try e.writeByte(']');
     try std.testing.expectEqualStrings(e.buffered(), w.buffered());
     try std.testing.expectEqualDeep(b, try parse(Bytes(256), w.buffered()));
+}
+
+test "a list is written as an array, and one longer than its capacity is refused" {
+    const Short = List(u8, 3);
+    var list: Short = .empty;
+    var out: [16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    try write(list, &w);
+    try std.testing.expectEqualStrings("[]", w.buffered());
+    list.appendAssumeCapacity(1);
+    list.appendAssumeCapacity(2);
+    w = .fixed(&out);
+    try write(list, &w);
+    try std.testing.expectEqualStrings("[1,2]", w.buffered());
+    const parsed = try parse(Short, "[1,2,3]");
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, parsed.items());
+    try std.testing.expectError(error.CorruptedPickle, parse(Short, "[1,2,3,4]"));
+    try std.testing.expectError(error.CorruptedPickle, parse(Short, "{}"));
+    try std.testing.expectError(error.CorruptedPickle, parse(Short, "[1,2"));
 }
 
 test "a map keeps its entries in rising order, and the highest IDs when full" {
