@@ -14,8 +14,10 @@
 //! - `versions`: version 2 of Olm and Megolm, through the Zig API.
 //! - `ordering`: ordering, merging and advancing copies of a group
 //!   session, through the Zig API.
+//! - `pickle_json`: vodozemac's own pickle format, JSON, for the account,
+//!   both group sessions and the Olm session, through the Zig API.
 //!
-//! To add a part, such as vodozemac's JSON pickles, ECIES and HPKE, or
+//! To add a part, such as ECIES and HPKE, or
 //! dehydrated devices: export what its checks call from
 //! `tests/interop/vodozemac.zig`, declare those exports in `zig.rs` with a
 //! safe call over each, write the checks in a module of their own with a
@@ -23,6 +25,7 @@
 
 mod c_api;
 mod ordering;
+mod pickle_json;
 mod versions;
 mod zig;
 
@@ -31,7 +34,7 @@ mod zig;
 pub type Check = (&'static str, fn());
 
 /// The checks of each part, in the order they run.
-const PARTS: [&[Check]; 3] = [c_api::CHECKS, versions::CHECKS, ordering::CHECKS];
+const PARTS: [&[Check]; 4] = [c_api::CHECKS, versions::CHECKS, ordering::CHECKS, pickle_json::CHECKS];
 
 fn main() {
     let mut count = 0;

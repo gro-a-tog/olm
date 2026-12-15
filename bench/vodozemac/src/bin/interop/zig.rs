@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn interop_account_deinit(account: *mut c_void);
     fn interop_account_generate(account: *mut c_void, seed: *const [u8; 64]);
     fn interop_account_identity_key(account: *const c_void, curve25519: *mut [u8; 32]);
+    fn interop_account_ed25519_key(account: *const c_void, ed25519: *mut [u8; 32]);
     fn interop_account_generate_one_time_key(account: *mut c_void, seed: *const [u8; 32], public_key: *mut [u8; 32]);
 
     fn interop_session_size() -> usize;
@@ -117,6 +118,21 @@ unsafe extern "C" {
     fn interop_megolm_inbound_order(lhs: *const c_void, rhs: *const c_void) -> *const c_char;
     fn interop_megolm_inbound_merge(merged: *mut c_void, lhs: *const c_void, rhs: *const c_void) -> bool;
     fn interop_megolm_inbound_advance_to(session: *mut c_void, index: u32);
+
+    fn interop_session_unpickle(session: *mut c_void, key: *const u8, key_length: usize, pickled: *mut u8, pickled_length: usize) -> *const c_char;
+
+    fn interop_account_pickled_json_length(account: *const c_void) -> usize;
+    fn interop_account_pickle_json(account: *const c_void, key: *const [u8; 32], pickled: *mut u8, pickled_length: usize, written: *mut usize) -> *const c_char;
+    fn interop_account_unpickle_json(account: *mut c_void, key: *const [u8; 32], pickled: *mut u8, pickled_length: usize) -> *const c_char;
+    fn interop_session_pickled_json_length(session: *const c_void) -> usize;
+    fn interop_session_pickle_json(session: *const c_void, key: *const [u8; 32], pickled: *mut u8, pickled_length: usize, written: *mut usize) -> *const c_char;
+    fn interop_session_unpickle_json(session: *mut c_void, key: *const [u8; 32], pickled: *mut u8, pickled_length: usize) -> *const c_char;
+    fn interop_megolm_outbound_pickled_json_length(session: *const c_void) -> usize;
+    fn interop_megolm_outbound_pickle_json(session: *const c_void, key: *const [u8; 32], pickled: *mut u8, pickled_length: usize, written: *mut usize) -> *const c_char;
+    fn interop_megolm_outbound_unpickle_json(session: *mut c_void, key: *const [u8; 32], pickled: *mut u8, pickled_length: usize) -> *const c_char;
+    fn interop_megolm_inbound_pickled_json_length(session: *const c_void) -> usize;
+    fn interop_megolm_inbound_pickle_json(session: *const c_void, key: *const [u8; 32], pickled: *mut u8, pickled_length: usize, written: *mut usize) -> *const c_char;
+    fn interop_megolm_inbound_unpickle_json(session: *mut c_void, key: *const [u8; 32], pickled: *mut u8, pickled_length: usize) -> *const c_char;
 }
 
 /// What a call that can fail gave: the value, or the name of olm's error.
@@ -146,6 +162,9 @@ struct Kind {
     size: unsafe extern "C" fn() -> usize,
     copy: unsafe extern "C" fn(*mut c_void, *const c_void),
     deinit: unsafe extern "C" fn(*mut c_void),
+    pickled_json_length: unsafe extern "C" fn(*const c_void) -> usize,
+    pickle_json: unsafe extern "C" fn(*const c_void, *const [u8; 32], *mut u8, usize, *mut usize) -> *const c_char,
+    unpickle_json: unsafe extern "C" fn(*mut c_void, *const [u8; 32], *mut u8, usize) -> *const c_char,
 }
 
 /// One of olm's values in memory of its own: zeroed until a call writes
@@ -169,6 +188,24 @@ impl Value {
     fn ptr_mut(&mut self) -> *mut c_void {
         self.memory.as_mut_ptr().cast()
     }
+
+    /// `pickleJson`: vodozemac's pickle format, sealed under `key`.
+    fn pickle_json(&self, key: &[u8; 32]) -> Result<String> {
+        let mut pickled = vec![0; unsafe { (self.kind.pickled_json_length)(self.ptr()) }];
+        let mut written = 0;
+        result(unsafe { (self.kind.pickle_json)(self.ptr(), key, pickled.as_mut_ptr(), pickled.len(), &mut written) })?;
+        pickled.truncate(written);
+        Ok(String::from_utf8(pickled).unwrap())
+    }
+
+    /// `unpickleJson`, which reads a copy of `pickled`, since it decrypts
+    /// in place.
+    fn unpickle_json(kind: &'static Kind, key: &[u8; 32], pickled: &str) -> Result<Value> {
+        let mut value = Value::new(kind);
+        let mut copy = pickled.as_bytes().to_vec();
+        result(unsafe { (kind.unpickle_json)(value.ptr_mut(), key, copy.as_mut_ptr(), copy.len()) })?;
+        Ok(value)
+    }
 }
 
 impl Clone for Value {
@@ -185,10 +222,59 @@ impl Drop for Value {
     }
 }
 
-static ACCOUNT: Kind = Kind { size: interop_account_size, copy: interop_account_copy, deinit: interop_account_deinit };
-static SESSION: Kind = Kind { size: interop_session_size, copy: interop_session_copy, deinit: interop_session_deinit };
-static OUTBOUND: Kind = Kind { size: interop_megolm_outbound_size, copy: interop_megolm_outbound_copy, deinit: interop_megolm_outbound_deinit };
-static INBOUND: Kind = Kind { size: interop_megolm_inbound_size, copy: interop_megolm_inbound_copy, deinit: interop_megolm_inbound_deinit };
+static ACCOUNT: Kind = Kind {
+    size: interop_account_size,
+    copy: interop_account_copy,
+    deinit: interop_account_deinit,
+    pickled_json_length: interop_account_pickled_json_length,
+    pickle_json: interop_account_pickle_json,
+    unpickle_json: interop_account_unpickle_json,
+};
+static SESSION: Kind = Kind {
+    size: interop_session_size,
+    copy: interop_session_copy,
+    deinit: interop_session_deinit,
+    pickled_json_length: interop_session_pickled_json_length,
+    pickle_json: interop_session_pickle_json,
+    unpickle_json: interop_session_unpickle_json,
+};
+static OUTBOUND: Kind = Kind {
+    size: interop_megolm_outbound_size,
+    copy: interop_megolm_outbound_copy,
+    deinit: interop_megolm_outbound_deinit,
+    pickled_json_length: interop_megolm_outbound_pickled_json_length,
+    pickle_json: interop_megolm_outbound_pickle_json,
+    unpickle_json: interop_megolm_outbound_unpickle_json,
+};
+static INBOUND: Kind = Kind {
+    size: interop_megolm_inbound_size,
+    copy: interop_megolm_inbound_copy,
+    deinit: interop_megolm_inbound_deinit,
+    pickled_json_length: interop_megolm_inbound_pickled_json_length,
+    pickle_json: interop_megolm_inbound_pickle_json,
+    unpickle_json: interop_megolm_inbound_unpickle_json,
+};
+
+/// The calls of vodozemac's pickle format, which each of olm's values has:
+/// `pickleJson` and `unpickleJson`, sealed under a 32-byte key.
+macro_rules! json_pickle {
+    ($type:ident, $kind:ident) => {
+        impl $type {
+            pub fn pickle_json(&self, key: &[u8; 32]) -> Result<String> {
+                self.0.pickle_json(key)
+            }
+
+            pub fn unpickle_json(key: &[u8; 32], pickled: &str) -> Result<$type> {
+                Ok($type(Value::unpickle_json(&$kind, key, pickled)?))
+            }
+        }
+    };
+}
+
+json_pickle!(Account, ACCOUNT);
+json_pickle!(Session, SESSION);
+json_pickle!(OutboundSession, OUTBOUND);
+json_pickle!(InboundSession, INBOUND);
 
 /// `olm.Account`.
 pub struct Account(Value);
@@ -204,6 +290,13 @@ impl Account {
     pub fn identity_key(&self) -> [u8; 32] {
         let mut key = [0; 32];
         unsafe { interop_account_identity_key(self.0.ptr(), &mut key) };
+        key
+    }
+
+    /// The Ed25519 identity key.
+    pub fn ed25519_key(&self) -> [u8; 32] {
+        let mut key = [0; 32];
+        unsafe { interop_account_ed25519_key(self.0.ptr(), &mut key) };
         key
     }
 
@@ -290,6 +383,14 @@ impl Session {
         })?;
         plaintext.truncate(written);
         Ok(plaintext)
+    }
+
+    /// Reads libolm's pickle.
+    pub fn unpickle(key: &[u8], pickled: &str) -> Result<Session> {
+        let mut session = Session(Value::new(&SESSION));
+        let mut copy = pickled.as_bytes().to_vec();
+        result(unsafe { interop_session_unpickle(session.0.ptr_mut(), key.as_ptr(), key.len(), copy.as_mut_ptr(), copy.len()) })?;
+        Ok(session)
     }
 
     /// libolm's pickle, which holds only sessions of version 1.

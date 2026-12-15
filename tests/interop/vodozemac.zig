@@ -32,6 +32,7 @@ const Session = olm.Session;
 const OutboundSession = olm.megolm.OutboundSession;
 const InboundSession = olm.megolm.InboundSession;
 const Version = olm.message.Version;
+const json = olm.pickle.json;
 
 /// What a call that can fail returns: null, or its error's name.
 const Result = ?[*:0]const u8;
@@ -109,6 +110,10 @@ export fn interop_account_generate(account: *Account, seed: *const [Account.seed
 
 export fn interop_account_identity_key(account: *const Account, curve25519: *[32]u8) void {
     curve25519.* = account.identityKeys().curve25519;
+}
+
+export fn interop_account_ed25519_key(account: *const Account, ed25519: *[32]u8) void {
+    ed25519.* = account.identityKeys().ed25519;
 }
 
 /// Makes one one-time key from `seed` and writes its public key.
@@ -230,6 +235,12 @@ export fn interop_session_pickle(
     return null;
 }
 
+/// Reads libolm's pickle, decrypting `pickled` in place.
+export fn interop_session_unpickle(session: *Session, key: [*]const u8, key_length: usize, pickled: [*]u8, pickled_length: usize) Result {
+    session.* = Session.unpickle(constBytes(key, key_length), bytes(pickled, pickled_length)) catch |err| return @errorName(err);
+    return null;
+}
+
 // Megolm sessions of either version.
 
 export fn interop_megolm_session_key_length() usize {
@@ -347,4 +358,45 @@ export fn interop_megolm_inbound_merge(merged: *InboundSession, lhs: *const Inbo
 
 export fn interop_megolm_inbound_advance_to(session: *InboundSession, index: u32) void {
     session.advanceTo(index);
+}
+
+// vodozemac's pickle format, which each value has.
+
+comptime {
+    exportJsonPickle("account", Account);
+    exportJsonPickle("session", Session);
+    exportJsonPickle("megolm_outbound", OutboundSession);
+    exportJsonPickle("megolm_inbound", InboundSession);
+}
+
+/// Exports `pickledJsonLength`, `pickleJson` and `unpickleJson` of `T`, as
+/// `exportValue` exports the calls every value has. The key is the 32
+/// bytes vodozemac's `encrypt` takes, and `unpickle_json` decrypts the
+/// pickle in place, as `unpickleJson` does.
+fn exportJsonPickle(comptime name: []const u8, comptime T: type) void {
+    const Exports = struct {
+        fn pickledLength(value: *const T) callconv(.c) usize {
+            return value.pickledJsonLength();
+        }
+
+        fn pickle(
+            value: *const T,
+            key: *const [json.key_length]u8,
+            pickled: [*]u8,
+            pickled_length: usize,
+            written: *usize,
+        ) callconv(.c) Result {
+            const out = value.pickleJson(key, bytes(pickled, pickled_length)) catch |err| return @errorName(err);
+            written.* = out.len;
+            return null;
+        }
+
+        fn unpickle(value: *T, key: *const [json.key_length]u8, pickled: [*]u8, pickled_length: usize) callconv(.c) Result {
+            value.* = T.unpickleJson(key, bytes(pickled, pickled_length)) catch |err| return @errorName(err);
+            return null;
+        }
+    };
+    @export(&Exports.pickledLength, .{ .name = "interop_" ++ name ++ "_pickled_json_length" });
+    @export(&Exports.pickle, .{ .name = "interop_" ++ name ++ "_pickle_json" });
+    @export(&Exports.unpickle, .{ .name = "interop_" ++ name ++ "_unpickle_json" });
 }
