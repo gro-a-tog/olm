@@ -15,6 +15,11 @@
 //! `sas`, `pk-encrypt`, `pk-decrypt` and `pk-sign` are those of
 //! `bench/olm.zig`, with every key, MAC and message in base64 as libolm's
 //! calls take and give them.
+//!
+//! libolm's C API has no call for the parts of vodozemac that libolm lacks,
+//! and `Lacking` lists their measures in `bench/olm.zig`. Run with one, the
+//! program prints `none` and runs nothing, which `bench/run.sh` reads as a
+//! measure it lacks.
 
 // zlinter-disable no_c_outside_ffi - calls libolm's C API, whose objects are memory the caller passes untyped
 
@@ -57,6 +62,31 @@ const Measure = enum {
     @"pk-decrypt",
     @"pk-sign",
     memory,
+};
+
+/// The measures of `bench/olm.zig` that libolm's C API has no call for:
+/// sessions of version 2, vodozemac's pickles, dehydrated devices, merging
+/// group sessions, and the secure channels of a QR login.
+const Lacking = enum {
+    @"olm-encrypt-v2",
+    @"olm-decrypt-v2",
+    @"megolm-encrypt-v2",
+    @"megolm-decrypt-v2",
+    @"pickle-account-json",
+    @"unpickle-account-json",
+    @"pickle-megolm-outbound-json",
+    @"unpickle-megolm-outbound-json",
+    @"pickle-megolm-inbound-json",
+    @"unpickle-megolm-inbound-json",
+    dehydrate,
+    rehydrate,
+    @"megolm-merge",
+    @"ecies-establish",
+    @"ecies-encrypt",
+    @"ecies-decrypt",
+    @"hpke-establish",
+    @"hpke-seal",
+    @"hpke-open",
 };
 
 /// A measure that decrypts `messages` messages of one session in each
@@ -134,7 +164,9 @@ pub fn main(init: std.process.Init) !void {
     var stdout_buffer: [256]u8 = undefined;
     var stdout_writer = Io.File.stdout().writer(init.io, &stdout_buffer);
     const stdout = &stdout_writer.interface;
-    if (Many.parse(args[1])) |many| {
+    if (std.meta.stringToEnum(Lacking, args[1]) != null) {
+        try stdout.writeAll("none\n");
+    } else if (Many.parse(args[1])) |many| {
         if (try measures.decryptMany(&bench, many)) |ns| try stdout.print("{d:.1}\n", .{ns});
     } else {
         const measure = std.meta.stringToEnum(Measure, args[1]) orelse std.process.fatal("no measure {s}", .{args[1]});
