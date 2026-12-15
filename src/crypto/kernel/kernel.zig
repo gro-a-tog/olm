@@ -26,4 +26,5 @@ test {
     _ = @import("aes_soft.zig");
     _ = @import("aes_bitsliced.zig");
     _ = @import("sha256.zig");
+    _ = @import("stack.zig");
 }

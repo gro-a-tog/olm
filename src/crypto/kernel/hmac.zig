@@ -17,7 +17,37 @@
 //! Callers outside the kernel keep a MAC's state as `state_bytes`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Sha256 = @import("sha256.zig").Sha256;
+const stack = @import("stack.zig");
+
+/// How many bytes of stack below their caller the calls of this file that
+/// hash a key (`HmacSha256.create`, `HkdfSha256`'s calls and
+/// `state_bytes.init`) may write, which each of them overwrites after it
+/// (`stack.zig`): the deepest that the test "each call that takes a key
+/// burns the stack it reaches" measured in each optimize mode, on each build
+/// of the kernel for x86-64 and on the native processor, with room to spare.
+/// On 2026-12-15 the deepest was `HkdfSha256.derive`'s: 7,985 bytes in
+/// Debug, 1,920 in ReleaseSafe, 1,584 in ReleaseFast and 1,728 in
+/// ReleaseSmall.
+const keying_burn_length = switch (builtin.mode) {
+    .debug => 10 * 1024,
+    .safe => 2560,
+    .fast => 2048,
+    .small => 2560,
+};
+
+/// The same for the calls that only go on from a keyed state
+/// (`state_bytes.update`, `final` and `mac`), which reach less deep, so that
+/// a ratchet's step, which makes two MACs under one key, overwrites less. On
+/// 2026-12-15 the deepest was `state_bytes.mac`'s: 5,937 bytes in Debug, 688
+/// in ReleaseSafe, 704 in ReleaseFast and 832 in ReleaseSmall.
+const keyed_burn_length = switch (builtin.mode) {
+    .debug => 8 * 1024,
+    .safe => 1024,
+    .fast => 1024,
+    .small => 1280,
+};
 
 /// HMAC-SHA-256 (RFC 2104).
 pub const HmacSha256 = struct {
@@ -31,8 +61,12 @@ pub const HmacSha256 = struct {
 
     /// Computes the MAC of `msg` under `key` into `out`, which may be
     /// `key`, as a ratchet's step replaces its key, and overwrites the
-    /// states after.
+    /// states after, and the stack the call used.
     pub fn create(out: *[mac_length]u8, msg: []const u8, key: []const u8) void {
+        stack.callThenBurn(keying_burn_length, createInner, .{ out, msg, key });
+    }
+
+    fn createInner(out: *[mac_length]u8, msg: []const u8, key: []const u8) void {
         var ctx: HmacSha256 = .init(key);
         defer ctx.deinit();
         ctx.update(msg);
@@ -106,14 +140,27 @@ pub const HkdfSha256 = struct {
 
     /// Returns a pseudorandom key from a salt and the input keying material.
     pub fn extract(salt: []const u8, ikm: []const u8) [prk_length]u8 {
+        return stack.callThenBurn(keying_burn_length, extractInner, .{ salt, ikm });
+    }
+
+    /// Fills `out` with key material derived from `prk` and the context `ctx`.
+    pub fn expand(out: []u8, ctx: []const u8, prk: [prk_length]u8) void {
+        stack.callThenBurn(keying_burn_length, expandInner, .{ out, ctx, prk });
+    }
+
+    /// Extract and expand in one call.
+    pub fn derive(out: []u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
+        stack.callThenBurn(keying_burn_length, deriveInner, .{ out, salt, ikm, ctx });
+    }
+
+    fn extractInner(salt: []const u8, ikm: []const u8) [prk_length]u8 {
         var ctx: HmacSha256 = if (salt.len == 0) zero_salt else .init(salt);
         defer ctx.deinit();
         ctx.update(ikm);
         return ctx.finalResult();
     }
 
-    /// Fills `out` with key material derived from `prk` and the context `ctx`.
-    pub fn expand(out: []u8, ctx: []const u8, prk: [prk_length]u8) void {
+    fn expandInner(out: []u8, ctx: []const u8, prk: [prk_length]u8) void {
         std.lang.assert(out.len <= prk_length * 255);
         var keyed: HmacSha256 = .init(&prk);
         defer keyed.deinit();
@@ -134,35 +181,51 @@ pub const HkdfSha256 = struct {
         }
     }
 
-    /// Extract and expand in one call.
-    pub fn derive(out: []u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
-        var prk = extract(salt, ikm);
+    fn deriveInner(out: []u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
+        var prk = extractInner(salt, ikm);
         defer std.crypto.secureZero(u8, &prk);
-        expand(out, ctx, prk);
+        expandInner(out, ctx, prk);
     }
 };
 
 /// An `HmacSha256` as bytes, which callers outside the kernel keep, since
 /// its builds share no types. A state stays with the build that made it,
 /// as `src/crypto/dispatch.zig` chooses one build for good, and the builds
-/// agree on its size, which that file checks.
+/// agree on its size, which that file checks. Each call overwrites the
+/// stack it used after it.
 pub const state_bytes = struct {
     pub const length = @sizeOf(HmacSha256);
     pub const alignment = @alignOf(HmacSha256);
 
     pub fn init(state: *align(alignment) [length]u8, key: []const u8) void {
-        std.mem.bytesAsValue(HmacSha256, state).* = .init(key);
+        stack.callThenBurn(keying_burn_length, initInner, .{ state, key });
     }
 
     pub fn update(state: *align(alignment) [length]u8, msg: []const u8) void {
-        std.mem.bytesAsValue(HmacSha256, state).update(msg);
+        stack.callThenBurn(keyed_burn_length, updateInner, .{ state, msg });
     }
 
     pub fn final(state: *align(alignment) [length]u8, out: *[HmacSha256.mac_length]u8) void {
-        std.mem.bytesAsValue(HmacSha256, state).final(out);
+        stack.callThenBurn(keyed_burn_length, finalInner, .{ state, out });
     }
 
     pub fn mac(state: *align(alignment) const [length]u8, msg: []const u8) [HmacSha256.mac_length]u8 {
+        return stack.callThenBurn(keyed_burn_length, macInner, .{ state, msg });
+    }
+
+    fn initInner(state: *align(alignment) [length]u8, key: []const u8) void {
+        std.mem.bytesAsValue(HmacSha256, state).* = .init(key);
+    }
+
+    fn updateInner(state: *align(alignment) [length]u8, msg: []const u8) void {
+        std.mem.bytesAsValue(HmacSha256, state).update(msg);
+    }
+
+    fn finalInner(state: *align(alignment) [length]u8, out: *[HmacSha256.mac_length]u8) void {
+        std.mem.bytesAsValue(HmacSha256, state).final(out);
+    }
+
+    fn macInner(state: *align(alignment) const [length]u8, msg: []const u8) [HmacSha256.mac_length]u8 {
         return std.mem.bytesAsValue(HmacSha256, state).mac(msg);
     }
 };
@@ -186,6 +249,24 @@ test "a state kept as bytes gives the MAC of the state itself" {
     var out: [HmacSha256.mac_length]u8 = undefined;
     state_bytes.final(&state, &out);
     try testing.expectEqual(keyed.mac("message"), out);
+}
+
+test "each call that takes a key burns the stack it reaches" {
+    // A key longer than a block, which is hashed first, and messages that
+    // cross blocks.
+    const key: [131]u8 = @splat(0xaa);
+    const msg: [200]u8 = @splat('m');
+    var out: [32]u8 = undefined;
+    try stack.expectWithin(keying_burn_length, HmacSha256.createInner, .{ &out, &msg, &key });
+    var okm: [80]u8 = undefined;
+    try stack.expectWithin(keying_burn_length, HkdfSha256.extractInner, .{ &key, &msg });
+    try stack.expectWithin(keying_burn_length, HkdfSha256.expandInner, .{ &okm, &msg, out });
+    try stack.expectWithin(keying_burn_length, HkdfSha256.deriveInner, .{ &okm, &key, &msg, &msg });
+    var state: [state_bytes.length]u8 align(state_bytes.alignment) = undefined;
+    try stack.expectWithin(keying_burn_length, state_bytes.initInner, .{ &state, &key });
+    try stack.expectWithin(keyed_burn_length, state_bytes.macInner, .{ &state, &msg });
+    try stack.expectWithin(keyed_burn_length, state_bytes.updateInner, .{ &state, &msg });
+    try stack.expectWithin(keyed_burn_length, state_bytes.finalInner, .{ &state, &out });
 }
 
 test HmacSha256 {
