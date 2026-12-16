@@ -642,7 +642,9 @@ pub inline fn unpickleJson(key: *const [json.key_length]u8, pickled: []u8) Unpic
 }
 
 fn unpickleJsonInner(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!Account {
-    var p = try json.unpickle(JsonPickle, key, pickled);
+    var nesting: [json.nesting_length]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&nesting);
+    var p = try json.unpickle(JsonPickle, fba.allocator(), key, pickled);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&p));
     return fromJsonPickle(&p);
 }
@@ -1150,7 +1152,7 @@ test "an account's pickle in vodozemac's format refuses IDs past 32 bits, and ke
         try raw.writeAll("]");
     }
     try raw.writeAll("}},\"fallback_keys\":{\"key_id\":0,\"fallback_key\":null,\"previous_fallback_key\":null}}");
-    var parsed = try json.parse(JsonPickle, raw.buffered());
+    var parsed = try json.parse(JsonPickle, testing.allocator, raw.buffered());
     var many = try fromJsonPickle(&parsed);
     defer many.deinit();
     try testing.expectEqual(max_one_time_keys, many.one_time_key_count);
@@ -1160,14 +1162,14 @@ test "an account's pickle in vodozemac's format refuses IDs past 32 bits, and ke
 }
 
 test "an account's one-time keys in vodozemac's format take the older name of the next ID, and refuse a field given twice or left out" {
-    const keys = try json.parse(OneTimeKeysJson, "{\"key_id\":2,\"other\":[1],\"public_keys\":{},\"private_keys\":{}}");
+    const keys = try json.parse(OneTimeKeysJson, testing.allocator, "{\"key_id\":2,\"other\":[1],\"public_keys\":{},\"private_keys\":{}}");
     try testing.expectEqual(2, keys.next_key_id);
     for ([_][]const u8{
         "{\"next_key_id\":1,\"key_id\":2,\"public_keys\":{},\"private_keys\":{}}",
         "{\"next_key_id\":1,\"public_keys\":{},\"public_keys\":{},\"private_keys\":{}}",
         "{\"next_key_id\":1,\"public_keys\":{}}",
         "{\"next_key_id\":1.0,\"public_keys\":{},\"private_keys\":{}}",
-    }) |bad| try testing.expectError(error.CorruptedPickle, json.parse(OneTimeKeysJson, bad));
+    }) |bad| try testing.expectError(error.CorruptedPickle, json.parse(OneTimeKeysJson, testing.allocator, bad));
 }
 
 test "an account dehydrates as vodozemac dehydrates it, byte for byte, and rehydrates what vodozemac wrote" {

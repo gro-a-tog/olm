@@ -1077,12 +1077,29 @@ const ReceiverChainJson = struct {
     ratchet_count: RatchetCountJson = .unknown,
 };
 
-/// The session as vodozemac's pickle holds it. vodozemac's order of the
-/// receiver chains is ours turned round, the oldest first, but for those
-/// from libolm's pickle (`libolm_chain_count`), which come first and in
-/// our order. A session with no chain at all writes an inactive ratchet on
-/// a ratchet key of zeros, which `pickleJson` refuses.
-fn jsonPickle(session: *const Session) JsonPickle {
+/// Where a session's mirror (`jsonPickle`) keeps the items of its lists:
+/// room for its chains, and for its skipped keys, of which it keeps forty
+/// in all.
+const JsonStorage = struct {
+    chains: [max_receiver_chains]ReceiverChainJson,
+    keys: [max_skipped_message_keys]IndexedKeyJson,
+};
+
+/// The bytes that `unpickleJson` parses vodozemac's pickle with: the
+/// scanner's nesting, and room for as many chains as vodozemac's pickle
+/// holds and for forty skipped keys on each, with what aligning each list
+/// may cost.
+const json_scratch_length = json.nesting_length +
+    max_receiver_chains * (@sizeOf(ReceiverChainJson) + max_skipped_message_keys * @sizeOf(IndexedKeyJson)) +
+    (1 + max_receiver_chains) * @alignOf(ReceiverChainJson);
+
+/// The session as vodozemac's pickle holds it, with the items of its lists
+/// in `storage`. vodozemac's order of the receiver chains is ours turned
+/// round, the oldest first, but for those from libolm's pickle
+/// (`libolm_chain_count`), which come first and in our order. A session
+/// with no chain at all writes an inactive ratchet on a ratchet key of
+/// zeros, which `pickleJson` refuses.
+fn jsonPickle(session: *const Session, storage: *JsonStorage) JsonPickle {
     var pickled: JsonPickle = .{
         .session_keys = .{
             .identity_key = .{ .bytes = session.alice_identity_key },
@@ -1102,39 +1119,44 @@ fn jsonPickle(session: *const Session) JsonPickle {
             .ratchet_key = .{ .bytes = if (session.receiver_chain_count > 0) session.receiver_chains[0].ratchet_key else @splat(0) },
             .ratchet_count = .{ .count = session.ratchet_count },
         } },
-        .receiving_chains = .{ .inner = .empty },
+        .receiving_chains = .{ .inner = .initBuffer(&storage.chains) },
         .config = .of(session.version),
     };
     const n = session.receiver_chain_count;
     const from_libolm = session.libolm_chain_count;
+    var keys: []IndexedKeyJson = &storage.keys;
     for (0..n) |place| {
         const i = if (place < from_libolm) n - from_libolm + place else n - 1 - place;
-        pickled.receiving_chains.inner.appendAssumeCapacity(session.receiverChainJson(@intCast(i)));
+        pickled.receiving_chains.inner.list.appendAssumeCapacity(session.receiverChainJson(@intCast(i), &keys));
     }
     return pickled;
 }
 
 /// The receiver chain at `position`, with its skipped keys in vodozemac's
 /// order: those from libolm's pickle (`libolm_skipped_count`), the newest
-/// first, then the rest, the oldest first.
-fn receiverChainJson(session: *const Session, position: u8) ReceiverChainJson {
+/// first, then the rest, the oldest first. They go at the start of `keys`,
+/// which moves past them, in a list with room for them alone.
+fn receiverChainJson(session: *const Session, position: u8, keys: *[]IndexedKeyJson) ReceiverChainJson {
     const chain = &session.receiver_chains[position];
+    var count: usize = 0;
+    for (session.skipped[0..session.skipped_count]) |*skipped| count += @intFromBool(skipped.chain == position);
     var pickled: ReceiverChainJson = .{
         .ratchet_key = .{ .bytes = chain.ratchet_key },
         .hkdf_ratchet = .of(chain.chain_key.key, chain.chain_key.index),
-        .skipped_message_keys = .{ .inner = .empty },
+        .skipped_message_keys = .{ .inner = .initBuffer(keys.*[0..count]) },
         .ratchet_count = .{ .count = chain.ratchet_count },
     };
-    const keys = &pickled.skipped_message_keys.inner;
+    keys.* = keys.*[count..];
+    const list = &pickled.skipped_message_keys.inner.list;
     const from_libolm = session.skipped[0..session.libolm_skipped_count];
     var i = from_libolm.len;
     while (i > 0) {
         i -= 1;
         const skipped = &from_libolm[i];
-        if (skipped.chain == position) keys.appendAssumeCapacity(.of(skipped.message_key.key, skipped.message_key.index));
+        if (skipped.chain == position) list.appendAssumeCapacity(.of(skipped.message_key.key, skipped.message_key.index));
     }
     for (session.skipped[from_libolm.len..session.skipped_count]) |*skipped| {
-        if (skipped.chain == position) keys.appendAssumeCapacity(.of(skipped.message_key.key, skipped.message_key.index));
+        if (skipped.chain == position) list.appendAssumeCapacity(.of(skipped.message_key.key, skipped.message_key.index));
     }
     return pickled;
 }
@@ -1142,11 +1164,13 @@ fn receiverChainJson(session: *const Session, position: u8) ReceiverChainJson {
 /// The length of the session's pickle in vodozemac's format, which depends
 /// on its secrets.
 pub inline fn pickledJsonLength(session: *const Session) usize {
-    return stack.callThenBurn(.large, pickledJsonLengthInner, .{session});
+    return stack.callThenBurn(.symmetric, pickledJsonLengthInner, .{session});
 }
 
 fn pickledJsonLengthInner(session: *const Session) usize {
-    var pickled = session.jsonPickle();
+    var storage: JsonStorage = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&storage));
+    var pickled = session.jsonPickle(&storage);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
     return json.pickledLength(pickled);
 }
@@ -1162,12 +1186,14 @@ pub const PickleJsonError = error{
 /// Writes the session's pickle in vodozemac's format, sealed under `key`,
 /// into `out`. A session of either version fits.
 pub inline fn pickleJson(session: *const Session, key: *const [json.key_length]u8, out: []u8) PickleJsonError![]u8 {
-    return stack.callThenBurn(.large, pickleJsonInner, .{ session, key, out });
+    return stack.callThenBurn(.symmetric, pickleJsonInner, .{ session, key, out });
 }
 
 fn pickleJsonInner(session: *const Session, key: *const [json.key_length]u8, out: []u8) PickleJsonError![]u8 {
     if (!session.has_sender_chain and session.receiver_chain_count == 0) return error.NoChain;
-    var pickled = session.jsonPickle();
+    var storage: JsonStorage = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&storage));
+    var pickled = session.jsonPickle(&storage);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
     return json.pickle(pickled, key, out);
 }
@@ -1188,11 +1214,14 @@ pub const UnpickleJsonError = json.UnpickleError || error{
 /// vodozemac does not write, cannot be held, and fails as
 /// `CorruptedPickle`.
 pub inline fn unpickleJson(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!Session {
-    return stack.callThenBurn(.deep, unpickleJsonInner, .{ key, pickled });
+    return stack.callThenBurn(.large, unpickleJsonInner, .{ key, pickled });
 }
 
 fn unpickleJsonInner(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!Session {
-    var p = try json.unpickle(JsonPickle, key, pickled);
+    var scratch: [json_scratch_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    var p = try json.unpickle(JsonPickle, fba.allocator(), key, pickled);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&p));
     return fromJsonPickle(&p);
 }
@@ -1235,7 +1264,7 @@ fn fromJsonPickle(p: *const JsonPickle) (json.Error || error{IndexOutOfRange})!S
     // first, until the next chain begins. Those show by a ratchet that
     // stands on the first of several chains, or by an active one with no
     // parent beside chains, which only libolm's pickle gives.
-    const chains = p.receiving_chains.inner.items();
+    const chains = p.receiving_chains.inner.list.items;
     const n = chains.len;
     const is_libolm_order = if (parent) |key| n > 1 and std.mem.eql(u8, &chains[0].ratchet_key.bytes, &key) else n > 0;
     for (chains, 0..) |*chain, place| {
@@ -1254,13 +1283,13 @@ fn fromJsonPickle(p: *const JsonPickle) (json.Error || error{IndexOutOfRange})!S
         return error.CorruptedPickle;
 
     var total: usize = 0;
-    for (chains) |*chain| total += chain.skipped_message_keys.inner.len;
+    for (chains) |*chain| total += chain.skipped_message_keys.inner.list.items.len;
     var dropped = total -| max_skipped_message_keys;
     var position = n;
     while (position > 0) {
         position -= 1;
         const chain = &chains[if (is_libolm_order) position else n - 1 - position];
-        for (chain.skipped_message_keys.inner.items()) |*key| {
+        for (chain.skipped_message_keys.inner.list.items) |*key| {
             const index = try key.index32();
             if (dropped > 0) {
                 dropped -= 1;
@@ -1387,10 +1416,10 @@ test "each call that handles the session's secrets stays within the stack it ove
 
     const json_key: [json.key_length]u8 = @splat(5);
     var pickled_json: [32 * 1024]u8 = undefined;
-    try stack.expectWithin(.large, pickledJsonLengthInner, .{session});
-    try stack.expectWithin(.large, pickleJsonInner, .{ session, &json_key, &pickled_json });
+    try stack.expectWithin(.symmetric, pickledJsonLengthInner, .{session});
+    try stack.expectWithin(.symmetric, pickleJsonInner, .{ session, &json_key, &pickled_json });
     const sealed_json = try session.pickleJson(&json_key, &pickled_json);
-    try stack.expectWithinRestoring(.deep, unpickleJsonInner, .{ &json_key, sealed_json }, &pickled_json);
+    try stack.expectWithinRestoring(.large, unpickleJsonInner, .{ &json_key, sealed_json }, &pickled_json);
 
     // Bob's session read from vodozemac's pickle lacks its ratchet public
     // key, which libolm's pickle and his next reply derive.
@@ -1991,18 +2020,22 @@ test "vodozemac's pickle keeps libolm's chains first as new chains come, and thi
         try expectReceived(&bob, &next, "next");
         key.* = bob.receiver_chains[0].ratchet_key;
         if (round == 2) {
-            var pickled = bob.jsonPickle();
+            var storage: JsonStorage = undefined;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&storage));
+            var pickled = bob.jsonPickle(&storage);
             defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
-            const chains = pickled.receiving_chains.inner.items();
+            const chains = pickled.receiving_chains.inner.list.items;
             for ([_][32]u8{ a1, a0, new_chains[0], new_chains[1], new_chains[2] }, chains) |expected, *chain|
                 try testing.expectEqualSlices(u8, &expected, &chain.ratchet_key.bytes);
         }
     }
     // A sixth chain drops A0, the oldest, as libolm does; vodozemac drops
     // the first in its order, A1.
-    var pickled = bob.jsonPickle();
+    var storage: JsonStorage = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&storage));
+    var pickled = bob.jsonPickle(&storage);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
-    const chains = pickled.receiving_chains.inner.items();
+    const chains = pickled.receiving_chains.inner.list.items;
     try testing.expectEqual(1, bob.libolm_chain_count);
     for ([_][32]u8{ a1, new_chains[0], new_chains[1], new_chains[2], new_chains[3] }, chains) |expected, *chain|
         try testing.expectEqualSlices(u8, &expected, &chain.ratchet_key.bytes);
@@ -2058,18 +2091,39 @@ fn doubleList(raw: []const u8, start: []const u8, end: []const u8, out: []u8) []
 }
 
 fn parseJson(raw: []const u8) (json.Error || error{IndexOutOfRange})!Session {
-    var p = try json.parse(JsonPickle, raw);
+    var scratch: [json_scratch_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    var p = try json.parse(JsonPickle, fba.allocator(), raw);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&p));
     return fromJsonPickle(&p);
+}
+
+/// A mirror of `session`'s pickle whose lists have room for as many items
+/// as vodozemac's pickle holds, read back from its JSON into `scratch`, for
+/// a test that adds to them.
+fn roomyJsonPickle(session: *const Session, scratch: *[json_scratch_length]u8) !JsonPickle {
+    var storage: JsonStorage = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&storage));
+    var out: [16384]u8 = undefined;
+    defer std.crypto.secureZero(u8, &out);
+    var w: std.Io.Writer = .fixed(&out);
+    try json.write(session.jsonPickle(&storage), &w);
+    var fba: std.heap.FixedBufferAllocator = .init(scratch);
+    return json.parse(JsonPickle, fba.allocator(), w.buffered());
 }
 
 test "a pickle in vodozemac's format reads serde's defaults, and refuses what serde refuses or this session cannot hold" {
     var exchange: Exchange = try .init(.v1);
     defer exchange.deinit();
     try exchange.run(try decodeSeeds(vodozemac.exchange_v1.seeds));
-    var bob_pickle = exchange.bob.jsonPickle();
+    var bob_storage: JsonStorage = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&bob_storage));
+    var bob_pickle = exchange.bob.jsonPickle(&bob_storage);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&bob_pickle));
-    var alice_pickle = exchange.alice.jsonPickle();
+    var alice_storage: JsonStorage = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&alice_storage));
+    var alice_pickle = exchange.alice.jsonPickle(&alice_storage);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&alice_pickle));
     var out: [16384]u8 = undefined;
 
@@ -2110,12 +2164,16 @@ test "a pickle in vodozemac's format reads serde's defaults, and refuses what se
     }) |edit| try testing.expectError(error.CorruptedPickle, parseJson(try editedJson(&bob_pickle, &.{edit}, &out)));
     try testing.expectError(error.CorruptedPickle, parseJson(try editedJson(&alice_pickle, &.{.{ "\"type\":\"inactive\"", "\"type\":\"active\"" }}, &out)));
 
-    // More than vodozemac's five chains, or forty keys on a chain.
-    var p = bob_pickle;
-    const chains = &p.receiving_chains.inner;
-    for (0..3) |_| chains.appendAssumeCapacity(chains.buffer[0]);
-    const keys = &chains.buffer[0].skipped_message_keys.inner;
-    while (keys.len < max_skipped_message_keys) keys.appendAssumeCapacity(keys.buffer[0]);
+    // More than vodozemac's five chains, or forty keys on a chain. Five
+    // chains fill the room that `unpickleJson` gives them.
+    var scratch: [json_scratch_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    var p = try roomyJsonPickle(&exchange.bob, &scratch);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&p));
+    const chains = &p.receiving_chains.inner.list;
+    for (0..3) |_| chains.appendAssumeCapacity(chains.items[0]);
+    const keys = &chains.items[0].skipped_message_keys.inner.list;
+    while (keys.items.len < max_skipped_message_keys) keys.appendAssumeCapacity(keys.items[0]);
     const full = try editedJson(&p, &.{}, &out);
     var held = try parseJson(full);
     held.deinit();
@@ -2123,12 +2181,13 @@ test "a pickle in vodozemac's format reads serde's defaults, and refuses what se
     try testing.expectError(error.CorruptedPickle, parseJson(doubleList(full, "\"receiving_chains\":{\"inner\":[", "]},\"config\"", &doubled)));
     try testing.expectError(error.CorruptedPickle, parseJson(doubleList(full, "\"skipped_message_keys\":{\"inner\":[", "]},\"ratchet_count\"", &doubled)));
 
-    // Indexes past 32 bits.
-    p = bob_pickle;
-    p.receiving_chains.inner.buffer[1].hkdf_ratchet.index = .{ .value = 1 << 32 };
+    // Indexes past 32 bits. A change to an item of a list changes every
+    // copy of the mirror, so each starts from a mirror of its own.
+    p = try roomyJsonPickle(&exchange.bob, &scratch);
+    p.receiving_chains.inner.list.items[1].hkdf_ratchet.index = .{ .value = 1 << 32 };
     try testing.expectError(error.IndexOutOfRange, fromJsonPickle(&p));
-    p = bob_pickle;
-    p.receiving_chains.inner.buffer[1].skipped_message_keys.inner.buffer[0].index = .{ .value = 1 << 32 };
+    p = try roomyJsonPickle(&exchange.bob, &scratch);
+    p.receiving_chains.inner.list.items[1].skipped_message_keys.inner.list.items[0].index = .{ .value = 1 << 32 };
     try testing.expectError(error.IndexOutOfRange, fromJsonPickle(&p));
     p = bob_pickle;
     p.sending_ratchet.active.symmetric_key_ratchet.index = .{ .value = 1 << 32 };
@@ -2138,11 +2197,11 @@ test "a pickle in vodozemac's format reads serde's defaults, and refuses what se
     p = alice_pickle;
     p.sending_ratchet.inactive.ratchet_key = .{ .bytes = @splat(7) };
     try testing.expectError(error.CorruptedPickle, fromJsonPickle(&p));
-    p.receiving_chains.inner = .empty;
+    p.receiving_chains.inner.list.clearRetainingCapacity();
     try testing.expectError(error.CorruptedPickle, fromJsonPickle(&p));
-    p = alice_pickle;
-    p.receiving_chains.inner.appendAssumeCapacity(p.receiving_chains.inner.buffer[0]);
-    p.receiving_chains.inner.buffer[2].ratchet_key = .{ .bytes = @splat(8) };
+    p = try roomyJsonPickle(&exchange.alice, &scratch);
+    p.receiving_chains.inner.list.appendAssumeCapacity(p.receiving_chains.inner.list.items[0]);
+    p.receiving_chains.inner.list.items[2].ratchet_key = .{ .bytes = @splat(8) };
     try testing.expectError(error.CorruptedPickle, fromJsonPickle(&p));
 
     // A session with no chain at all has no form in vodozemac's pickle.
@@ -2157,13 +2216,16 @@ test "of more than forty skipped keys in vodozemac's pickle, a session keeps the
     var exchange: Exchange = try .init(.v1);
     defer exchange.deinit();
     try exchange.run(try decodeSeeds(vodozemac.exchange_v1.seeds));
-    var p = exchange.bob.jsonPickle();
+    var scratch: [json_scratch_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    var p = try roomyJsonPickle(&exchange.bob, &scratch);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&p));
     // 30 keys on each of Bob's chains, A0 then A1, the oldest first.
-    for (p.receiving_chains.inner.buffer[0..2]) |*chain| {
-        chain.skipped_message_keys.inner = .empty;
+    for (p.receiving_chains.inner.list.items[0..2]) |*chain| {
+        const keys = &chain.skipped_message_keys.inner.list;
+        keys.clearRetainingCapacity();
         chain.hkdf_ratchet.index = .{ .value = 40 };
-        for (0..30) |i| chain.skipped_message_keys.inner.appendAssumeCapacity(.of(@splat(@intCast(i)), @intCast(i)));
+        for (0..30) |i| keys.appendAssumeCapacity(.of(@splat(@intCast(i)), @intCast(i)));
     }
     var bob = try fromJsonPickle(&p);
     defer bob.deinit();
@@ -2173,8 +2235,11 @@ test "of more than forty skipped keys in vodozemac's pickle, a session keeps the
     try testing.expectEqual(20, bob.skipped[0].message_key.index);
     try testing.expectEqual(0, bob.skipped[10].chain);
     try testing.expectEqual(0, bob.skipped[10].message_key.index);
-    var again = bob.jsonPickle();
+    var storage: JsonStorage = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&storage));
+    var again = bob.jsonPickle(&storage);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&again));
-    try testing.expectEqual(10, again.receiving_chains.inner.buffer[0].skipped_message_keys.inner.len);
-    try testing.expectEqual(30, again.receiving_chains.inner.buffer[1].skipped_message_keys.inner.len);
+    const chains = again.receiving_chains.inner.list.items;
+    try testing.expectEqual(10, chains[0].skipped_message_keys.inner.list.items.len);
+    try testing.expectEqual(30, chains[1].skipped_message_keys.inner.list.items.len);
 }

@@ -10,8 +10,10 @@
 //! itself `jsonStringify` and `jsonParse`, as `std.json.ArrayHashMap` does in
 //! `std/json/hashmap.zig`.
 //!
-//! The pickle is written into the caller's buffer, and parsed with a stack
-//! buffer for the scanner's nesting, so nothing is allocated.
+//! The pickle is written into the caller's buffer, and parsed with the
+//! caller's allocator, as `std.json.parseFromSliceLeaky` takes one, for the
+//! scanner's nesting and the items of each `List`: a fixed buffer on the
+//! caller's stack, so that nothing is allocated on the heap.
 //!
 //! serde writes each byte of a secret as a decimal number of one to three
 //! digits, so the length of the JSON, and where each byte's digits fall in
@@ -72,25 +74,30 @@ pub fn pickle(value: anytype, key: *const [key_length]u8, out: []u8) error{NoSpa
 }
 
 /// Opens a pickle sealed under `key`, decrypting `pickled` in place, and
-/// parses its JSON as `T`. The result holds the pickle's secrets; the
-/// caller zeroes it.
-pub fn unpickle(comptime T: type, key: *const [key_length]u8, pickled: []u8) UnpickleError!T {
+/// parses its JSON as `T` with `allocator`, as `parse` does. The result,
+/// and what `allocator` holds, hold the pickle's secrets; the caller zeroes
+/// them.
+pub fn unpickle(comptime T: type, allocator: std.mem.Allocator, key: *const [key_length]u8, pickled: []u8) UnpickleError!T {
     // vodozemac decodes base64 with or without its padding, and writes it
     // without.
     const unpadded = pickled[0..(base64.trimPadding(pickled) catch return error.InvalidBase64).len];
     const raw = try pickling.open(key, unpadded, .strict);
     defer std.crypto.secureZero(u8, raw);
-    return parse(T, raw);
+    return parse(T, allocator, raw);
 }
 
-/// Parses `raw`, the JSON of a pickle, as `T`.
-pub fn parse(comptime T: type, raw: []const u8) Error!T {
-    // The scanner keeps one bit for each level of nesting, in a list whose
-    // first growth takes a cache line; a pickle has a few levels.
-    var nesting: [512]u8 = undefined;
-    var fba: std.heap.FixedBufferAllocator = .init(&nesting);
+/// How many bytes the scanner's nesting takes of the allocator that `parse`
+/// is given: it keeps one bit for each level of nesting, in a list whose
+/// first growth takes a cache line, and a pickle has a few levels.
+pub const nesting_length = 512;
+
+/// Parses `raw`, the JSON of a pickle, as `T`, as `std.json.parseFromSliceLeaky`
+/// does: `allocator` holds the scanner's nesting, `nesting_length` bytes,
+/// and the items of each `List` in `T`, and the caller frees it all at
+/// once. A fixed buffer too small for them fails as `CorruptedPickle`.
+pub fn parse(comptime T: type, allocator: std.mem.Allocator, raw: []const u8) Error!T {
     // serde ignores fields it does not know, and so does the parse.
-    return std.json.parseFromSliceLeaky(T, fba.allocator(), raw, .{
+    return std.json.parseFromSliceLeaky(T, allocator, raw, .{
         .ignore_unknown_fields = true,
     }) catch return error.CorruptedPickle;
 }
@@ -307,38 +314,38 @@ pub const SigningKey = union(enum) {
 /// JSON array. Parsing refuses a longer one, as arrayvec does, and as
 /// `std.json` refuses too many items for an array of fixed length
 /// (`internalParseArray` in `std/json/static.zig`).
+///
+/// It wraps a `std.ArrayList`, as `std.json.ArrayHashMap` wraps a hash map
+/// (`std/json/hashmap.zig`), whose items lie in a buffer of the caller's
+/// (`initBuffer`) or, in a parsed list, of the parse's allocator, which
+/// gives it room for `capacity` items. A list that held its items would be
+/// copied with them at each level of the document as `std.json` returns
+/// it, and a session's skipped keys, 8 KiB, made the parse 80 KiB deep.
 pub fn List(comptime T: type, comptime capacity: usize) type {
     return struct {
-        buffer: [capacity]T = undefined,
-        len: usize = 0,
+        list: std.ArrayList(T),
 
         const Self = @This();
 
-        pub const empty: Self = .{};
-
-        pub fn items(list: *const Self) []const T {
-            return list.buffer[0..list.len];
-        }
-
-        /// Adds `item` at the end. Asserts that there is room, as
-        /// `std.ArrayList.appendAssumeCapacity` does.
-        pub fn appendAssumeCapacity(list: *Self, item: T) void {
-            list.buffer[list.len] = item;
-            list.len += 1;
+        /// An empty list whose items go in `buffer`, which holds no more
+        /// than `capacity`, as `std.ArrayList.initBuffer` makes one.
+        pub fn initBuffer(buffer: []T) Self {
+            std.lang.assert(buffer.len <= capacity);
+            return .{ .list = .initBuffer(buffer) };
         }
 
         pub fn jsonStringify(list: Self, jw: *Stringify) Stringify.Error!void {
             try jw.beginArray();
-            for (list.items()) |item| try jw.write(item);
+            for (list.list.items) |item| try jw.write(item);
             try jw.endArray();
         }
 
         pub fn jsonParse(allocator: std.mem.Allocator, source: *Scanner, options: ParseOptions) ParseError!Self {
             if (try source.next() != .array_begin) return error.UnexpectedToken;
-            var list: Self = .empty;
+            var list: Self = .initBuffer(try allocator.alloc(T, capacity));
             while (try source.peekNextTokenType() != .array_end) {
-                if (list.len == capacity) return error.LengthMismatch;
-                list.appendAssumeCapacity(try std.json.innerParse(T, allocator, source, options));
+                if (list.list.items.len == capacity) return error.LengthMismatch;
+                list.list.appendAssumeCapacity(try std.json.innerParse(T, allocator, source, options));
             }
             _ = try source.next();
             return list;
@@ -428,8 +435,8 @@ test "a byte array is written as serde writes it, and read back" {
     const b: Bytes(6) = .{ .bytes = .{ 0, 9, 10, 99, 100, 255 } };
     try write(b, &w);
     try std.testing.expectEqualStrings("[0,9,10,99,100,255]", w.buffered());
-    try std.testing.expectEqualDeep(b, try parse(Bytes(6), w.buffered()));
-    try std.testing.expectEqualDeep(b, try parse(Bytes(6), " [ 0 ,9, 10,99 ,100,255 ] "));
+    try std.testing.expectEqualDeep(b, try parse(Bytes(6), std.testing.allocator, w.buffered()));
+    try std.testing.expectEqualDeep(b, try parse(Bytes(6), std.testing.allocator, " [ 0 ,9, 10,99 ,100,255 ] "));
 }
 
 test "a byte array of the wrong length, or with no byte, is refused" {
@@ -438,7 +445,7 @@ test "a byte array of the wrong length, or with no byte, is refused" {
         "[0,1,2,3,4,-1]",   "[0,1,2,3,4,1.0]", "[0,1,2,3,4,1e2]", "[0,1,2,3,4,\"5\"]",
         "[0,1,2,3,4,1000]", "{}",              "[0,1,2,3,4,5]x",
     }) |bad| {
-        try std.testing.expectError(error.CorruptedPickle, parse(Bytes(6), bad));
+        try std.testing.expectError(error.CorruptedPickle, parse(Bytes(6), std.testing.allocator, bad));
     }
 }
 
@@ -454,31 +461,35 @@ test "every byte is written in decimal and read back" {
     for (0..256) |i| try e.print("{s}{d}", .{ if (i == 0) "" else ",", i });
     try e.writeByte(']');
     try std.testing.expectEqualStrings(e.buffered(), w.buffered());
-    try std.testing.expectEqualDeep(b, try parse(Bytes(256), w.buffered()));
+    try std.testing.expectEqualDeep(b, try parse(Bytes(256), std.testing.allocator, w.buffered()));
 }
 
 test "a list is written as an array, and one longer than its capacity is refused" {
     const Short = List(u8, 3);
-    var list: Short = .empty;
+    var buffer: [2]u8 = undefined;
+    var list: Short = .initBuffer(&buffer);
     var out: [16]u8 = undefined;
     var w: std.Io.Writer = .fixed(&out);
     try write(list, &w);
     try std.testing.expectEqualStrings("[]", w.buffered());
-    list.appendAssumeCapacity(1);
-    list.appendAssumeCapacity(2);
+    list.list.appendAssumeCapacity(1);
+    list.list.appendAssumeCapacity(2);
     w = .fixed(&out);
     try write(list, &w);
     try std.testing.expectEqualStrings("[1,2]", w.buffered());
-    const parsed = try parse(Short, "[1,2,3]");
-    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, parsed.items());
-    try std.testing.expectError(error.CorruptedPickle, parse(Short, "[1,2,3,4]"));
-    try std.testing.expectError(error.CorruptedPickle, parse(Short, "{}"));
-    try std.testing.expectError(error.CorruptedPickle, parse(Short, "[1,2"));
+    var scratch: [nesting_length + 3]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    const parsed = try parse(Short, fba.allocator(), "[1,2,3]");
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, parsed.list.items);
+    for ([_][]const u8{ "[1,2,3,4]", "{}", "[1,2" }) |bad| {
+        fba.reset();
+        try std.testing.expectError(error.CorruptedPickle, parse(Short, fba.allocator(), bad));
+    }
 }
 
 test "a map keeps its entries in rising order, and the highest IDs when full" {
     const Map = IdMap(u8, 3);
-    const parsed = try parse(Map, "{\"7\":7,\"2\":2,\"10\":10,\"5\":5,\"1\":1,\"5\":55}");
+    const parsed = try parse(Map, std.testing.allocator, "{\"7\":7,\"2\":2,\"10\":10,\"5\":5,\"1\":1,\"5\":55}");
     try std.testing.expectEqualSlices(u64, &.{ 5, 7, 10 }, parsed.ids[0..parsed.len]);
     try std.testing.expectEqualSlices(u8, &.{ 55, 7, 10 }, parsed.values[0..parsed.len]);
     var out: [64]u8 = undefined;
@@ -489,13 +500,13 @@ test "a map keeps its entries in rising order, and the highest IDs when full" {
 
 test "an integer, and a map's key, is read only from digits, as serde reads one" {
     const Pickle = struct { n: Unsigned(u32) };
-    try std.testing.expectEqual(7, (try parse(Pickle, "{\"n\":7}")).n.value);
-    try std.testing.expectEqual(std.math.maxInt(u32), (try parse(Pickle, "{\"n\":4294967295}")).n.value);
+    try std.testing.expectEqual(7, (try parse(Pickle, std.testing.allocator, "{\"n\":7}")).n.value);
+    try std.testing.expectEqual(std.math.maxInt(u32), (try parse(Pickle, std.testing.allocator, "{\"n\":4294967295}")).n.value);
     for ([_][]const u8{
         "{\"n\":7.0}",        "{\"n\":7e0}", "{\"n\":70E-1}", "{\"n\":\"7\"}",
         "{\"n\":-0}",         "{\"n\":-7}",  "{\"n\":null}",  "{\"n\":[7]}",
         "{\"n\":4294967296}",
-    }) |bad| try std.testing.expectError(error.CorruptedPickle, parse(Pickle, bad));
+    }) |bad| try std.testing.expectError(error.CorruptedPickle, parse(Pickle, std.testing.allocator, bad));
 
     var out: [16]u8 = undefined;
     var w: std.Io.Writer = .fixed(&out);
@@ -503,9 +514,9 @@ test "an integer, and a map's key, is read only from digits, as serde reads one"
     try std.testing.expectEqualStrings("{\"n\":42}", w.buffered());
 
     const Map = IdMap(u8, 3);
-    try std.testing.expectEqual(1, (try parse(Map, "{\"0\":1}")).len);
+    try std.testing.expectEqual(1, (try parse(Map, std.testing.allocator, "{\"0\":1}")).len);
     for ([_][]const u8{ "{\"+5\":1}", "{\"05\":1}", "{\"1_0\":1}", "{\"\":1}", "{\" 5\":1}", "{\"5.0\":1}", "{\"-0\":1}" }) |bad|
-        try std.testing.expectError(error.CorruptedPickle, parse(Map, bad));
+        try std.testing.expectError(error.CorruptedPickle, parse(Map, std.testing.allocator, bad));
 }
 
 test "a signing key and a version are written by their variant's name" {
@@ -519,8 +530,8 @@ test "a signing key and a version are written by their variant's name" {
             "\"config\":{\"version\":\"V2\"}}",
         w.buffered(),
     );
-    try std.testing.expectEqualDeep(p, try parse(Pickle, w.buffered()));
-    try std.testing.expectError(error.CorruptedPickle, parse(SessionConfig, "{\"version\":\"V3\"}"));
+    try std.testing.expectEqualDeep(p, try parse(Pickle, std.testing.allocator, w.buffered()));
+    try std.testing.expectError(error.CorruptedPickle, parse(SessionConfig, std.testing.allocator, "{\"version\":\"V3\"}"));
 }
 
 test "a pickle seals and opens, with or without base64's padding" {
@@ -540,12 +551,12 @@ test "a pickle seals and opens, with or without base64's padding" {
     try std.testing.expectEqual(pickledLength(p), pickled.len);
     var copy: [128]u8 = undefined;
     @memcpy(copy[0..pickled.len], pickled);
-    try std.testing.expectEqualDeep(p, try unpickle(Pickle, &key, copy[0..pickled.len]));
+    try std.testing.expectEqualDeep(p, try unpickle(Pickle, std.testing.allocator, &key, copy[0..pickled.len]));
     // Padded to a multiple of four, as some writers of base64 pad it.
     @memcpy(copy[0..pickled.len], pickled);
     const padded = std.mem.alignForward(usize, pickled.len, 4);
     @memset(copy[pickled.len..padded], '=');
-    try std.testing.expectEqualDeep(p, try unpickle(Pickle, &key, copy[0..padded]));
+    try std.testing.expectEqualDeep(p, try unpickle(Pickle, std.testing.allocator, &key, copy[0..padded]));
     @memcpy(copy[0..pickled.len], pickled);
-    try std.testing.expectError(error.AuthenticationFailed, unpickle(Pickle, &@as([key_length]u8, @splat(8)), copy[0..pickled.len]));
+    try std.testing.expectError(error.AuthenticationFailed, unpickle(Pickle, std.testing.allocator, &@as([key_length]u8, @splat(8)), copy[0..pickled.len]));
 }

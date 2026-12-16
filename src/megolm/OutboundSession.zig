@@ -295,7 +295,9 @@ pub inline fn unpickleJson(key: *const [json.key_length]u8, pickled: []u8) Unpic
 }
 
 fn unpickleJsonInner(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!OutboundSession {
-    var p = try json.unpickle(JsonPickle, key, pickled);
+    var nesting: [json.nesting_length]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&nesting);
+    var p = try json.unpickle(JsonPickle, fba.allocator(), key, pickled);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&p));
     return .{
         .ratchet = .fromJsonPickle(&p.ratchet),

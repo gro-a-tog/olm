@@ -41,23 +41,24 @@ pub const Depth = enum {
     /// 15,537, 2,584, 2,544 and 2,672.
     hash,
     /// AES-CBC, with hashes beside it, as a pickle's encryption does, and
-    /// no curve: 24,049, 4,072, 3,680 and 6,416 where AES runs on the
-    /// processor's instructions, and 63,769, 15,076, 14,928 and 11,480
+    /// no curve: 24,145, 4,856, 4,400 and 6,416 where AES runs on the
+    /// processor's instructions, and 63,769, 15,076, 14,928 and 11,920
     /// where it runs in software (`software_aes`).
     symmetric,
-    /// X25519 or Ed25519, with AES and hashes beside them: 269,057, 7,384,
-    /// 6,656 and 6,832, and 15,412, 15,424 and 11,784 in the release modes
+    /// X25519 or Ed25519, with AES and hashes beside them: 269,217, 7,384,
+    /// 6,656 and 6,816, and 15,412, 15,424 and 11,784 in the release modes
     /// where AES runs in software.
     curve,
     /// A call whose frames hold whole copies of an `Account` or a
     /// `Session`, 7.5 and 3 KiB, or of the JSON of their pickles, as
-    /// making, reading or writing one does: 239,969, 35,972, 35,888 and
-    /// 32,456.
+    /// making, reading or writing one does, or the 9 KiB in which the parse
+    /// of a session's pickle in vodozemac's format keeps its lists:
+    /// 235,153, 35,972, 35,888 and 32,456.
     large,
     /// `megolm.InboundSession.decryptBatch`, which keeps its batch's
-    /// scratch on the stack, and the parse of an account's or a session's
-    /// pickle in vodozemac's format, whose JSON std's parser copies whole
-    /// from frame to frame: 556,113, 99,352, 91,528 and 92,192.
+    /// scratch on the stack, and the parse of an account's pickle in
+    /// vodozemac's format, whose one-time keys std's parser copies whole
+    /// from frame to frame: 414,289, 91,688, 91,512 and 92,176.
     deep,
 
     /// The bytes that `burn` overwrites after a call of `depth`.
