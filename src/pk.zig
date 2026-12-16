@@ -22,7 +22,8 @@
 //! (`crypto/stack.zig`): it is inline, and does its work in a function of
 //! the same name ending in `Inner`, which the other calls here call.
 //! `Signing`'s calls are `ed25519.KeyPair`'s, which overwrite it
-//! themselves.
+//! themselves. The C functions call the forms in each type's
+//! `With(.caller)`, which leave that to them.
 
 const std = @import("std");
 const stack = @import("crypto/stack.zig");
@@ -93,7 +94,7 @@ pub const Encryption = struct {
     /// `olm_pk_encrypt` takes it from its random bytes. Fails for a
     /// recipient key of small order.
     pub inline fn encryptDeterministic(encryption: *const Encryption, plaintext: []const u8, seed: [seed_length]u8, ciphertext: []u8) EncryptError!Message {
-        return stack.callThenBurn(.curve, encryptDeterministicInner, .{ encryption, plaintext, seed, ciphertext });
+        return With(.callee).encryptDeterministic(encryption, plaintext, seed, ciphertext);
     }
 
     fn encryptDeterministicInner(encryption: *const Encryption, plaintext: []const u8, seed: [seed_length]u8, ciphertext: []u8) EncryptError!Message {
@@ -112,6 +113,19 @@ pub const Encryption = struct {
             .ephemeral_key = ephemeral.public_key,
         };
     }
+
+    /// The calls of an encryption that libolm's C functions make, with
+    /// `clearing` (`stack.Clearing`). `With(.callee)`'s are the calls here
+    /// of the same names. A C function that holds random bytes in its own
+    /// frame (`c.zig`) calls `With(.caller)`'s, which leave the stack to it,
+    /// and overwrites the stack once, below its own frame and theirs.
+    pub fn With(comptime clearing: stack.Clearing) type {
+        return struct {
+            pub inline fn encryptDeterministic(encryption: *const Encryption, plaintext: []const u8, seed: [seed_length]u8, ciphertext: []u8) EncryptError!Message {
+                return stack.call(clearing, .curve, encryptDeterministicInner, .{ encryption, plaintext, seed, ciphertext });
+            }
+        };
+    }
 };
 
 /// The key pair that messages are encrypted to: in a key backup, the
@@ -126,7 +140,7 @@ pub const Decryption = struct {
     /// `olm_pk_key_from_private` makes it from a key that
     /// `olm_pk_get_private_key` gave.
     pub inline fn fromSecretKey(secret_key: [secret_length]u8) Decryption {
-        return stack.callThenBurn(.curve, fromSecretKeyInner, .{secret_key});
+        return With(.callee).fromSecretKey(secret_key);
     }
 
     fn fromSecretKeyInner(secret_key: [secret_length]u8) Decryption {
@@ -147,6 +161,23 @@ pub const Decryption = struct {
     /// Overwrites the secret key.
     pub fn deinit(decryption: *Decryption) void {
         std.crypto.secureZero(u8, std.mem.asBytes(decryption));
+    }
+
+    /// The calls of a decryption that libolm's C functions make, with
+    /// `clearing` (`stack.Clearing`). `With(.callee)`'s are the calls here
+    /// of the same names. A C function that holds a secret key in its own
+    /// frame (`c.zig`) calls `With(.caller)`'s, which leave the stack to it,
+    /// and overwrites the stack once, below its own frame and theirs.
+    pub fn With(comptime clearing: stack.Clearing) type {
+        return struct {
+            pub inline fn fromSecretKey(secret_key: [secret_length]u8) Decryption {
+                return stack.call(clearing, .curve, fromSecretKeyInner, .{secret_key});
+            }
+
+            pub inline fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Decryption {
+                return stack.call(clearing, .symmetric, unpickleModeInner, .{ key, pickled, mode });
+            }
+        };
     }
 
     pub const DecryptError = IdentityElementError || error{
@@ -228,11 +259,11 @@ pub const Decryption = struct {
     /// Reads a decryption from a pickle encrypted under `key`, decrypting
     /// `pickled` in place.
     pub inline fn unpickle(key: []const u8, pickled: []u8) UnpickleError!Decryption {
-        return stack.callThenBurn(.symmetric, unpickleModeInner, .{ key, pickled, .strict });
+        return With(.callee).unpickleMode(key, pickled, .strict);
     }
 
     pub inline fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Decryption {
-        return stack.callThenBurn(.symmetric, unpickleModeInner, .{ key, pickled, mode });
+        return With(.callee).unpickleMode(key, pickled, mode);
     }
 
     fn unpickleModeInner(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Decryption {
@@ -262,7 +293,7 @@ pub const Signing = struct {
     /// The key of `seed`, as RFC 8032 and libolm's
     /// `olm_pk_signing_key_from_seed` expand it.
     pub inline fn fromSeed(seed: [Signing.seed_length]u8) Signing {
-        return .{ .key_pair = .generateDeterministic(seed) };
+        return With(.callee).fromSeed(seed);
     }
 
     pub fn publicKey(signing: *const Signing) [Signing.public_length]u8 {
@@ -277,6 +308,19 @@ pub const Signing = struct {
     /// Overwrites the secret key.
     pub fn deinit(signing: *Signing) void {
         signing.key_pair.deinit();
+    }
+
+    /// The calls of a signing key that libolm's C functions make, with
+    /// `clearing` (`stack.Clearing`). `With(.callee)`'s are the calls here
+    /// of the same names. A C function that holds a seed in its own
+    /// frame (`c.zig`) calls `With(.caller)`'s, which leave the stack to it,
+    /// and overwrites the stack once, below its own frame and theirs.
+    pub fn With(comptime clearing: stack.Clearing) type {
+        return struct {
+            pub inline fn fromSeed(seed: [Signing.seed_length]u8) Signing {
+                return .{ .key_pair = @import("crypto/ed25519.zig").With(clearing).generateDeterministic(seed) };
+            }
+        };
     }
 };
 

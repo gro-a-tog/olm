@@ -23,7 +23,9 @@
 //!
 //! Each call that handles a secret overwrites the stack after it
 //! (`crypto/stack.zig`): it is inline, and does its work in a function of
-//! the same name ending in `Inner`, which the other calls here call.
+//! the same name ending in `Inner`, which the other calls here call. The C
+//! functions call the forms in `KeyPair.With(.caller)`, which leave that to
+//! them.
 
 const std = @import("std");
 const stack = @import("crypto/stack.zig");
@@ -52,7 +54,7 @@ pub const KeyPair = struct {
     /// The key pair whose secret key is `seed`, as libolm's
     /// `olm_create_sas` makes it from its random bytes.
     pub inline fn generateDeterministic(seed: [seed_length]u8) KeyPair {
-        return stack.callThenBurn(.curve, generateDeterministicInner, .{seed});
+        return With(.callee).generateDeterministic(seed);
     }
 
     fn generateDeterministicInner(seed: [seed_length]u8) KeyPair {
@@ -74,7 +76,7 @@ pub const KeyPair = struct {
     /// Agrees the secret with the other side's public key. Fails for a key
     /// of small order.
     pub inline fn establish(pair: *const KeyPair, their_public_key: [public_length]u8) IdentityElementError!Established {
-        return stack.callThenBurn(.curve, establishInner, .{ pair, their_public_key });
+        return With(.callee).establish(pair, their_public_key);
     }
 
     fn establishInner(pair: *const KeyPair, their_public_key: [public_length]u8) IdentityElementError!Established {
@@ -88,6 +90,24 @@ pub const KeyPair = struct {
     /// Overwrites the secret key.
     pub fn deinit(pair: *KeyPair) void {
         std.crypto.secureZero(u8, std.mem.asBytes(pair));
+    }
+
+    /// The calls of a key pair that libolm's C functions make, with
+    /// `clearing` (`stack.Clearing`). `With(.callee)`'s are the calls here
+    /// of the same names. A C function that holds random bytes or a secret
+    /// in its own frame (`c.zig`) calls `With(.caller)`'s, which leave the
+    /// stack to it, and overwrites the stack once, below its own frame and
+    /// theirs.
+    pub fn With(comptime clearing: stack.Clearing) type {
+        return struct {
+            pub inline fn generateDeterministic(seed: [seed_length]u8) KeyPair {
+                return stack.call(clearing, .curve, generateDeterministicInner, .{seed});
+            }
+
+            pub inline fn establish(pair: *const KeyPair, their_public_key: [public_length]u8) IdentityElementError!Established {
+                return stack.call(clearing, .curve, establishInner, .{ pair, their_public_key });
+            }
+        };
     }
 };
 

@@ -9,7 +9,8 @@
 //!
 //! Each call that handles the ratchets overwrites the stack after it
 //! (`crypto/stack.zig`): it is inline, and does its work in a function of
-//! the same name ending in `Inner`, which the other calls here call.
+//! the same name ending in `Inner`, which the other calls here call. The C
+//! functions call the forms in `With(.caller)`, which leave that to them.
 
 const std = @import("std");
 const stack = @import("../crypto/stack.zig");
@@ -49,6 +50,31 @@ pub fn deinit(session: *InboundSession) void {
     std.crypto.secureZero(u8, std.mem.asBytes(session));
 }
 
+/// The calls of a session that libolm's C functions make, with `clearing`
+/// (`stack.Clearing`). `With(.callee)`'s are the calls here of the same
+/// names. A C function that holds a session or a key in its own frame
+/// (`c.zig`) calls `With(.caller)`'s, which leave the stack to it, and
+/// overwrites the stack once, below its own frame and theirs.
+pub fn With(comptime clearing: stack.Clearing) type {
+    return struct {
+        pub inline fn init(session_key: *const [session_key_length]u8) InitError!InboundSession {
+            return stack.call(clearing, .curve, initWithVersionInner, .{ session_key, .v1 });
+        }
+
+        pub inline fn import(exported: *const [export_length]u8) error{BadSessionKey}!InboundSession {
+            return stack.call(clearing, .shallow, importWithVersionInner, .{ exported, .v1 });
+        }
+
+        pub inline fn exportAt(session: *const InboundSession, index: u32) error{UnknownMessageIndex}![export_length]u8 {
+            return stack.call(clearing, .hash, exportAtInner, .{ session, index });
+        }
+
+        pub inline fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!InboundSession {
+            return stack.call(clearing, .symmetric, unpickleModeInner, .{ key, pickled, mode });
+        }
+    };
+}
+
 pub const InitError = error{
     /// The key has the wrong version byte.
     BadSessionKey,
@@ -60,7 +86,7 @@ pub const InitError = error{
 /// signature, as libolm's `olm_init_inbound_group_session` does: of version
 /// `v1`.
 pub inline fn init(session_key: *const [session_key_length]u8) InitError!InboundSession {
-    return stack.callThenBurn(.curve, initWithVersionInner, .{ session_key, .v1 });
+    return With(.callee).init(session_key);
 }
 
 /// `init` for a session of `version`.
@@ -81,7 +107,7 @@ fn initWithVersionInner(session_key: *const [session_key_length]u8, version: mes
 /// Starts a session from a key that `exportAt` gave, which is not signed,
 /// as libolm's `olm_import_inbound_group_session` does: of version `v1`.
 pub inline fn import(exported: *const [export_length]u8) error{BadSessionKey}!InboundSession {
-    return stack.callThenBurn(.shallow, importWithVersionInner, .{ exported, .v1 });
+    return With(.callee).import(exported);
 }
 
 /// `import` for a session of `version`.
@@ -406,7 +432,7 @@ fn mergeInner(lhs: *const InboundSession, rhs: *const InboundSession) ?InboundSe
 /// `firstKnownIndex`: the version, the index, the ratchet and the public
 /// key, unsigned.
 pub inline fn exportAt(session: *const InboundSession, index: u32) error{UnknownMessageIndex}![export_length]u8 {
-    return stack.callThenBurn(.hash, exportAtInner, .{ session, index });
+    return With(.callee).exportAt(session, index);
 }
 
 fn exportAtInner(session: *const InboundSession, index: u32) error{UnknownMessageIndex}![export_length]u8 {
@@ -487,12 +513,12 @@ pub const UnpickleError = pickling.Error || pickling.DecryptError;
 /// Reads a session from a pickle in libolm's format, sealed under `key`,
 /// decrypting `pickled` in place.
 pub inline fn unpickle(key: []const u8, pickled: []u8) UnpickleError!InboundSession {
-    return stack.callThenBurn(.symmetric, unpickleModeInner, .{ key, pickled, .strict });
+    return With(.callee).unpickleMode(key, pickled, .strict);
 }
 
 /// `unpickle` with `mode`'s base64.
 pub inline fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!InboundSession {
-    return stack.callThenBurn(.symmetric, unpickleModeInner, .{ key, pickled, mode });
+    return With(.callee).unpickleMode(key, pickled, mode);
 }
 
 fn unpickleModeInner(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!InboundSession {

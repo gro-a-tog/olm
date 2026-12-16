@@ -13,6 +13,8 @@
 //! Each call that handles the account's secrets overwrites the stack after
 //! it (`crypto/stack.zig`): it is inline, and does its work in a function
 //! of the same name ending in `Inner`, which the other calls here call.
+//! The C functions call the forms in `With(.caller)`, which leave that to
+//! them.
 
 const std = @import("std");
 const stack = @import("crypto/stack.zig");
@@ -104,6 +106,23 @@ fn generateInner(io: std.Io) Account {
 /// Overwrites every secret the account holds.
 pub fn deinit(account: *Account) void {
     std.crypto.secureZero(u8, std.mem.asBytes(account));
+}
+
+/// The calls of an account that libolm's C functions make, with `clearing`
+/// (`stack.Clearing`). `With(.callee)`'s are the calls here of the same
+/// names. A C function that holds an account or random bytes in its own
+/// frame (`c.zig`) calls `With(.caller)`'s, which leave the stack to it,
+/// and overwrites the stack once, below its own frame and theirs.
+pub fn With(comptime clearing: stack.Clearing) type {
+    return struct {
+        pub inline fn generateFallbackKeyDeterministic(account: *Account, seed: [key_seed_length]u8) void {
+            stack.call(clearing, .curve, generateFallbackKeyDeterministicInner, .{ account, seed });
+        }
+
+        pub inline fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Account {
+            return stack.call(clearing, .large, unpickleModeInner, .{ key, pickled, mode });
+        }
+    };
 }
 
 pub fn identityKeys(account: *const Account) IdentityKeys {
@@ -228,7 +247,7 @@ pub fn markKeysAsPublished(account: *Account) usize {
 /// Makes a new fallback key from `key_seed_length` random bytes. The
 /// current one becomes the previous one, which a session may still use.
 pub inline fn generateFallbackKeyDeterministic(account: *Account, seed: [key_seed_length]u8) void {
-    stack.callThenBurn(.curve, generateFallbackKeyDeterministicInner, .{ account, seed });
+    With(.callee).generateFallbackKeyDeterministic(account, seed);
 }
 
 fn generateFallbackKeyDeterministicInner(account: *Account, seed: [key_seed_length]u8) void {
@@ -461,12 +480,12 @@ pub const UnpickleError = ReadPickleError || pickling.DecryptError;
 /// Reads an account from a pickle encrypted under `key`. Decrypts
 /// `pickled` in place, so its bytes are lost.
 pub inline fn unpickle(key: []const u8, pickled: []u8) UnpickleError!Account {
-    return stack.callThenBurn(.large, unpickleModeInner, .{ key, pickled, .strict });
+    return With(.callee).unpickleMode(key, pickled, .strict);
 }
 
 /// `unpickle`, decoding base64 as `mode` says.
 pub inline fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Account {
-    return stack.callThenBurn(.large, unpickleModeInner, .{ key, pickled, mode });
+    return With(.callee).unpickleMode(key, pickled, mode);
 }
 
 fn unpickleModeInner(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Account {

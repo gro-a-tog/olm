@@ -38,21 +38,21 @@ pub const Depth = enum {
     shallow,
     /// HMAC, HKDF, SHA-256 and std's ChaCha20-Poly1305, as a Megolm
     /// ratchet's steps and the MACs of SAS do, and no AES and no curve:
-    /// 15,537, 2,584, 2,544 and 2,592.
+    /// 15,537, 2,584, 2,544 and 2,672.
     hash,
     /// AES-CBC, with hashes beside it, as a pickle's encryption does, and
-    /// no curve: 24,049, 3,816, 3,656 and 6,416 where AES runs on the
-    /// processor's instructions, and 62,089, 15,076, 14,928 and 11,480
+    /// no curve: 24,049, 4,072, 3,680 and 6,416 where AES runs on the
+    /// processor's instructions, and 63,769, 15,076, 14,928 and 11,480
     /// where it runs in software (`software_aes`).
     symmetric,
-    /// X25519 or Ed25519, with AES and hashes beside them: 263,601, 6,968,
-    /// 6,544 and 8,592, and 15,412, 15,424 and 11,784 in the release modes
+    /// X25519 or Ed25519, with AES and hashes beside them: 269,057, 7,384,
+    /// 6,656 and 6,832, and 15,412, 15,424 and 11,784 in the release modes
     /// where AES runs in software.
     curve,
     /// A call whose frames hold whole copies of an `Account` or a
     /// `Session`, 7.5 and 3 KiB, or of the JSON of their pickles, as
-    /// making, reading or writing one does: 336,049, 30,104, 30,168 and
-    /// 29,960.
+    /// making, reading or writing one does: 239,969, 35,972, 35,888 and
+    /// 32,456.
     large,
     /// `megolm.InboundSession.decryptBatch`, which keeps its batch's
     /// scratch on the stack, and the parse of an account's or a session's
@@ -126,13 +126,14 @@ pub inline fn callThenBurn(
 
 /// Who overwrites the stack after a call of the primitives that olm both
 /// exports and calls itself: HMAC, HKDF, AES-CBC, `cipher`, X25519 and
-/// base64. Each of those files is generic over it.
+/// base64. Each of those files is generic over it, and so are the calls of
+/// the types that libolm's C functions make, in each type's `With`.
 pub const Clearing = enum {
     /// The call itself, before it returns, as each call that olm exports
     /// does.
     callee,
-    /// The public call of olm that made it, which overwrites the stack
-    /// once for all of its work, as olm's own calls leave it.
+    /// The public call of olm that made it, one of olm's own or a C
+    /// function, which overwrites the stack once for all of its work.
     caller,
 };
 
