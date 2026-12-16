@@ -638,3 +638,62 @@ test "each call that handles the ratchets stays within the stack it overwrites" 
     const sealed = try session.pickleJson(&json_key, &pickled_json);
     try stack.expectWithinRestoring(.symmetric, unpickleJsonInner, .{ &json_key, sealed }, &pickled_json);
 }
+
+/// Decrypts through `decrypt`, in a frame of its own, as a caller of
+/// olm's does.
+fn decryptFromCaller(session: *InboundSession, bytes: []const u8, out: []u8) DecryptError!Decrypted {
+    return session.decrypt(bytes, out);
+}
+
+/// Exports through `exportAt`, in a frame of its own, as a caller of
+/// olm's does.
+fn exportFromCaller(session: *const InboundSession, index: u32) error{UnknownMessageIndex}![export_length]u8 {
+    return session.exportAt(index);
+}
+
+test "decrypting and exporting leave no copy of a ratchet below their caller" {
+    // A seed of no repeated piece, so that each part searched for is its
+    // own.
+    var prng = std.Random.DefaultPrng.init(0x6d65676f6c6d);
+    var seed: [OutboundSession.seed_length]u8 = undefined;
+    prng.random().bytes(&seed);
+    var outbound: OutboundSession = .generateDeterministic(seed);
+    defer outbound.deinit();
+    const session_key = outbound.sessionKey();
+    var session: InboundSession = try .init(&session_key);
+    defer session.deinit();
+
+    // The third message, so that the ratchet its decryption derives is
+    // one the session does not hold, and R(3) on the way to it too.
+    const plaintext = "a plaintext of a few blocks, so that AES decrypts it in a group";
+    var sent: [3][256]u8 = undefined;
+    var sent_message: []const u8 = undefined;
+    for (&sent) |*buffer| sent_message = try outbound.encrypt(plaintext, buffer);
+    var at_one = session.initial_ratchet;
+    at_one.advance();
+    var at_two = at_one;
+    at_two.advance();
+    const keys: cipher.Keys = .derive(at_two.bytes(), cipher.info.megolm);
+    const decrypting = [_][]const u8{ &at_one.data[3], at_two.bytes(), &keys.aes_key, &keys.mac_key, &keys.iv, plaintext };
+    var out: [256]u8 = undefined;
+    try stack.expectNoCopyLeft(&decrypting, decryptFromCaller, .{ &session, sent_message, &out });
+    // The call did its work: the plaintext is out, and the session holds
+    // the ratchet it derived.
+    try std.testing.expectEqualStrings(plaintext, out[0..plaintext.len]);
+    try std.testing.expectEqualSlices(u8, at_two.bytes(), session.latest_ratchet.bytes());
+
+    // Exporting at 2^20 rehashes R(1) sixteen times and makes R(2) and
+    // R(3) anew from it, so that the key it returns holds none of R(1) to
+    // R(3) before it, nor any R(1) on the way.
+    const index = 1 << 20;
+    var exporting: [4 + 15][]const u8 = undefined;
+    for (exporting[0..3], session.initial_ratchet.data[1..]) |*secret, *part| secret.* = part;
+    exporting[3] = &session.latest_ratchet.data[3];
+    var on_the_way: [15]Ratchet = undefined;
+    for (&on_the_way, exporting[4..], 1..) |*ratchet, *secret, step| {
+        ratchet.* = session.initial_ratchet;
+        ratchet.advanceTo(@intCast(step << 16));
+        secret.* = &ratchet.data[1];
+    }
+    try stack.expectNoCopyLeft(&exporting, exportFromCaller, .{ &session, index });
+}

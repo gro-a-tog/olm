@@ -1325,6 +1325,69 @@ test "each call that handles the session's secrets stays within the stack it ove
     try stack.expectWithinRestoring(.deep, unpickleJsonInner, .{ &json_key, sealed_json }, &pickled_json);
 }
 
+/// Encrypts through `encryptDeterministic`, in a frame of its own, as a
+/// caller of olm's does.
+fn encryptFromCaller(session: *Session, plaintext: []const u8, seed: [ratchet_seed_length]u8, out: []u8) EncryptError!Encrypted {
+    return session.encryptDeterministic(plaintext, seed, out);
+}
+
+/// Decrypts through `decrypt`, in a frame of its own, as a caller of
+/// olm's does.
+fn decryptFromCaller(session: *Session, message_type: MessageType, bytes: []const u8, out: []u8) DecryptError![]u8 {
+    return session.decrypt(message_type, bytes, out);
+}
+
+test "a reply and its decryption leave no copy of the keys they derive below their caller" {
+    // Seeds of no repeated piece, so that each key searched for is its own.
+    var prng = std.Random.DefaultPrng.init(0x6f6c6d);
+    const random = prng.random();
+    var alice_seed: [outbound_seed_length]u8 = undefined;
+    random.bytes(&alice_seed);
+    var bob_seed: [ratchet_seed_length]u8 = undefined;
+    random.bytes(&bob_seed);
+
+    var pair: Pair = try .init();
+    defer pair.deinit();
+    const alice = &pair.alice_session;
+    alice.deinit();
+    alice.* = try createOutboundDeterministic(&pair.alice, pair.bob.curve25519_key.public_key, pair.bob.one_time_keys[0].key_pair.public_key, alice_seed);
+    const first = try send(alice, "the first message", 0);
+    var bob = try createInbound(&pair.bob, null, first.bytes());
+    defer bob.deinit();
+    try expectReceived(&bob, &first, "the first message");
+
+    // What Bob's first reply derives and Alice's decryption derives again:
+    // the exchange of his new ratchet key with hers, the root key after
+    // the old one, the first chain key and the one after it, the message
+    // key, and the keys of AES and the MAC. His new ratchet key's secret
+    // is `bob_seed`, which his caller holds, so only her decryption is
+    // searched for hers.
+    const alice_ratchet_secret = alice.sender_chain.ratchet_key.secret_key;
+    const alice_ratchet_key = alice.sender_chain.ratchet_key.public_key;
+    const old_root_key = bob.root_key;
+    const shared = try x25519.scalarmult(bob_seed, alice_ratchet_key);
+    var root_key = bob.root_key;
+    var chain_key: ChainKey = .{ .key = undefined, .index = 0 };
+    try advanceRoot(&root_key, bob_seed, alice_ratchet_key, &chain_key.key);
+    const first_chain_key = chain_key.key;
+    const message_key = chain_key.step();
+    const keys: cipher.Keys = .derive(&message_key.key, cipher.info.olm);
+    const plaintext = "a reply of a few blocks, so that AES encrypts it in a group";
+    const secrets = [_][]const u8{ &old_root_key, &shared, &root_key, &first_chain_key, &chain_key.key, &message_key.key, &keys.aes_key, &keys.mac_key, &keys.iv, plaintext, &alice_ratchet_secret };
+
+    var reply: [512]u8 = undefined;
+    try stack.expectNoCopyLeft(secrets[0 .. secrets.len - 1], encryptFromCaller, .{ &bob, plaintext, bob_seed, &reply });
+    // The call did its work: Bob holds the keys searched for.
+    try testing.expectEqualSlices(u8, &root_key, &bob.root_key);
+    try testing.expectEqualSlices(u8, &chain_key.key, &bob.sender_chain.chain_key.key);
+
+    var out: [512]u8 = undefined;
+    const reply_length = bob.encryptedLength(plaintext.len);
+    try stack.expectNoCopyLeft(&secrets, decryptFromCaller, .{ alice, .message, reply[0..reply_length], &out });
+    try testing.expectEqualStrings(plaintext, out[0..plaintext.len]);
+    try testing.expectEqualSlices(u8, &root_key, &alice.root_key);
+}
+
 test "a session carries messages both ways, pre-key messages until the first reply" {
     var pair: Pair = try .init();
     defer pair.deinit();
