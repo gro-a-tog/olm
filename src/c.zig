@@ -2176,7 +2176,7 @@ test "each C call that handles a secret leaves no copy of it below its caller" {
     const copy = copy_memory.get(olm_session);
     random.bytes(&seed);
     buffer = seed;
-    try leaks.check("olm_create_outbound_session", &.{ &seed, &session.value.root_key, &session.value.sender_chain.chain_key.key, &session.value.sender_chain.ratchet_key.secret_key }, olm_create_outbound_session, .{ session, alice, identity_keys[15..].ptr, 43, one_time_keys[25..].ptr, 43, &buffer, 64 });
+    try leaks.check("olm_create_outbound_session", &.{ &seed, &session.value.root_key, &session.value.sender_chain.chain_key.key, &session.value.sender_chain.ratchet_secret_key }, olm_create_outbound_session, .{ session, alice, identity_keys[15..].ptr, 43, one_time_keys[25..].ptr, 43, &buffer, 64 });
     var chain_key = session.value.sender_chain.chain_key.key;
     var encrypted: [512]u8 = undefined;
     const encrypted_length = olm_encrypt_message_length(session, 5);
@@ -2190,12 +2190,12 @@ test "each C call that handles a secret leaves no copy of it below its caller" {
     random.bytes(seed[0..32]);
     buffer = seed;
     const reply_length = olm_encrypt_message_length(bob_session, 5);
-    try leaks.check("olm_encrypt with a new ratchet key", &.{ seed[0..32], &bob_session.value.root_key, &bob_session.value.sender_chain.chain_key.key, &bob_session.value.sender_chain.ratchet_key.secret_key }, olm_encrypt, .{ bob_session, "hello", 5, &buffer, 32, &encrypted, encrypted.len });
+    try leaks.check("olm_encrypt with a new ratchet key", &.{ seed[0..32], &bob_session.value.root_key, &bob_session.value.sender_chain.chain_key.key, &bob_session.value.sender_chain.ratchet_secret_key }, olm_encrypt, .{ bob_session, "hello", 5, &buffer, 32, &encrypted, encrypted.len });
     received = encrypted;
     const root_key = session.value.root_key;
-    const ratchet_key = session.value.sender_chain.ratchet_key.secret_key;
+    const ratchet_key = session.value.sender_chain.ratchet_secret_key;
     try leaks.check("olm_decrypt with a new ratchet key", &.{ &root_key, &ratchet_key, &session.value.root_key, &session.value.receiver_chains[0].chain_key.key }, olm_decrypt, .{ session, 1, &received, reply_length, &plaintext, plaintext.len });
-    const session_secrets: []const []const u8 = &.{ &bob_session.value.root_key, &bob_session.value.sender_chain.chain_key.key, &bob_session.value.sender_chain.ratchet_key.secret_key, &bob_session.value.receiver_chains[0].chain_key.key };
+    const session_secrets: []const []const u8 = &.{ &bob_session.value.root_key, &bob_session.value.sender_chain.chain_key.key, &bob_session.value.sender_chain.ratchet_secret_key, &bob_session.value.receiver_chains[0].chain_key.key };
     const session_pickled_length = olm_pickle_session_length(bob_session);
     try leaks.check("olm_pickle_session", session_secrets, olm_pickle_session, .{ bob_session, pickle_key, pickle_key.len, &pickled, pickled.len });
     try leaks.check("olm_unpickle_session", session_secrets, olm_unpickle_session, .{ copy, pickle_key, pickle_key.len, &pickled, session_pickled_length });

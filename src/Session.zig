@@ -135,9 +135,20 @@ pub const MessageKey = struct {
 };
 
 pub const SenderChain = struct {
-    ratchet_key: x25519.KeyPair,
+    ratchet_secret_key: [32]u8,
+    /// The public half of the ratchet key. vodozemac's pickle keeps only
+    /// the secret half, and a session read from it leaves this null until
+    /// `encrypt` derives it, so that a session that only decrypts never
+    /// does.
+    ratchet_public_key: ?[32]u8,
     chain_key: ChainKey,
 };
+
+/// Whether the sender chain lacks the public half of its ratchet key,
+/// which libolm's pickle then derives.
+fn isMissingRatchetPublicKey(session: *const Session) bool {
+    return session.has_sender_chain and session.sender_chain.ratchet_public_key == null;
+}
 
 pub const ReceiverChain = struct {
     ratchet_key: [32]u8,
@@ -278,7 +289,11 @@ fn createOutboundDeterministicWithVersionInner(
     session.root_key = derived[0..32].*;
     session.ratchet_count = 0;
     session.has_sender_chain = true;
-    session.sender_chain = .{ .ratchet_key = ratchet_key, .chain_key = .{ .key = derived[32..64].*, .index = 0 } };
+    session.sender_chain = .{
+        .ratchet_secret_key = ratchet_key.secret_key,
+        .ratchet_public_key = ratchet_key.public_key,
+        .chain_key = .{ .key = derived[32..64].*, .index = 0 },
+    };
     return session;
 }
 
@@ -501,11 +516,18 @@ fn encryptDeterministicInner(
         var chain_key: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &chain_key);
         try advanceRoot(&session.root_key, ratchet_key.secret_key, session.receiver_chains[0].ratchet_key, &chain_key);
-        session.sender_chain = .{ .ratchet_key = ratchet_key, .chain_key = .{ .key = chain_key, .index = 0 } };
+        session.sender_chain = .{
+            .ratchet_secret_key = ratchet_key.secret_key,
+            .ratchet_public_key = ratchet_key.public_key,
+            .chain_key = .{ .key = chain_key, .index = 0 },
+        };
         session.has_sender_chain = true;
         session.parent_ratchet_key = session.receiver_chains[0].ratchet_key;
         session.ratchet_count = advanceCount(session.ratchet_count);
     }
+    if (session.sender_chain.ratchet_public_key == null)
+        session.sender_chain.ratchet_public_key = x25519.recoverPublicKey(session.sender_chain.ratchet_secret_key);
+    const ratchet_public_key = &session.sender_chain.ratchet_public_key.?;
     var message_key = session.sender_chain.chain_key.step();
     defer std.crypto.secureZero(u8, std.mem.asBytes(&message_key));
     var keys: cipher.Keys = .derive(&message_key.key, cipher.info.olm);
@@ -518,7 +540,7 @@ fn encryptDeterministicInner(
         out[0..body_length]
     else
         message.PreKeyMessage.encode(out, &session.bob_one_time_key, &session.alice_base_key, &session.alice_identity_key, body_length);
-    const ciphertext = message.Message.encode(body, session.version.toByte(), message_key.index, &session.sender_chain.ratchet_key.public_key, ciphertext_length);
+    const ciphertext = message.Message.encode(body, session.version.toByte(), message_key.index, ratchet_public_key, ciphertext_length);
     keys.encrypt(ciphertext, plaintext);
     const authenticated = body[0 .. body_length - mac_length];
     const mac = keys.authenticateFull(authenticated);
@@ -688,7 +710,7 @@ fn decryptOnNewChain(session: *Session, their_ratchet_key: [32]u8, counter: u32,
     defer std.crypto.secureZero(u8, &root_key);
     var chain_key: [32]u8 = undefined;
     defer std.crypto.secureZero(u8, &chain_key);
-    advanceRoot(&root_key, session.sender_chain.ratchet_key.secret_key, their_ratchet_key, &chain_key) catch
+    advanceRoot(&root_key, session.sender_chain.ratchet_secret_key, their_ratchet_key, &chain_key) catch
         return error.AuthenticationFailed;
     var found = findAhead(.{ .key = chain_key, .index = 0 }, counter);
     defer found.deinit();
@@ -739,6 +761,7 @@ pub fn rawPickleLength(session: *const Session) usize {
 /// Writes the raw pickle. The skipped keys go in libolm's list, the newest
 /// first, each with its chain's ratchet key.
 pub inline fn writePickle(session: *const Session, w: *pickling.Writer) void {
+    if (session.isMissingRatchetPublicKey()) return stack.callThenBurn(.curve, writePickleInner, .{ session, w });
     return stack.callThenBurn(.shallow, writePickleInner, .{ session, w });
 }
 
@@ -751,10 +774,11 @@ fn writePickleInner(session: *const Session, w: *pickling.Writer) void {
     w.writeBytes(&session.root_key);
     w.writeU32(@intFromBool(session.has_sender_chain));
     if (session.has_sender_chain) {
-        w.writeBytes(&session.sender_chain.ratchet_key.public_key);
-        w.writeBytes(&session.sender_chain.ratchet_key.secret_key);
-        w.writeBytes(&session.sender_chain.chain_key.key);
-        w.writeU32(session.sender_chain.chain_key.index);
+        const chain = &session.sender_chain;
+        w.writeBytes(&(chain.ratchet_public_key orelse x25519.recoverPublicKey(chain.ratchet_secret_key)));
+        w.writeBytes(&chain.ratchet_secret_key);
+        w.writeBytes(&chain.chain_key.key);
+        w.writeU32(chain.chain_key.index);
     }
     const chains = session.receiver_chains[0..session.receiver_chain_count];
     w.writeU32(@intCast(chains.len));
@@ -800,7 +824,8 @@ fn readPickleInner(r: *pickling.Reader) pickling.Error!Session {
     var count = try r.readU32();
     while (count > 0 and !r.isAtEnd()) : (count -= 1) {
         session.sender_chain = .{
-            .ratchet_key = .{ .public_key = try r.readArray(32), .secret_key = try r.readArray(32) },
+            .ratchet_public_key = try r.readArray(32),
+            .ratchet_secret_key = try r.readArray(32),
             .chain_key = .{ .key = try r.readArray(32), .index = try r.readU32() },
         };
         session.has_sender_chain = true;
@@ -853,6 +878,7 @@ pub const PickleError = error{
 
 /// Writes the session's pickle, encrypted under `key`, into `out`.
 pub inline fn pickle(session: *const Session, key: []const u8, out: []u8) PickleError![]u8 {
+    if (session.isMissingRatchetPublicKey()) return stack.callThenBurn(.curve, pickleInner, .{ session, key, out });
     return stack.callThenBurn(.symmetric, pickleInner, .{ session, key, out });
 }
 
@@ -1068,7 +1094,7 @@ fn jsonPickle(session: *const Session) JsonPickle {
             .ratchet_count = .{ .count = session.ratchet_count },
             .active_ratchet = .{
                 .root_key = .{ .bytes = session.root_key },
-                .ratchet_key = .{ .bytes = session.sender_chain.ratchet_key.secret_key },
+                .ratchet_key = .{ .bytes = session.sender_chain.ratchet_secret_key },
             },
             .symmetric_key_ratchet = .of(session.sender_chain.chain_key.key, session.sender_chain.chain_key.index),
         } } else .{ .inactive = .{
@@ -1188,7 +1214,8 @@ fn fromJsonPickle(p: *const JsonPickle) (json.Error || error{IndexOutOfRange})!S
             session.ratchet_count = active.ratchet_count.count;
             session.has_sender_chain = true;
             session.sender_chain = .{
-                .ratchet_key = x25519.generateDeterministic(active.active_ratchet.ratchet_key.bytes),
+                .ratchet_secret_key = active.active_ratchet.ratchet_key.bytes,
+                .ratchet_public_key = null,
                 .chain_key = .{ .key = active.symmetric_key_ratchet.key.bytes, .index = try active.symmetric_key_ratchet.index32() },
             };
             if (active.parent_ratchet_key) |key| {
@@ -1364,6 +1391,17 @@ test "each call that handles the session's secrets stays within the stack it ove
     try stack.expectWithin(.large, pickleJsonInner, .{ session, &json_key, &pickled_json });
     const sealed_json = try session.pickleJson(&json_key, &pickled_json);
     try stack.expectWithinRestoring(.deep, unpickleJsonInner, .{ &json_key, sealed_json }, &pickled_json);
+
+    // Bob's session read from vodozemac's pickle lacks its ratchet public
+    // key, which libolm's pickle and his next reply derive.
+    var bob_json = try unpickleJson(&json_key, try bob_session.pickleJson(&json_key, &pickled_json));
+    defer bob_json.deinit();
+    try testing.expect(bob_json.isMissingRatchetPublicKey());
+    var bob_w: pickling.Writer = .fixed(raw[0..bob_json.rawPickleLength()]);
+    try stack.expectWithinRestoring(.curve, writePickleInner, .{ &bob_json, &bob_w }, &bob_w);
+    try stack.expectWithin(.curve, pickleInner, .{ &bob_json, "key", &pickled });
+    try stack.expectWithinRestoring(.curve, encryptDeterministicInner, .{ &bob_json, "a reply", ratchet_seed, &reply }, &bob_json);
+    try testing.expect(bob_json.isMissingRatchetPublicKey());
 }
 
 /// Encrypts through `encryptDeterministic`, in a frame of its own, as a
@@ -1403,8 +1441,8 @@ test "a reply and its decryption leave no copy of the keys they derive below the
     // key, and the keys of AES and the MAC. His new ratchet key's secret
     // is `bob_seed`, which his caller holds, so only her decryption is
     // searched for hers.
-    const alice_ratchet_secret = alice.sender_chain.ratchet_key.secret_key;
-    const alice_ratchet_key = alice.sender_chain.ratchet_key.public_key;
+    const alice_ratchet_secret = alice.sender_chain.ratchet_secret_key;
+    const alice_ratchet_key = alice.sender_chain.ratchet_public_key.?;
     const old_root_key = bob.root_key;
     const shared = try x25519.scalarmult(bob_seed, alice_ratchet_key);
     var root_key = bob.root_key;
@@ -1427,6 +1465,45 @@ test "a reply and its decryption leave no copy of the keys they derive below the
     try stack.expectNoCopyLeft(&secrets, decryptFromCaller, .{ alice, .message, reply[0..reply_length], &out });
     try testing.expectEqualStrings(plaintext, out[0..plaintext.len]);
     try testing.expectEqualSlices(u8, &root_key, &alice.root_key);
+}
+
+/// Pickles through `pickle`, in a frame of its own, as a caller of olm's
+/// does.
+fn pickleFromCaller(session: *const Session, key: []const u8, out: []u8) PickleError![]u8 {
+    return session.pickle(key, out);
+}
+
+test "a session from vodozemac's pickle derives its ratchet public key when it needs it, leaving no copy of the secret key below its caller" {
+    var prng = std.Random.DefaultPrng.init(0x6a736f6e);
+    var alice_seed: [outbound_seed_length]u8 = undefined;
+    prng.random().bytes(&alice_seed);
+    var pair: Pair = try .init();
+    defer pair.deinit();
+    const alice = &pair.alice_session;
+    alice.deinit();
+    alice.* = try createOutboundDeterministic(&pair.alice, pair.bob.curve25519_key.public_key, pair.bob.one_time_keys[0].key_pair.public_key, alice_seed);
+
+    const json_key: [json.key_length]u8 = @splat(5);
+    var pickled_json: [8192]u8 = undefined;
+    var restored = try unpickleJson(&json_key, try alice.pickleJson(&json_key, &pickled_json));
+    defer restored.deinit();
+    try testing.expectEqual(null, restored.sender_chain.ratchet_public_key);
+    const secrets = [_][]const u8{ &restored.sender_chain.ratchet_secret_key, &restored.root_key, &restored.sender_chain.chain_key.key };
+
+    // libolm's pickle derives the key and leaves the session as it was.
+    var expected: [8192]u8 = undefined;
+    var pickled: [8192]u8 = undefined;
+    try stack.expectNoCopyLeft(&secrets, pickleFromCaller, .{ &restored, "key", &pickled });
+    try testing.expectEqualStrings(try alice.pickle("key", &expected), pickled[0..alice.pickledLength()]);
+    try testing.expectEqual(null, restored.sender_chain.ratchet_public_key);
+
+    // The first message derives it and keeps it.
+    const unused_seed: [ratchet_seed_length]u8 = @splat(0);
+    var sent: [512]u8 = undefined;
+    try stack.expectNoCopyLeft(&secrets, encryptFromCaller, .{ &restored, "the first message", unused_seed, &sent });
+    try testing.expectEqual(alice.sender_chain.ratchet_public_key, restored.sender_chain.ratchet_public_key);
+    const first = try send(alice, "the first message", 0);
+    try testing.expectEqualSlices(u8, first.bytes(), sent[0..first.length]);
 }
 
 test "a session carries messages both ways, pre-key messages until the first reply" {
