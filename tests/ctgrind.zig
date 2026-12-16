@@ -19,16 +19,19 @@
 //! signing. Of what vodozemac adds, it checks the whole MAC of version 2
 //! and its check, the ordering and merging of group session copies, a
 //! dehydrated device sealed under a marked key from an account of marked
-//! keys, and ECIES's and HPKE's channels opened from marked keys, and
-//! their messages. Each case computes its result from inputs that are not
-//! marked, then again from marked ones, and compares the two.
+//! keys, ECIES's and HPKE's channels opened from marked keys, and their
+//! messages, and a byte array in vodozemac's JSON pickles, written from
+//! marked bytes and read back from its marked digits. Each case computes
+//! its result from inputs that are not marked, then again from marked
+//! ones, and compares the two.
 //!
 //! What ChaCha20-Poly1305 decrypts is not checked: std's `decrypt`
 //! (`std/crypto/chacha20.zig`) branches on whether the tag matched without
 //! declassifying it, which memcheck reports, though the caller learns it
-//! anyway. vodozemac's JSON pickles are not checked either: the format
+//! anyway. Of a JSON pickle, only its byte arrays are checked: the format
 //! writes each secret byte as decimal digits, whose count shows in the
-//! output (`src/pickle/json.zig`).
+//! output, and the rest of the JSON is the pickle's shape, which std's
+//! scanner reads (`src/pickle/json.zig`).
 //!
 //! valgrind cannot run the SHA extensions, so the kernel's build for them
 //! is not checked here, and the program says so; it is the build for
@@ -567,5 +570,30 @@ fn checkVodozemacParts(out: *std.Io.Writer) !void {
     declassify(&marked_buffer);
     expect(std.mem.eql(u8, answer, marked_answer), "hpke.Channel.seal");
 
-    try out.print("checked what vodozemac adds, on the kernel build {s}: the whole MAC, ordering and merging, dehydration, and ECIES's and HPKE's channels\n", .{olm.kernelBuildName()});
+    // A ratchet in vodozemac's JSON pickle, written from marked bytes and
+    // read back from that JSON, whose digits stay marked. How many digits
+    // each byte has is no secret: the JSON's length shows it.
+    for (&parts, 0..) |*b, i| b.* = @truncate(i *% 29);
+    var marked_parts = parts;
+    classify(&marked_parts);
+    var plain_ratchet: olm.megolm.Ratchet = .init(&parts, 7);
+    defer plain_ratchet.deinit();
+    var marked_ratchet: olm.megolm.Ratchet = .init(&marked_parts, 7);
+    defer marked_ratchet.deinit();
+    var json: std.Io.Writer = .fixed(&buffer);
+    try std.json.Stringify.value(plain_ratchet.jsonPickle(), .{}, &json);
+    var marked_json: std.Io.Writer = .fixed(&marked_buffer);
+    try std.json.Stringify.value(marked_ratchet.jsonPickle(), .{}, &marked_json);
+    var nesting: [512]u8 = undefined;
+    var nesting_allocator: std.heap.FixedBufferAllocator = .init(&nesting);
+    var read = try std.json.parseFromSliceLeaky(olm.megolm.Ratchet.JsonPickle, nesting_allocator.allocator(), marked_json.buffered(), .{});
+    declassify(&read);
+    expect(std.mem.eql(u8, &read.inner.bytes, &parts), "a byte array read from vodozemac's JSON");
+    std.crypto.secureZero(u8, &read.inner.bytes);
+    declassify(&marked_buffer);
+    expect(std.mem.eql(u8, json.buffered(), marked_json.buffered()), "a byte array written as vodozemac's JSON");
+    std.crypto.secureZero(u8, &parts);
+    std.crypto.secureZero(u8, &marked_parts);
+
+    try out.print("checked what vodozemac adds, on the kernel build {s}: the whole MAC, ordering and merging, dehydration, ECIES's and HPKE's channels, and byte arrays in JSON\n", .{olm.kernelBuildName()});
 }

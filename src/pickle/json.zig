@@ -19,8 +19,12 @@
 //! digits, so the length of the JSON, and where each byte's digits fall in
 //! it, depend on the secret. vodozemac's pickles have this leak too, and no
 //! writer of the format can avoid it. `Bytes` makes and reads the digits by
-//! arithmetic, with no branch and no table index on a byte, but the length
-//! stays; the constant-time check leaves this file out for that reason.
+//! arithmetic, and declassifies how many there are of each byte, which the
+//! length shows anyway; nothing else of a byte steers a branch or a table
+//! index, and the constant-time check (`tests/ctgrind.zig`) holds it to
+//! that. It reads the digits from the scanner's input itself, since the
+//! scanner branches on whether a number's first digit is `0`, which would
+//! show which bytes are zero.
 
 const std = @import("std");
 const pickling = @import("../pickle.zig").With(.caller);
@@ -138,11 +142,25 @@ pub fn Bytes(comptime length: usize) type {
             jw.endWriteRaw();
         }
 
+        /// Reads the array as serde_json writes it from the scanner's input,
+        /// and anything else through the scanner. This departs from how
+        /// `std.json` types parse themselves, through `next` alone: no
+        /// other code in std reads the scanner's `input` and `cursor`. The
+        /// scanner reads a number's first digit by a branch on whether it
+        /// is `0` (`.number_leading_zero` in `std/json/Scanner.zig`), so a
+        /// byte read through `next` shows whether it is zero.
         pub fn jsonParse(_: std.mem.Allocator, source: *Scanner, _: ParseOptions) ParseError!@This() {
             if (try source.next() != .array_begin) return error.UnexpectedToken;
             var b: @This() = undefined;
             errdefer std.crypto.secureZero(u8, &b.bytes);
-            for (&b.bytes) |*byte| byte.* = try readByte(source);
+            // `next` leaves the cursor after the `[`, and the scanner
+            // waiting for a value or the `]`. Moved to the `]`, it reads
+            // that as it would after the last value.
+            if (readMinified(source.input[source.cursor..], &b.bytes)) |end| {
+                source.cursor += end;
+            } else {
+                for (&b.bytes) |*byte| byte.* = try readByte(source);
+            }
             if (try source.next() != .array_end) return error.LengthMismatch;
             return b;
         }
@@ -154,17 +172,78 @@ pub fn Bytes(comptime length: usize) type {
 /// digits come from division by constants, which compiles to
 /// multiplication, the count from comparisons, which compile to flags, and
 /// the leading zeros go by a shift, so no branch and no table index depends
-/// on the byte; how many digits there are shows in the output.
+/// on the byte. The count is declassified: it shows in the output's length,
+/// and where the next byte goes depends on it.
 fn writeDecimal(out: *[4]u8, byte: u8) usize {
-    const count = 1 + @as(usize, @intFromBool(byte >= 10)) + @intFromBool(byte >= 100);
+    var count = 1 + @as(usize, @intFromBool(byte >= 10)) + @intFromBool(byte >= 100);
+    std.crypto.timing_safe.declassify(&count);
     const word = @as(u32, '0' + byte / 100) | (@as(u32, '0' + (byte / 10) % 10) << 8) |
         (@as(u32, '0' + byte % 10) << 16) | (@as(u32, ',') << 24);
     std.mem.writeInt(u32, out, word >> @intCast(8 * (3 - count)), .little);
     return count + 1;
 }
 
-/// Reads a byte written in decimal. Each digit is checked and added by
-/// arithmetic, and the one branch is on whether the number was valid.
+/// Reads the `out.len` bytes of a byte array from `text`, the JSON after
+/// its `[`, when serde_json wrote it: each byte's digits with a comma after
+/// them, and a `]` after the last. Returns the index of the `]` in `text`,
+/// or null when `text` holds anything else, for the scanner to read.
+///
+/// It reads the digits by masks, as `std/crypto/codecs/base64_hex_ct.zig`
+/// decodes, so that no branch and no table index depends on one. Each mask
+/// comes from `std.crypto.timing_safe.mask`, which hides it from the
+/// optimizer: a mask it could see is either 0 or all ones, and it turned
+/// the check of a value above 255 back into a branch. How many digits a
+/// byte has is declassified, since the JSON's length shows it, and where
+/// the next byte starts is found from it. Whether the array was valid is
+/// declassified once, at the end.
+fn readMinified(text: []const u8, out: []u8) ?usize {
+    const mask = std.crypto.timing_safe.mask;
+    var at: usize = 0;
+    var invalid: u16 = 0;
+    for (out, 1..) |*byte, n| {
+        // The next three characters as digits, past the end of `text` as
+        // a character that is none, and masks of which are digits.
+        var digit: [3]u16 = undefined;
+        var is_digit: [3]u16 = undefined;
+        for (&digit, &is_digit, at..) |*d, *is, i| {
+            const c = if (i < text.len) text[i] else 0;
+            d.* = c -% '0';
+            is.* = mask(u16, d.* < 10);
+        }
+        const two = is_digit[0] & is_digit[1];
+        const three = two & is_digit[2];
+        var count: usize = (is_digit[0] & 1) + (two & 1) + (three & 1);
+        std.crypto.timing_safe.declassify(&count);
+        const end = at + count;
+        if (count == 0 or end >= text.len) return null;
+        const one_digit = digit[0];
+        const two_digits = one_digit * 10 + digit[1];
+        const three_digits = two_digits * 10 + digit[2];
+        const value = select(three, three_digits, select(two, two_digits, one_digit));
+        // serde_json, as JSON, refuses a leading zero.
+        invalid |= mask(u16, value > 255) | (two & mask(u16, one_digit == 0));
+        invalid |= text[end] ^ @as(u8, if (n == out.len) ']' else ',');
+        byte.* = @truncate(value);
+        at = end + 1;
+    }
+    // Whether the array is serde's is no secret: every array in a pickle
+    // that authenticated is.
+    std.crypto.timing_safe.declassify(&invalid);
+    if (invalid != 0) return null;
+    return if (out.len == 0) 0 else at - 1;
+}
+
+/// `a` where `mask` is set, and `b` where it is clear, as
+/// `std.crypto.timing_safe.select` chooses, from a mask rather than a
+/// `Choice`.
+fn select(mask: u16, a: u16, b: u16) u16 {
+    return b ^ (mask & (a ^ b));
+}
+
+/// Reads a byte written in decimal, through the scanner, for an array that
+/// `readMinified` does not read. Each digit is checked and added by
+/// arithmetic, and the one branch is on whether the number was valid; the
+/// scanner's own reading of the number branches on its first digit.
 fn readByte(source: *Scanner) ParseError!u8 {
     const digits = switch (try source.next()) {
         .number => |digits| digits,
@@ -462,6 +541,29 @@ test "every byte is written in decimal and read back" {
     try e.writeByte(']');
     try std.testing.expectEqualStrings(e.buffered(), w.buffered());
     try std.testing.expectEqualDeep(b, try parse(Bytes(256), std.testing.allocator, w.buffered()));
+    // The parse read them itself, not through the scanner.
+    var read: [256]u8 = undefined;
+    try std.testing.expectEqual(w.end - 2, readMinified(w.buffered()[1..], &read));
+    try std.testing.expectEqualSlices(u8, &b.bytes, &read);
+}
+
+test "a byte array is read without the scanner only as serde writes it" {
+    var out: [3]u8 = undefined;
+    try std.testing.expectEqual(8, readMinified("0,10,255]", &out));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 10, 255 }, &out);
+    try std.testing.expectEqual(1, readMinified("7]", out[0..1]));
+    try std.testing.expectEqual(0, readMinified("]", out[0..0]));
+    // Each of these goes to the scanner, which reads the first three, with
+    // their whitespace, and refuses the rest.
+    for ([_][]const u8{
+        " 0,10,255]", "0 ,10,255]", "0,10,255 ]", "00,10,255]", "0,010,255]", "0,10,256]",
+        "0,10,1000]", "0,-1,255]",  "0,1.0,25]",  "0,1e1,25]",  "0,10,255,]", "0,10,255}",
+        "0,10,255",   "0,10,",      "0,10",       "",           "]",          ",0,10,255]",
+    }) |text| try std.testing.expectEqual(null, readMinified(text, &out));
+    const array: Bytes(3) = .{ .bytes = .{ 0, 10, 255 } };
+    try std.testing.expectEqualDeep(array, try parse(Bytes(3), std.testing.allocator, "[ 0,10,255]"));
+    try std.testing.expectEqualDeep(Bytes(0){ .bytes = .{} }, try parse(Bytes(0), std.testing.allocator, "[]"));
+    try std.testing.expectError(error.CorruptedPickle, parse(Bytes(0), std.testing.allocator, "[0]"));
 }
 
 test "a list is written as an array, and one longer than its capacity is refused" {
