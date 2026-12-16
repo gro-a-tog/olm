@@ -211,6 +211,53 @@ pub fn expectEachWithin(comptime depth: Depth, comptime function: anytype, sourc
     }
 }
 
+/// How long each piece of a secret is that `expectNoCopyLeft` looks for.
+const piece_length = 16;
+
+/// How many pieces of `secrets`, the 16 bytes at each multiple of 16 in
+/// each, `function` leaves below its caller's frame when called with
+/// `args`, wherever they lie. Each secret is read after the call, so that
+/// it may be one that the call makes. Where `depthOf` measures a public call's work, this
+/// looks at what the public call leaves, the frames of its own and of the
+/// inline calls it makes included, as a C function that holds a session by
+/// value has. For tests: each secret must look random, since a piece that
+/// repeats one byte may lie there by chance.
+pub fn countCopiesLeft(secrets: []const []const u8, comptime function: anytype, args: anytype) error{ OutOfMemory, SecretRepeatsOneByte }!usize {
+    // The stack is copied out before it is searched, since the search's
+    // own frames would lie over the frames it searches.
+    const below = try std.testing.allocator.alloc(u8, probe_length);
+    defer std.testing.allocator.free(below);
+    const top = @call(.never_inline, paint, .{0x00});
+    const result = @call(.never_inline, function, args);
+    const region: [*]const volatile u8 = @ptrFromInt(top - probe_length);
+    for (below, 0..) |*byte, i| byte.* = region[i];
+    std.mem.doNotOptimizeAway(&result);
+
+    const written = below[std.mem.findNone(u8, below, &.{0x00}) orelse below.len ..];
+    var copies: usize = 0;
+    for (secrets) |secret| {
+        var start: usize = 0;
+        while (start + piece_length <= secret.len) : (start += piece_length) {
+            const piece = secret[start..][0..piece_length];
+            // A piece of one byte, as a field that nothing set holds, lies
+            // anywhere, and a test that searches for it tests nothing.
+            if (std.mem.allEqual(u8, piece, piece[0])) return error.SecretRepeatsOneByte;
+            copies += std.mem.count(u8, written, piece);
+        }
+    }
+    return copies;
+}
+
+/// Fails when `function`, called with `args`, leaves any piece of
+/// `secrets` below its caller's frame, as `countCopiesLeft` counts them.
+pub fn expectNoCopyLeft(secrets: []const []const u8, comptime function: anytype, args: anytype) !void {
+    const copies = try countCopiesLeft(secrets, function, args);
+    if (copies != 0) {
+        std.debug.print("{s} left {d} pieces of its secrets below its caller\n", .{ @typeName(@TypeOf(function)), copies });
+        return error.TestUnexpectedResult;
+    }
+}
+
 /// Fills the `probe_length` bytes of stack below the caller's frame with
 /// `pattern`, and returns the address just above them.
 fn paint(pattern: u8) usize {
@@ -305,4 +352,29 @@ test callThenBurn {
     for (0..(top - bottom) / @sizeOf(usize)) |i| left += @intFromBool(words[i] == word);
     try testing.expectEqual(0, left);
     try testing.expectEqual(Returned.pattern, result);
+}
+
+/// A call that keeps a secret in its frame and returns, and the call that
+/// makes it and then overwrites the stack.
+const Kept = struct {
+    /// RFC 8032, section 7.1, test 1's secret key, as bytes that look
+    /// random.
+    const secret = [32]u8{
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+        0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+    };
+
+    fn keep() void {
+        var local = secret;
+        std.mem.doNotOptimizeAway(&local);
+    }
+
+    fn keepThenBurn() void {
+        callThenBurn(.shallow, keep, .{});
+    }
+};
+
+test countCopiesLeft {
+    try testing.expect(try countCopiesLeft(&.{&Kept.secret}, Kept.keep, .{}) >= 1);
+    try testing.expectEqual(0, try countCopiesLeft(&.{&Kept.secret}, Kept.keepThenBurn, .{}));
 }
