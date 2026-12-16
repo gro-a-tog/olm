@@ -37,11 +37,17 @@
 //! takes its info in parts. Nothing allocates: ciphertexts and plaintexts
 //! go into the caller's buffers, and the messages are plain values that the
 //! caller fills from the channel and encodes.
+//!
+//! Each call that handles a secret overwrites the stack after it
+//! (`crypto/stack.zig`), std's AEAD and HKDF frames with olm's own: it is
+//! inline, and does its work in a function of the same name ending in
+//! `Inner`, which the other calls here call.
 
 const std = @import("std");
-const base64 = @import("base64.zig");
+const stack = @import("crypto/stack.zig");
+const base64 = @import("base64.zig").With(.caller);
 const hpke = @import("hpke.zig");
-const x25519 = @import("crypto/x25519.zig");
+const x25519 = @import("crypto/x25519.zig").With(.caller);
 const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 const HkdfSha512 = std.crypto.kdf.hkdf.HkdfSha512;
 const HmacSha512 = std.crypto.auth.hmac.sha2.HmacSha512;
@@ -103,16 +109,24 @@ pub const KeyPair = struct {
     ///
     /// Except in tests, applications should generally call `generate()`
     /// instead.
-    pub fn generateDeterministic(seed: [seed_length]u8) KeyPair {
+    pub inline fn generateDeterministic(seed: [seed_length]u8) KeyPair {
+        return stack.callThenBurn(.curve, generateDeterministicInner, .{seed});
+    }
+
+    fn generateDeterministicInner(seed: [seed_length]u8) KeyPair {
         const pair = x25519.generateDeterministic(seed);
         return .{ .public_key = pair.public_key, .secret_key = pair.secret_key };
     }
 
-    pub fn generate(io: std.Io) KeyPair {
+    pub inline fn generate(io: std.Io) KeyPair {
+        return stack.callThenBurn(.curve, generateInner, .{io});
+    }
+
+    fn generateInner(io: std.Io) KeyPair {
         var seed: [seed_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &seed);
         io.random(&seed);
-        return generateDeterministic(seed);
+        return generateDeterministicInner(seed);
     }
 
     /// The secret key, which the key pair then no longer holds. The caller
@@ -156,18 +170,26 @@ pub const Channel = struct {
     /// `io`'s random bytes. Its first `encrypt` is the ciphertext of the
     /// `InitialMessage`, which carries its `publicKey`. Fails for a key of
     /// small order, which would make the shared secret known to anyone.
-    pub fn initOutbound(io: std.Io, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
+    pub inline fn initOutbound(io: std.Io, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
+        return stack.callThenBurn(.curve, initOutboundInner, .{ io, their_public_key, options });
+    }
+
+    fn initOutboundInner(io: std.Io, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
         var seed: [seed_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &seed);
         io.random(&seed);
-        return initOutboundDeterministic(seed, their_public_key, options);
+        return initOutboundDeterministicInner(seed, their_public_key, options);
     }
 
     /// `initOutbound` with the ephemeral secret key given.
     ///
     /// Except in tests, applications should generally call
     /// `initOutbound()` instead.
-    pub fn initOutboundDeterministic(seed: [seed_length]u8, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
+    pub inline fn initOutboundDeterministic(seed: [seed_length]u8, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
+        return stack.callThenBurn(.curve, initOutboundDeterministicInner, .{ seed, their_public_key, options });
+    }
+
+    fn initOutboundDeterministicInner(seed: [seed_length]u8, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
         var ephemeral = x25519.generateDeterministic(seed);
         defer std.crypto.secureZero(u8, &ephemeral.secret_key);
         return init(&ephemeral.secret_key, ephemeral.public_key, their_public_key, .initiator, options);
@@ -184,7 +206,11 @@ pub const Channel = struct {
     /// so that the key pair makes no second channel. Decrypt the
     /// `InitialMessage`'s ciphertext next, and discard the channel if that
     /// fails.
-    pub fn initInbound(pair: *KeyPair, their_public_key: [public_length]u8, options: Options) InitInboundError!Channel {
+    pub inline fn initInbound(pair: *KeyPair, their_public_key: [public_length]u8, options: Options) InitInboundError!Channel {
+        return stack.callThenBurn(.curve, initInboundInner, .{ pair, their_public_key, options });
+    }
+
+    fn initInboundInner(pair: *KeyPair, their_public_key: [public_length]u8, options: Options) InitInboundError!Channel {
         var secret_key = try pair.takeSecretKey();
         defer std.crypto.secureZero(u8, &secret_key);
         return init(&secret_key, pair.public_key, their_public_key, .recipient, options);
@@ -238,7 +264,11 @@ pub const Channel = struct {
     /// Encrypts `plaintext` for the other side into `ciphertext`, which
     /// holds `ciphertextLength(plaintext.len)` bytes, and returns the
     /// ciphertext.
-    pub fn encrypt(channel: *Channel, plaintext: []const u8, ciphertext: []u8) error{NoSpaceLeft}![]u8 {
+    pub inline fn encrypt(channel: *Channel, plaintext: []const u8, ciphertext: []u8) error{NoSpaceLeft}![]u8 {
+        return stack.callThenBurn(.symmetric, encryptInner, .{ channel, plaintext, ciphertext });
+    }
+
+    fn encryptInner(channel: *Channel, plaintext: []const u8, ciphertext: []u8) error{NoSpaceLeft}![]u8 {
         const length = ciphertextLength(plaintext.len);
         if (ciphertext.len < length) return error.NoSpaceLeft;
         const nonce = takeNonce(&channel.encryption_counter);
@@ -252,7 +282,11 @@ pub const Channel = struct {
     /// `plaintextLength(ciphertext.len)` bytes, and returns the plaintext.
     /// Once it has checked `out`, it takes the next nonce, whether or not
     /// the ciphertext decrypts, as vodozemac's does.
-    pub fn decrypt(channel: *Channel, ciphertext: []const u8, out: []u8) DecryptError![]u8 {
+    pub inline fn decrypt(channel: *Channel, ciphertext: []const u8, out: []u8) DecryptError![]u8 {
+        return stack.callThenBurn(.symmetric, decryptInner, .{ channel, ciphertext, out });
+    }
+
+    fn decryptInner(channel: *Channel, ciphertext: []const u8, out: []u8) DecryptError![]u8 {
         const length = plaintextLength(ciphertext.len);
         if (out.len < length) return error.NoSpaceLeft;
         const nonce = takeNonce(&channel.decryption_counter);
@@ -380,6 +414,29 @@ const vodozemac_messages = struct {
     const message = "ZmtSLdzMcyjC5eV6L8xBI6amsq7gDNbCjz1W5OjX4Z8W";
     const public_key = "9yA/CX8pJKF02Prd75ZyBQHg3fGTVVGDNl86q1z17Us";
 };
+
+test "each call that handles a secret stays within the stack it overwrites" {
+    const seed: [seed_length]u8 = @splat(0xa0);
+    try stack.expectWithin(.curve, KeyPair.generateDeterministicInner, .{seed});
+    try stack.expectWithin(.curve, KeyPair.generateInner, .{testing.io});
+    var bob: KeyPair = .generateDeterministic(@splat(0xb0));
+    defer bob.deinit();
+    const options: Options = .{};
+    try stack.expectWithin(.curve, Channel.initOutboundDeterministicInner, .{ seed, bob.public_key, options });
+    try stack.expectWithin(.curve, Channel.initOutboundInner, .{ testing.io, bob.public_key, options });
+    var initiator: Channel = try .initOutboundDeterministic(seed, bob.public_key, options);
+    defer initiator.deinit();
+    try stack.expectWithinRestoring(.curve, Channel.initInboundInner, .{ &bob, initiator.publicKey(), options }, &bob);
+    var recipient: Channel = try .initInbound(&bob, initiator.publicKey(), options);
+    defer recipient.deinit();
+
+    const plaintext = "a plaintext of a few blocks, so that ChaCha20 encrypts it in a group";
+    var ciphertext: [ciphertextLength(plaintext.len)]u8 = undefined;
+    try stack.expectWithinRestoring(.symmetric, Channel.encryptInner, .{ &initiator, plaintext, &ciphertext }, &initiator);
+    const sent = try initiator.encrypt(plaintext, &ciphertext);
+    var out: [plaintext.len]u8 = undefined;
+    try stack.expectWithinRestoring(.symmetric, Channel.decryptInner, .{ &recipient, sent, &out }, &recipient);
+}
 
 test "messages decode and encode again as vodozemac's own tests have them" {
     var buffer: [128]u8 = undefined;

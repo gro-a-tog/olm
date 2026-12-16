@@ -18,6 +18,8 @@
 //! specification and libolm have them.
 
 const std = @import("std");
+const dispatch = @import("crypto/dispatch.zig");
+const stack = @import("crypto/stack.zig");
 
 pub const Account = @import("Account.zig");
 pub const Session = @import("Session.zig");
@@ -26,13 +28,13 @@ pub const sas = @import("sas.zig");
 pub const pk = @import("pk.zig");
 pub const ecies = @import("ecies.zig");
 pub const hpke = @import("hpke.zig");
-pub const base64 = @import("base64.zig");
-pub const cipher = @import("cipher.zig");
+pub const base64 = @import("base64.zig").With(.callee);
+pub const cipher = @import("cipher.zig").With(.callee);
 pub const message = @import("message.zig");
-pub const pickle = @import("pickle.zig");
-pub const ed25519 = @import("crypto/ed25519.zig");
-pub const x25519 = @import("crypto/x25519.zig");
-pub const aes_cbc = @import("crypto/aes_cbc.zig");
+pub const pickle = @import("pickle.zig").With(.callee);
+pub const ed25519 = @import("crypto/ed25519.zig").With(.callee);
+pub const x25519 = @import("crypto/x25519.zig").With(.callee);
+pub const aes_cbc = @import("crypto/aes_cbc.zig").With(.callee);
 pub const HmacSha256 = @import("crypto/hmac.zig").HmacSha256;
 pub const HkdfSha256 = @import("crypto/hmac.zig").HkdfSha256;
 
@@ -41,19 +43,26 @@ pub const HkdfSha256 = @import("crypto/hmac.zig").HkdfSha256;
 pub const libolm_version: std.SemanticVersion = .{ .major = 3, .minor = 2, .patch = 16 };
 
 /// SHA-256 of `input`, as libolm's `olm_sha256` computes before base64.
-pub fn sha256(input: []const u8) [32]u8 {
-    return @import("crypto/dispatch.zig").sha256(input);
+/// The input may be secret, so the call overwrites the stack after it, as
+/// each call of olm that handles a secret does (`crypto/stack.zig`).
+pub inline fn sha256(input: []const u8) [32]u8 {
+    return stack.callThenBurn(.symmetric, dispatch.sha256, .{input});
 }
 
 /// Which build of the kernel, the code that costs, this processor runs:
 /// "the target's", or one for a processor with more features than the
 /// target's (`src/crypto/dispatch.zig`), for reports and bug reports.
 pub fn kernelBuildName() []const u8 {
-    return @import("crypto/dispatch.zig").levelName();
+    return dispatch.levelName();
 }
 
 /// Checks an Ed25519 signature, as libolm's `olm_ed25519_verify` does.
+// zlinter-disable-next-line declaration_naming - a function that `With` gives, which the rule takes for a value
 pub const verifyEd25519 = ed25519.verify;
+
+test "sha256 stays within the stack it overwrites" {
+    try stack.expectWithin(.symmetric, dispatch.sha256, .{"an input that may be secret, longer than one block of SHA-256's"});
+}
 
 test {
     _ = Account;
@@ -63,13 +72,14 @@ test {
     _ = pk;
     _ = ecies;
     _ = hpke;
-    _ = base64;
-    _ = cipher;
+    _ = @import("base64.zig");
+    _ = @import("cipher.zig");
     _ = message;
-    _ = pickle;
-    _ = ed25519;
-    _ = aes_cbc;
-    _ = x25519;
+    _ = @import("pickle.zig");
+    _ = @import("crypto/ed25519.zig");
+    _ = @import("crypto/aes_cbc.zig");
+    _ = @import("crypto/x25519.zig");
     _ = @import("crypto/hmac.zig");
     _ = @import("crypto/dispatch.zig");
+    _ = @import("crypto/stack.zig");
 }

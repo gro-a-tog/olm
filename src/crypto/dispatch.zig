@@ -39,7 +39,7 @@ const x86_64_v3_sha = if (is_x86_64) @import("kernel_x86_64_v3_sha") else portab
 /// table, so the levels count from 0 and fill a word: the table is then
 /// indexed by the level as it was loaded, with no subtraction and no
 /// widening, and a call costs no more than it did with three levels.
-const Level = enum(usize) {
+pub const Level = enum(usize) {
     target = 0,
     x86_64_v2_aes = 1,
     x86_64_v3 = 2,
@@ -102,6 +102,34 @@ fn detect() Level {
     const found = processorLevel();
     detected.store(@backingInt(found), .monotonic);
     return found;
+}
+
+/// Room for every level, for `testedLevels`.
+pub const LevelBuffer = [@typeInfo(Level).@"enum".field_names.len]Level;
+
+/// For tests that must hold on each build of the kernel, as the depth of
+/// each public call must (`stack.expectWithin`): the levels whose builds
+/// the processor runs, lowest first. The target's own build serves every
+/// level the target has, so it comes once, as the target's level.
+pub fn testedLevels(buffer: *LevelBuffer) []const Level {
+    if (!builtin.is_test) @compileError("not testing");
+    buffer[0] = target_level;
+    if (target_level == .x86_64_v3_sha) return buffer[0..1];
+    const runnable = processorLevel();
+    var count: usize = 1;
+    for (@backingInt(target_level) + 1..@backingInt(runnable) + 1) |above| {
+        buffer[count] = @fromBackingInt(above);
+        count += 1;
+    }
+    return buffer[0..count];
+}
+
+/// For tests: makes the calls take the build of `wanted`, one of
+/// `testedLevels`, or for null the processor's own again.
+pub fn useLevel(wanted: ?Level) void {
+    if (!builtin.is_test) @compileError("not testing");
+    const chosen = wanted orelse processorLevel();
+    detected.store(@backingInt(chosen), .monotonic);
 }
 
 /// The highest level whose features the processor has, and whose vector

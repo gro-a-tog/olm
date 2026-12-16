@@ -17,12 +17,19 @@
 //! Every type has a fixed size and allocates nothing. Each one that holds
 //! a secret overwrites it in `deinit`. It refuses an ephemeral or a
 //! recipient key of small order, as vodozemac does; libolm accepts one.
+//!
+//! Each call that handles a secret overwrites the stack after it
+//! (`crypto/stack.zig`): it is inline, and does its work in a function of
+//! the same name ending in `Inner`, which the other calls here call.
+//! `Signing`'s calls are `ed25519.KeyPair`'s, which overwrite it
+//! themselves.
 
 const std = @import("std");
-const cipher = @import("cipher.zig");
-const ed25519 = @import("crypto/ed25519.zig");
-const x25519 = @import("crypto/x25519.zig");
-const pickling = @import("pickle.zig");
+const stack = @import("crypto/stack.zig");
+const cipher = @import("cipher.zig").With(.caller);
+const ed25519 = @import("crypto/ed25519.zig").With(.caller);
+const x25519 = @import("crypto/x25519.zig").With(.caller);
+const pickling = @import("pickle.zig").With(.caller);
 
 pub const public_length = x25519.public_length;
 pub const secret_length = x25519.secret_length;
@@ -71,17 +78,25 @@ pub const Encryption = struct {
 
     /// Encrypts `plaintext` into `ciphertext`, which holds
     /// `ciphertextLength(plaintext.len)` bytes, under a fresh ephemeral key.
-    pub fn encrypt(encryption: *const Encryption, io: std.Io, plaintext: []const u8, ciphertext: []u8) EncryptError!Message {
+    pub inline fn encrypt(encryption: *const Encryption, io: std.Io, plaintext: []const u8, ciphertext: []u8) EncryptError!Message {
+        return stack.callThenBurn(.curve, encryptInner, .{ encryption, io, plaintext, ciphertext });
+    }
+
+    fn encryptInner(encryption: *const Encryption, io: std.Io, plaintext: []const u8, ciphertext: []u8) EncryptError!Message {
         var seed: [seed_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &seed);
         io.random(&seed);
-        return encryption.encryptDeterministic(plaintext, seed, ciphertext);
+        return encryption.encryptDeterministicInner(plaintext, seed, ciphertext);
     }
 
     /// `encrypt` with the ephemeral secret key given, as libolm's
     /// `olm_pk_encrypt` takes it from its random bytes. Fails for a
     /// recipient key of small order.
-    pub fn encryptDeterministic(encryption: *const Encryption, plaintext: []const u8, seed: [seed_length]u8, ciphertext: []u8) EncryptError!Message {
+    pub inline fn encryptDeterministic(encryption: *const Encryption, plaintext: []const u8, seed: [seed_length]u8, ciphertext: []u8) EncryptError!Message {
+        return stack.callThenBurn(.curve, encryptDeterministicInner, .{ encryption, plaintext, seed, ciphertext });
+    }
+
+    fn encryptDeterministicInner(encryption: *const Encryption, plaintext: []const u8, seed: [seed_length]u8, ciphertext: []u8) EncryptError!Message {
         const length = ciphertextLength(plaintext.len);
         if (ciphertext.len < length) return error.NoSpaceLeft;
         var ephemeral = x25519.generateDeterministic(seed);
@@ -110,15 +125,23 @@ pub const Decryption = struct {
     /// The decryption whose secret key is `secret_key`, as libolm's
     /// `olm_pk_key_from_private` makes it from a key that
     /// `olm_pk_get_private_key` gave.
-    pub fn fromSecretKey(secret_key: [secret_length]u8) Decryption {
+    pub inline fn fromSecretKey(secret_key: [secret_length]u8) Decryption {
+        return stack.callThenBurn(.curve, fromSecretKeyInner, .{secret_key});
+    }
+
+    fn fromSecretKeyInner(secret_key: [secret_length]u8) Decryption {
         return .{ .key_pair = x25519.generateDeterministic(secret_key) };
     }
 
-    pub fn generate(io: std.Io) Decryption {
+    pub inline fn generate(io: std.Io) Decryption {
+        return stack.callThenBurn(.curve, generateInner, .{io});
+    }
+
+    fn generateInner(io: std.Io) Decryption {
         var secret_key: [secret_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &secret_key);
         io.random(&secret_key);
-        return fromSecretKey(secret_key);
+        return fromSecretKeyInner(secret_key);
     }
 
     /// Overwrites the secret key.
@@ -138,7 +161,11 @@ pub const Decryption = struct {
     /// plaintext. The MAC is compared in constant time and the padding is
     /// checked without a branch on its bytes. Fails for an ephemeral key of
     /// small order.
-    pub fn decrypt(decryption: *const Decryption, msg: Message, out: []u8) DecryptError![]u8 {
+    pub inline fn decrypt(decryption: *const Decryption, msg: Message, out: []u8) DecryptError![]u8 {
+        return stack.callThenBurn(.curve, decryptInner, .{ decryption, msg, out });
+    }
+
+    fn decryptInner(decryption: *const Decryption, msg: Message, out: []u8) DecryptError![]u8 {
         if (out.len < maxPlaintextLength(msg.ciphertext.len)) return error.NoSpaceLeft;
         var shared = try x25519.scalarmult(decryption.key_pair.secret_key, msg.ephemeral_key);
         defer std.crypto.secureZero(u8, &shared);
@@ -158,7 +185,11 @@ pub const Decryption = struct {
 
     pub const raw_pickle_length = 4 + public_length + secret_length;
 
-    pub fn writePickle(decryption: *const Decryption, w: *pickling.Writer) void {
+    pub inline fn writePickle(decryption: *const Decryption, w: *pickling.Writer) void {
+        return stack.callThenBurn(.shallow, writePickleInner, .{ decryption, w });
+    }
+
+    fn writePickleInner(decryption: *const Decryption, w: *pickling.Writer) void {
         w.writeU32(pickle_version);
         w.writeBytes(&decryption.key_pair.public_key);
         w.writeBytes(&decryption.key_pair.secret_key);
@@ -166,7 +197,11 @@ pub const Decryption = struct {
 
     /// Reads the key pair as libolm stores it, the public key beside the
     /// secret one, as libolm also reads it back.
-    pub fn readPickle(r: *pickling.Reader) pickling.Error!Decryption {
+    pub inline fn readPickle(r: *pickling.Reader) pickling.Error!Decryption {
+        return stack.callThenBurn(.shallow, readPickleInner, .{r});
+    }
+
+    fn readPickleInner(r: *pickling.Reader) pickling.Error!Decryption {
         var decryption: Decryption = .empty;
         errdefer decryption.deinit();
         if (try r.readU32() != pickle_version) return error.UnknownPickleVersion;
@@ -177,10 +212,14 @@ pub const Decryption = struct {
 
     pub const pickled_length = pickling.encodedLength(raw_pickle_length);
 
-    pub fn pickle(decryption: *const Decryption, key: []const u8, out: []u8) error{NoSpaceLeft}![]u8 {
+    pub inline fn pickle(decryption: *const Decryption, key: []const u8, out: []u8) error{NoSpaceLeft}![]u8 {
+        return stack.callThenBurn(.symmetric, pickleInner, .{ decryption, key, out });
+    }
+
+    fn pickleInner(decryption: *const Decryption, key: []const u8, out: []u8) error{NoSpaceLeft}![]u8 {
         if (out.len < pickled_length) return error.NoSpaceLeft;
         var w: pickling.Writer = .fixed(out[pickling.rawOffset(raw_pickle_length)..][0..raw_pickle_length]);
-        decryption.writePickle(&w);
+        decryption.writePickleInner(&w);
         return pickling.seal(key, out, raw_pickle_length);
     }
 
@@ -188,15 +227,19 @@ pub const Decryption = struct {
 
     /// Reads a decryption from a pickle encrypted under `key`, decrypting
     /// `pickled` in place.
-    pub fn unpickle(key: []const u8, pickled: []u8) UnpickleError!Decryption {
-        return unpickleMode(key, pickled, .strict);
+    pub inline fn unpickle(key: []const u8, pickled: []u8) UnpickleError!Decryption {
+        return stack.callThenBurn(.symmetric, unpickleModeInner, .{ key, pickled, .strict });
     }
 
-    pub fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Decryption {
+    pub inline fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Decryption {
+        return stack.callThenBurn(.symmetric, unpickleModeInner, .{ key, pickled, mode });
+    }
+
+    fn unpickleModeInner(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Decryption {
         const raw = try pickling.open(key, pickled, mode);
         defer std.crypto.secureZero(u8, raw);
         var r: pickling.Reader = .fixed(raw);
-        var decryption = try readPickle(&r);
+        var decryption = try readPickleInner(&r);
         errdefer decryption.deinit();
         try r.finish();
         return decryption;
@@ -218,7 +261,7 @@ pub const Signing = struct {
 
     /// The key of `seed`, as RFC 8032 and libolm's
     /// `olm_pk_signing_key_from_seed` expand it.
-    pub fn fromSeed(seed: [Signing.seed_length]u8) Signing {
+    pub inline fn fromSeed(seed: [Signing.seed_length]u8) Signing {
         return .{ .key_pair = .generateDeterministic(seed) };
     }
 
@@ -227,7 +270,7 @@ pub const Signing = struct {
     }
 
     /// Signs `msg` deterministically, as RFC 8032 and libolm do.
-    pub fn sign(signing: *const Signing, msg: []const u8) [signature_length]u8 {
+    pub inline fn sign(signing: *const Signing, msg: []const u8) [signature_length]u8 {
         return signing.key_pair.sign(msg);
     }
 
@@ -238,7 +281,7 @@ pub const Signing = struct {
 };
 
 const testing = std.testing;
-const base64 = @import("base64.zig");
+const base64 = @import("base64.zig").With(.caller);
 
 fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
     var bytes: [hex.len / 2]u8 = undefined;
@@ -249,6 +292,35 @@ fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
 /// The private keys of libolm's own PK tests.
 const alice_private = hexToBytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
 const bob_private = hexToBytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+
+test "each call that handles a secret stays within the stack it overwrites" {
+    const secret: [secret_length]u8 = @splat(3);
+    try stack.expectWithin(.curve, Decryption.fromSecretKeyInner, .{secret});
+    try stack.expectWithin(.curve, Decryption.generateInner, .{testing.io});
+    var decryption: Decryption = .fromSecretKey(secret);
+    defer decryption.deinit();
+
+    const encryption: Encryption = .init(decryption.key_pair.public_key);
+    const plaintext = "a plaintext of a few blocks, so that AES encrypts it in a group";
+    var ciphertext: [ciphertextLength(plaintext.len)]u8 = undefined;
+    const seed: [seed_length]u8 = @splat(4);
+    try stack.expectWithin(.curve, Encryption.encryptDeterministicInner, .{ &encryption, plaintext, seed, &ciphertext });
+    try stack.expectWithin(.curve, Encryption.encryptInner, .{ &encryption, testing.io, plaintext, &ciphertext });
+    const msg = try encryption.encryptDeterministic(plaintext, seed, &ciphertext);
+    var out: [maxPlaintextLength(ciphertext.len)]u8 = undefined;
+    try stack.expectWithin(.curve, Decryption.decryptInner, .{ &decryption, msg, &out });
+
+    var raw: [Decryption.raw_pickle_length]u8 = undefined;
+    var w: pickling.Writer = .fixed(&raw);
+    try stack.expectWithinRestoring(.shallow, Decryption.writePickleInner, .{ &decryption, &w }, &w);
+    decryption.writePickle(&w);
+    var r: pickling.Reader = .fixed(&raw);
+    try stack.expectWithinRestoring(.shallow, Decryption.readPickleInner, .{&r}, &r);
+    var pickled: [Decryption.pickled_length]u8 = undefined;
+    try stack.expectWithin(.symmetric, Decryption.pickleInner, .{ &decryption, "key", &pickled });
+    _ = try decryption.pickle("key", &pickled);
+    try stack.expectWithinRestoring(.symmetric, Decryption.unpickleModeInner, .{ "key", &pickled, .strict }, &pickled);
+}
 
 test "a message encrypts and decrypts as libolm's own test has it" {
     var decryption: Decryption = .fromSecretKey(alice_private);

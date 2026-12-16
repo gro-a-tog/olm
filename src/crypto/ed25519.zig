@@ -10,20 +10,64 @@
 //! the base point from a table of its multiples, and a verification that
 //! accepts what vodozemac's accepts, ed25519-dalek's `verify_strict`, in
 //! under half the instructions of std's `verifyStrict`.
+//!
+//! The calls that use the secret key are generic over who overwrites the
+//! stack after them (`stack.Clearing`): olm exports `With(.callee)`, and
+//! its own code calls `With(.caller)`, which leaves that to the public
+//! call that makes them. Both share one `KeyPair`, whose own calls
+//! overwrite the stack, as `With(.callee)`'s do. Verifying uses only
+//! public keys, and leaves the stack as it is.
 
 const std = @import("std");
 const Sha512 = std.crypto.hash.sha2.Sha512;
 const Ed25519 = std.crypto.sign.Ed25519;
 const Curve = Ed25519.Curve;
 const dispatch = @import("dispatch.zig");
+const stack = @import("stack.zig");
 
-pub const public_length = 32;
-pub const secret_length = 64;
-pub const signature_length = 64;
-pub const seed_length = 32;
+// zlinter-disable-next-line declaration_naming - a namespace naming itself, as std/mem.zig does with `const mem = @This();`
+const ed25519 = @This();
+
+/// Ed25519 with `clearing`. The calls are inline, so that with `.callee`
+/// no frame of theirs holds a key above the stack they clear. Each
+/// function of a key pair here is the call of `KeyPair` of its name.
+pub fn With(comptime clearing: stack.Clearing) type {
+    return struct {
+        pub const public_length = ed25519.public_length;
+        pub const secret_length = ed25519.secret_length;
+        pub const signature_length = ed25519.signature_length;
+        pub const seed_length = ed25519.seed_length;
+        pub const KeyPair = ed25519.KeyPair;
+        pub const VerifyError = ed25519.VerifyError;
+        pub const verify = ed25519.verify;
+        pub const VerifyingKey = ed25519.VerifyingKey;
+        pub const BatchVerifier = ed25519.BatchVerifier;
+
+        pub inline fn generateDeterministic(seed: [ed25519.seed_length]u8) ed25519.KeyPair {
+            return stack.call(clearing, .curve, generateDeterministicInner, .{seed});
+        }
+
+        pub inline fn fromSecretKey(secret_key: [ed25519.secret_length]u8) ed25519.KeyPair {
+            return stack.call(clearing, .curve, fromSecretKeyInner, .{secret_key});
+        }
+
+        pub inline fn generate(io: std.Io) ed25519.KeyPair {
+            return stack.call(clearing, .curve, generateInner, .{io});
+        }
+
+        pub inline fn sign(kp: *const ed25519.KeyPair, msg: []const u8) [ed25519.signature_length]u8 {
+            return stack.call(clearing, .curve, dispatch.ed25519Sign, .{ &kp.secret_key, kp.public_key, msg });
+        }
+    };
+}
+
+const public_length = 32;
+const secret_length = 64;
+const signature_length = 64;
+const seed_length = 32;
 
 /// A key pair with the secret in libolm's expanded form.
-pub const KeyPair = struct {
+const KeyPair = struct {
     public_key: [public_length]u8,
     /// The clamped scalar, then the prefix that seeds each nonce.
     secret_key: [secret_length]u8,
@@ -34,13 +78,8 @@ pub const KeyPair = struct {
 
     /// Expands `seed` as RFC 8032 does, as libolm's `ed25519_create_keypair`
     /// does with its 32 random bytes.
-    pub fn generateDeterministic(seed: [seed_length]u8) KeyPair {
-        var kp: KeyPair = undefined;
-        kp.seed = seed;
-        Sha512.hash(&seed, &kp.secret_key, .{});
-        Curve.scalar.clamp(kp.secret_key[0..32]);
-        kp.public_key = publicKey(kp.secret_key[0..32]);
-        return kp;
+    pub inline fn generateDeterministic(seed: [seed_length]u8) KeyPair {
+        return With(.callee).generateDeterministic(seed);
     }
 
     /// The key pair of an expanded secret with no seed, as vodozemac's
@@ -52,23 +91,18 @@ pub const KeyPair = struct {
     /// holds the bytes it read; the two differ only for a scalar that
     /// neither libolm nor vodozemac makes, and both read back as the same
     /// key.
-    pub fn fromSecretKey(secret_key: [secret_length]u8) KeyPair {
-        var kp: KeyPair = .{ .public_key = undefined, .secret_key = secret_key, .seed = null };
-        Curve.scalar.clamp(kp.secret_key[0..32]);
-        kp.public_key = publicKey(kp.secret_key[0..32]);
-        return kp;
+    pub inline fn fromSecretKey(secret_key: [secret_length]u8) KeyPair {
+        return With(.callee).fromSecretKey(secret_key);
     }
 
-    pub fn generate(io: std.Io) KeyPair {
-        var seed: [seed_length]u8 = undefined;
-        defer std.crypto.secureZero(u8, &seed);
-        io.random(&seed);
-        return generateDeterministic(seed);
+    /// `generateDeterministic` with random bytes from `io`.
+    pub inline fn generate(io: std.Io) KeyPair {
+        return With(.callee).generate(io);
     }
 
     /// Signs `msg` deterministically, as RFC 8032 and libolm do.
-    pub fn sign(kp: *const KeyPair, msg: []const u8) [signature_length]u8 {
-        return dispatch.ed25519Sign(&kp.secret_key, kp.public_key, msg);
+    pub inline fn sign(kp: *const KeyPair, msg: []const u8) [signature_length]u8 {
+        return With(.callee).sign(kp, msg);
     }
 
     /// Overwrites the secret.
@@ -77,18 +111,41 @@ pub const KeyPair = struct {
     }
 };
 
+fn generateDeterministicInner(seed: [seed_length]u8) KeyPair {
+    var kp: KeyPair = undefined;
+    kp.seed = seed;
+    Sha512.hash(&seed, &kp.secret_key, .{});
+    Curve.scalar.clamp(kp.secret_key[0..32]);
+    kp.public_key = publicKey(kp.secret_key[0..32]);
+    return kp;
+}
+
+fn fromSecretKeyInner(secret_key: [secret_length]u8) KeyPair {
+    var kp: KeyPair = .{ .public_key = undefined, .secret_key = secret_key, .seed = null };
+    Curve.scalar.clamp(kp.secret_key[0..32]);
+    kp.public_key = publicKey(kp.secret_key[0..32]);
+    return kp;
+}
+
+fn generateInner(io: std.Io) KeyPair {
+    var seed: [seed_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
+    io.random(&seed);
+    return generateDeterministicInner(seed);
+}
+
 /// The public key of a clamped scalar.
 fn publicKey(scalar: *const [32]u8) [public_length]u8 {
     return dispatch.ed25519PublicKey(scalar);
 }
 
-pub const VerifyError = error{SignatureVerificationFailed};
+const VerifyError = error{SignatureVerificationFailed};
 
 /// Checks `signature` over `msg` under `public_key`, rejecting
 /// non-canonical encodings, a key of small order and an R of small order,
 /// as ed25519-dalek's `verify_strict` does for vodozemac. std's
 /// `verifyStrict` refuses an R of small order only when its x is zero.
-pub fn verify(public_key: [public_length]u8, msg: []const u8, signature: [signature_length]u8) VerifyError!void {
+fn verify(public_key: [public_length]u8, msg: []const u8, signature: [signature_length]u8) VerifyError!void {
     return dispatch.ed25519Verify(public_key, msg, signature);
 }
 
@@ -96,7 +153,7 @@ pub fn verify(public_key: [public_length]u8, msg: []const u8, signature: [signat
 /// root to make: a party that checks many signatures under one key, as a
 /// Megolm session does, keeps it, as vodozemac's `Ed25519PublicKey` keeps
 /// ed25519-dalek's decoded point.
-pub const VerifyingKey = struct {
+const VerifyingKey = struct {
     decoded: [dispatch.decoded_key_length]u8,
 
     /// Fails for a key that `verify` refuses whatever the signature.
@@ -116,7 +173,7 @@ pub const VerifyingKey = struct {
 /// `VerifyingKey.verify` doubles 253 times, so a little under half as
 /// much. Making it costs about as much as checking two signatures, so a
 /// batch pays from `min_batch` signatures on. It holds nothing secret.
-pub const BatchVerifier = struct {
+const BatchVerifier = struct {
     key: [dispatch.batch_key_length]u8 align(dispatch.batch_key_alignment),
 
     /// The fewest signatures under one key for which a batch costs less
@@ -155,6 +212,15 @@ fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
 
 test {
     _ = dispatch;
+}
+
+test "each call with the secret key stays within the stack it overwrites" {
+    const seed: [seed_length]u8 = @splat(6);
+    try stack.expectWithin(.curve, generateDeterministicInner, .{seed});
+    try stack.expectWithin(.curve, generateInner, .{testing.io});
+    const kp: KeyPair = .generateDeterministic(seed);
+    try stack.expectWithin(.curve, fromSecretKeyInner, .{kp.secret_key});
+    try stack.expectWithin(.curve, dispatch.ed25519Sign, .{ &kp.secret_key, kp.public_key, "a message to sign" });
 }
 
 test "a signature with any one bit changed is refused" {

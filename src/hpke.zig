@@ -42,13 +42,19 @@
 //! buffers, and the messages are plain values that the caller fills from
 //! the channel and encodes. The application's info prefix is read only
 //! while a channel is opened.
+//!
+//! Each call that handles a secret overwrites the stack after it
+//! (`crypto/stack.zig`), std's AEAD and HKDF frames with olm's own: it is
+//! inline, and does its work in a function of the same name ending in
+//! `Inner`, which the other calls here call.
 
 const std = @import("std");
-const base64 = @import("base64.zig");
-const x25519 = @import("crypto/x25519.zig");
+const stack = @import("crypto/stack.zig");
+const base64 = @import("base64.zig").With(.caller);
+const x25519 = @import("crypto/x25519.zig").With(.caller);
 const hmac = @import("crypto/hmac.zig");
-const HmacSha256 = hmac.HmacSha256;
-const HkdfSha256 = hmac.HkdfSha256;
+const HmacSha256 = hmac.Hmac(.caller);
+const HkdfSha256 = hmac.Hkdf(.caller);
 const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 
 pub const public_length = x25519.public_length;
@@ -353,17 +359,25 @@ pub const KeyPair = struct {
     ///
     /// Except in tests, applications should generally call `generate()`
     /// instead.
-    pub fn generateDeterministic(seed: [seed_length]u8) KeyPair {
+    pub inline fn generateDeterministic(seed: [seed_length]u8) KeyPair {
+        return stack.callThenBurn(.curve, generateDeterministicInner, .{seed});
+    }
+
+    fn generateDeterministicInner(seed: [seed_length]u8) KeyPair {
         var pair = deriveKeyPair(&seed);
         defer std.crypto.secureZero(u8, &pair.secret_key);
         return .{ .public_key = pair.public_key, .secret_key = pair.secret_key };
     }
 
-    pub fn generate(io: std.Io) KeyPair {
+    pub inline fn generate(io: std.Io) KeyPair {
+        return stack.callThenBurn(.curve, generateInner, .{io});
+    }
+
+    fn generateInner(io: std.Io) KeyPair {
         var seed: [seed_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &seed);
         io.random(&seed);
-        return generateDeterministic(seed);
+        return generateDeterministicInner(seed);
     }
 
     /// The secret key, which the key pair then no longer holds. The caller
@@ -414,11 +428,15 @@ pub const Channel = struct {
     /// `InitialMessage`, which carries its `encapsulated_key`. Fails for a
     /// key of small order, which would make the shared secret known to
     /// anyone.
-    pub fn initSender(io: std.Io, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
+    pub inline fn initSender(io: std.Io, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
+        return stack.callThenBurn(.curve, initSenderInner, .{ io, their_public_key, options });
+    }
+
+    fn initSenderInner(io: std.Io, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
         var seed: [seed_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &seed);
         io.random(&seed);
-        return initSenderDeterministic(seed, their_public_key, options);
+        return initSenderDeterministicInner(seed, their_public_key, options);
     }
 
     /// `initSender` with the random bytes of the ephemeral key given, from
@@ -426,7 +444,11 @@ pub const Channel = struct {
     ///
     /// Except in tests, applications should generally call `initSender()`
     /// instead.
-    pub fn initSenderDeterministic(seed: [seed_length]u8, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
+    pub inline fn initSenderDeterministic(seed: [seed_length]u8, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
+        return stack.callThenBurn(.curve, initSenderDeterministicInner, .{ seed, their_public_key, options });
+    }
+
+    fn initSenderDeterministicInner(seed: [seed_length]u8, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
         var encapsulated = try encapsDeterministic(&seed, &their_public_key);
         defer std.crypto.secureZero(u8, &encapsulated.shared_secret);
         var schedule: KeySchedule = .derive(&encapsulated.shared_secret, options.info_prefix);
@@ -454,17 +476,30 @@ pub const Channel = struct {
     /// Open the `InitialMessage`'s ciphertext next, and discard the channel
     /// if that fails. Its first `seal` is the ciphertext of the
     /// `InitialResponse`, which carries its `response_nonce`.
-    pub fn initRecipient(io: std.Io, pair: *KeyPair, encapsulated_key: [public_length]u8, options: Options) InitRecipientError!Channel {
+    pub inline fn initRecipient(io: std.Io, pair: *KeyPair, encapsulated_key: [public_length]u8, options: Options) InitRecipientError!Channel {
+        return stack.callThenBurn(.curve, initRecipientInner, .{ io, pair, encapsulated_key, options });
+    }
+
+    fn initRecipientInner(io: std.Io, pair: *KeyPair, encapsulated_key: [public_length]u8, options: Options) InitRecipientError!Channel {
         var response_nonce: [response_nonce_length]u8 = undefined;
         io.random(&response_nonce);
-        return initRecipientDeterministic(response_nonce, pair, encapsulated_key, options);
+        return initRecipientDeterministicInner(response_nonce, pair, encapsulated_key, options);
     }
 
     /// `initRecipient` with the response nonce given.
     ///
     /// Except in tests, applications should generally call
     /// `initRecipient()` instead.
-    pub fn initRecipientDeterministic(
+    pub inline fn initRecipientDeterministic(
+        response_nonce: [response_nonce_length]u8,
+        pair: *KeyPair,
+        encapsulated_key: [public_length]u8,
+        options: Options,
+    ) InitRecipientError!Channel {
+        return stack.callThenBurn(.curve, initRecipientDeterministicInner, .{ response_nonce, pair, encapsulated_key, options });
+    }
+
+    fn initRecipientDeterministicInner(
         response_nonce: [response_nonce_length]u8,
         pair: *KeyPair,
         encapsulated_key: [public_length]u8,
@@ -492,7 +527,11 @@ pub const Channel = struct {
     /// S's end, which then opens what G sends. Open the response's
     /// ciphertext next, and discard the channel if that fails. Fails at the
     /// recipient, and at a sender that has accepted a response.
-    pub fn acceptResponse(channel: *Channel, response_nonce: [response_nonce_length]u8) error{AlreadyBidirectional}!void {
+    pub inline fn acceptResponse(channel: *Channel, response_nonce: [response_nonce_length]u8) error{AlreadyBidirectional}!void {
+        return stack.callThenBurn(.symmetric, acceptResponseInner, .{ channel, response_nonce });
+    }
+
+    fn acceptResponseInner(channel: *Channel, response_nonce: [response_nonce_length]u8) error{AlreadyBidirectional}!void {
         if (channel.receiving != null) return error.AlreadyBidirectional;
         channel.receiving = deriveResponseContext(&channel.response_secret, &channel.encapsulated_key, &response_nonce);
         channel.response_nonce = response_nonce;
@@ -514,7 +553,11 @@ pub const Channel = struct {
     /// Seals `plaintext` with `aad` for the other end into `ciphertext`,
     /// which holds `ciphertextLength(plaintext.len)` bytes, and returns the
     /// ciphertext.
-    pub fn seal(channel: *Channel, plaintext: []const u8, aad: []const u8, ciphertext: []u8) SealError![]u8 {
+    pub inline fn seal(channel: *Channel, plaintext: []const u8, aad: []const u8, ciphertext: []u8) SealError![]u8 {
+        return stack.callThenBurn(.symmetric, sealInner, .{ channel, plaintext, aad, ciphertext });
+    }
+
+    fn sealInner(channel: *Channel, plaintext: []const u8, aad: []const u8, ciphertext: []u8) SealError![]u8 {
         const length = ciphertextLength(plaintext.len);
         if (ciphertext.len < length) return error.NoSpaceLeft;
         try channel.sending.seal(ciphertext[0..length], plaintext, aad);
@@ -533,7 +576,11 @@ pub const Channel = struct {
     /// holds `plaintextLength(ciphertext.len)` bytes, and returns the
     /// plaintext. A ciphertext that fails to open, or one opened before,
     /// changes nothing.
-    pub fn open(channel: *Channel, ciphertext: []const u8, aad: []const u8, out: []u8) OpenError![]u8 {
+    pub inline fn open(channel: *Channel, ciphertext: []const u8, aad: []const u8, out: []u8) OpenError![]u8 {
+        return stack.callThenBurn(.symmetric, openInner, .{ channel, ciphertext, aad, out });
+    }
+
+    fn openInner(channel: *Channel, ciphertext: []const u8, aad: []const u8, out: []u8) OpenError![]u8 {
         const receiving = if (channel.receiving) |*context| context else return error.NotBidirectional;
         const length = plaintextLength(ciphertext.len);
         if (out.len < length) return error.NoSpaceLeft;
@@ -793,6 +840,33 @@ const vodozemac_messages = struct {
     const message = "ZmtSLdzMcyjC5eV6L8xBI6amsq7gDNbCjz1W5OjX4Z8W";
     const public_key = "9yA/CX8pJKF02Prd75ZyBQHg3fGTVVGDNl86q1z17Us";
 };
+
+test "each call that handles a secret stays within the stack it overwrites" {
+    const seed: [seed_length]u8 = @splat(0xa0);
+    try stack.expectWithin(.curve, KeyPair.generateDeterministicInner, .{seed});
+    try stack.expectWithin(.curve, KeyPair.generateInner, .{testing.io});
+    var bob: KeyPair = .generateDeterministic(@splat(0xb0));
+    defer bob.deinit();
+    const options: Options = .{};
+    try stack.expectWithin(.curve, Channel.initSenderDeterministicInner, .{ seed, bob.public_key, options });
+    try stack.expectWithin(.curve, Channel.initSenderInner, .{ testing.io, bob.public_key, options });
+    var sender: Channel = try .initSenderDeterministic(seed, bob.public_key, options);
+    defer sender.deinit();
+    const response_nonce: [response_nonce_length]u8 = @splat(7);
+    try stack.expectWithinRestoring(.curve, Channel.initRecipientDeterministicInner, .{ response_nonce, &bob, sender.encapsulated_key, options }, &bob);
+    try stack.expectWithinRestoring(.curve, Channel.initRecipientInner, .{ testing.io, &bob, sender.encapsulated_key, options }, &bob);
+    var recipient: Channel = try .initRecipientDeterministic(response_nonce, &bob, sender.encapsulated_key, options);
+    defer recipient.deinit();
+    try stack.expectWithinRestoring(.symmetric, Channel.acceptResponseInner, .{ &sender, response_nonce }, &sender);
+    try sender.acceptResponse(response_nonce);
+
+    const plaintext = "a plaintext of a few blocks, so that ChaCha20 encrypts it in a group";
+    var ciphertext: [ciphertextLength(plaintext.len)]u8 = undefined;
+    try stack.expectWithinRestoring(.symmetric, Channel.sealInner, .{ &sender, plaintext, "aad", &ciphertext }, &sender);
+    const sealed = try sender.seal(plaintext, "aad", &ciphertext);
+    var out: [plaintext.len]u8 = undefined;
+    try stack.expectWithinRestoring(.symmetric, Channel.openInner, .{ &recipient, sealed, "aad", &out }, &recipient);
+}
 
 test "messages decode and encode again as vodozemac's own tests have them" {
     var buffer: [128]u8 = undefined;

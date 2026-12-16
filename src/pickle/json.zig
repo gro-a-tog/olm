@@ -21,10 +21,10 @@
 //! stays; the constant-time check leaves this file out for that reason.
 
 const std = @import("std");
-const pickling = @import("../pickle.zig");
-const base64 = @import("../base64.zig");
+const pickling = @import("../pickle.zig").With(.caller);
+const base64 = @import("../base64.zig").With(.caller);
 const message = @import("../message.zig");
-const ed25519 = @import("../crypto/ed25519.zig");
+const ed25519 = @import("../crypto/ed25519.zig").With(.caller);
 
 const Stringify = std.json.Stringify;
 const Scanner = std.json.Scanner;
@@ -266,8 +266,8 @@ pub const SigningKey = union(enum) {
 
     pub fn keyPair(key: *const SigningKey) ed25519.KeyPair {
         return switch (key.*) {
-            .normal => |seed| .generateDeterministic(seed.bytes),
-            .expanded => |expanded| .fromSecretKey(expanded.bytes),
+            .normal => |seed| ed25519.generateDeterministic(seed.bytes),
+            .expanded => |expanded| ed25519.fromSecretKey(expanded.bytes),
         };
     }
 

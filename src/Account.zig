@@ -9,12 +9,17 @@
 //!
 //! The account has a fixed size and allocates nothing, so the C API can
 //! place one in memory its caller provides, as libolm's does.
+//!
+//! Each call that handles the account's secrets overwrites the stack after
+//! it (`crypto/stack.zig`): it is inline, and does its work in a function
+//! of the same name ending in `Inner`, which the other calls here call.
 
 const std = @import("std");
-const x25519 = @import("crypto/x25519.zig");
-const ed25519 = @import("crypto/ed25519.zig");
-const base64 = @import("base64.zig");
-const pickling = @import("pickle.zig");
+const stack = @import("crypto/stack.zig");
+const x25519 = @import("crypto/x25519.zig").With(.caller);
+const ed25519 = @import("crypto/ed25519.zig").With(.caller);
+const base64 = @import("base64.zig").With(.caller);
+const pickling = @import("pickle.zig").With(.caller);
 const json = @import("pickle/json.zig");
 const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 
@@ -73,19 +78,27 @@ pub const empty: Account = std.mem.zeroes(Account);
 
 /// Makes an account from `seed_length` random bytes, as libolm's
 /// `olm_create_account` does.
-pub fn generateDeterministic(seed: [seed_length]u8) Account {
+pub inline fn generateDeterministic(seed: [seed_length]u8) Account {
+    return stack.callThenBurn(.large, generateDeterministicInner, .{seed});
+}
+
+fn generateDeterministicInner(seed: [seed_length]u8) Account {
     var account: Account = .empty;
-    account.ed25519_key = .generateDeterministic(seed[0..ed25519.seed_length].*);
+    account.ed25519_key = ed25519.generateDeterministic(seed[0..ed25519.seed_length].*);
     account.curve25519_key = x25519.generateDeterministic(seed[ed25519.seed_length..].*);
     return account;
 }
 
 /// Makes an account with random keys from `io`.
-pub fn generate(io: std.Io) Account {
+pub inline fn generate(io: std.Io) Account {
+    return stack.callThenBurn(.large, generateInner, .{io});
+}
+
+fn generateInner(io: std.Io) Account {
     var seed: [seed_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &seed);
     io.random(&seed);
-    return generateDeterministic(seed);
+    return generateDeterministicInner(seed);
 }
 
 /// Overwrites every secret the account holds.
@@ -97,8 +110,9 @@ pub fn identityKeys(account: *const Account) IdentityKeys {
     return .{ .curve25519 = account.curve25519_key.public_key, .ed25519 = account.ed25519_key.public_key };
 }
 
-/// Signs `message` with the account's Ed25519 key.
-pub fn sign(account: *const Account, message: []const u8) [ed25519.signature_length]u8 {
+/// Signs `message` with the account's Ed25519 key. `KeyPair.sign`
+/// overwrites the stack after it.
+pub inline fn sign(account: *const Account, message: []const u8) [ed25519.signature_length]u8 {
     return account.ed25519_key.sign(message);
 }
 
@@ -121,7 +135,11 @@ pub fn identityKeysJson(account: *const Account, out: []u8) error{NoSpaceLeft}![
 /// bytes, the newest first, as libolm's `olm_account_generate_one_time_keys`
 /// does. When the account then holds more than `max_one_time_keys`, the
 /// oldest go.
-pub fn generateOneTimeKeysDeterministic(account: *Account, seeds: []const [key_seed_length]u8) void {
+pub inline fn generateOneTimeKeysDeterministic(account: *Account, seeds: []const [key_seed_length]u8) void {
+    stack.callThenBurn(.curve, generateOneTimeKeysDeterministicInner, .{ account, seeds });
+}
+
+fn generateOneTimeKeysDeterministicInner(account: *Account, seeds: []const [key_seed_length]u8) void {
     for (seeds) |seed| {
         account.next_one_time_key_id +%= 1;
         account.insertOneTimeKey(.{
@@ -133,12 +151,16 @@ pub fn generateOneTimeKeysDeterministic(account: *Account, seeds: []const [key_s
 }
 
 /// Makes `count` one-time keys with random bytes from `io`.
-pub fn generateOneTimeKeys(account: *Account, io: std.Io, count: usize) void {
+pub inline fn generateOneTimeKeys(account: *Account, io: std.Io, count: usize) void {
+    stack.callThenBurn(.curve, generateOneTimeKeysInner, .{ account, io, count });
+}
+
+fn generateOneTimeKeysInner(account: *Account, io: std.Io, count: usize) void {
     for (0..count) |_| {
         var seed: [key_seed_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &seed);
         io.random(&seed);
-        account.generateOneTimeKeysDeterministic(&.{seed});
+        account.generateOneTimeKeysDeterministicInner(&.{seed});
     }
 }
 
@@ -205,7 +227,11 @@ pub fn markKeysAsPublished(account: *Account) usize {
 
 /// Makes a new fallback key from `key_seed_length` random bytes. The
 /// current one becomes the previous one, which a session may still use.
-pub fn generateFallbackKeyDeterministic(account: *Account, seed: [key_seed_length]u8) void {
+pub inline fn generateFallbackKeyDeterministic(account: *Account, seed: [key_seed_length]u8) void {
+    stack.callThenBurn(.curve, generateFallbackKeyDeterministicInner, .{ account, seed });
+}
+
+fn generateFallbackKeyDeterministicInner(account: *Account, seed: [key_seed_length]u8) void {
     if (account.fallback_key_count < 2) account.fallback_key_count += 1;
     account.previous_fallback_key = account.fallback_key;
     account.next_one_time_key_id +%= 1;
@@ -216,11 +242,16 @@ pub fn generateFallbackKeyDeterministic(account: *Account, seed: [key_seed_lengt
     };
 }
 
-pub fn generateFallbackKey(account: *Account, io: std.Io) void {
+/// `generateFallbackKeyDeterministic` with random bytes from `io`.
+pub inline fn generateFallbackKey(account: *Account, io: std.Io) void {
+    stack.callThenBurn(.curve, generateFallbackKeyInner, .{ account, io });
+}
+
+fn generateFallbackKeyInner(account: *Account, io: std.Io) void {
     var seed: [key_seed_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &seed);
     io.random(&seed);
-    account.generateFallbackKeyDeterministic(seed);
+    account.generateFallbackKeyDeterministicInner(seed);
 }
 
 /// The current fallback key, if the account has made one.
@@ -273,7 +304,11 @@ pub fn findOneTimeKey(account: *const Account, public_key: [x25519.public_length
 /// Removes the one-time key whose public half is `public_key`, once a
 /// session has used it, and returns its ID. A fallback key stays, but its
 /// ID is returned. Returns null when no key matches.
-pub fn removeOneTimeKey(account: *Account, public_key: [x25519.public_length]u8) ?u32 {
+pub inline fn removeOneTimeKey(account: *Account, public_key: [x25519.public_length]u8) ?u32 {
+    return stack.callThenBurn(.shallow, removeOneTimeKeyInner, .{ account, public_key });
+}
+
+fn removeOneTimeKeyInner(account: *Account, public_key: [x25519.public_length]u8) ?u32 {
     const keys = account.one_time_keys[0..account.one_time_key_count];
     for (keys, 0..) |*key, i| {
         if (std.mem.eql(u8, &key.key_pair.public_key, &public_key)) {
@@ -307,7 +342,12 @@ pub fn rawPickleLength(account: *const Account) usize {
         1 + @as(usize, account.fallback_key_count) * oneTimeKeyPickleLength() + 4;
 }
 
-pub fn writePickle(account: *const Account, w: *pickling.Writer) void {
+/// Writes the account's fields into a pickle in libolm's format.
+pub inline fn writePickle(account: *const Account, w: *pickling.Writer) void {
+    stack.callThenBurn(.shallow, writePickleInner, .{ account, w });
+}
+
+fn writePickleInner(account: *const Account, w: *pickling.Writer) void {
     w.writeU32(pickle_version);
     w.writeBytes(&account.ed25519_key.public_key);
     w.writeBytes(&account.ed25519_key.secret_key);
@@ -336,7 +376,11 @@ pub const ReadPickleError = pickling.Error || error{
 
 /// Reads a raw pickle of versions 2 to 4, as libolm reads them. Stops
 /// where the account ends; the caller checks for bytes left over.
-pub fn readPickle(r: *pickling.Reader) ReadPickleError!Account {
+pub inline fn readPickle(r: *pickling.Reader) ReadPickleError!Account {
+    return stack.callThenBurn(.large, readPickleInner, .{r});
+}
+
+fn readPickleInner(r: *pickling.Reader) ReadPickleError!Account {
     var account: Account = .empty;
     errdefer account.deinit();
     const version = try r.readU32();
@@ -400,11 +444,15 @@ pub fn pickledLength(account: *const Account) usize {
 }
 
 /// Writes the account's pickle, encrypted under `key`, into `out`.
-pub fn pickle(account: *const Account, key: []const u8, out: []u8) error{NoSpaceLeft}![]u8 {
+pub inline fn pickle(account: *const Account, key: []const u8, out: []u8) error{NoSpaceLeft}![]u8 {
+    return stack.callThenBurn(.symmetric, pickleInner, .{ account, key, out });
+}
+
+fn pickleInner(account: *const Account, key: []const u8, out: []u8) error{NoSpaceLeft}![]u8 {
     const raw_length = account.rawPickleLength();
     if (out.len < pickling.encodedLength(raw_length)) return error.NoSpaceLeft;
     var w: pickling.Writer = .fixed(out[pickling.rawOffset(raw_length)..][0..raw_length]);
-    account.writePickle(&w);
+    account.writePickleInner(&w);
     return pickling.seal(key, out, raw_length);
 }
 
@@ -412,16 +460,20 @@ pub const UnpickleError = ReadPickleError || pickling.DecryptError;
 
 /// Reads an account from a pickle encrypted under `key`. Decrypts
 /// `pickled` in place, so its bytes are lost.
-pub fn unpickle(key: []const u8, pickled: []u8) UnpickleError!Account {
-    return unpickleMode(key, pickled, .strict);
+pub inline fn unpickle(key: []const u8, pickled: []u8) UnpickleError!Account {
+    return stack.callThenBurn(.large, unpickleModeInner, .{ key, pickled, .strict });
 }
 
 /// `unpickle`, decoding base64 as `mode` says.
-pub fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Account {
+pub inline fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Account {
+    return stack.callThenBurn(.large, unpickleModeInner, .{ key, pickled, mode });
+}
+
+fn unpickleModeInner(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Account {
     const raw = try pickling.open(key, pickled, mode);
     defer std.crypto.secureZero(u8, raw);
     var r: pickling.Reader = .fixed(raw);
-    var account = try readPickle(&r);
+    var account = try readPickleInner(&r);
     errdefer account.deinit();
     try r.finish();
     return account;
@@ -533,7 +585,11 @@ fn jsonPickle(account: *const Account) JsonPickle {
 
 /// The length of the account's pickle in vodozemac's format, which depends
 /// on its secrets.
-pub fn pickledJsonLength(account: *const Account) usize {
+pub inline fn pickledJsonLength(account: *const Account) usize {
+    return stack.callThenBurn(.large, pickledJsonLengthInner, .{account});
+}
+
+fn pickledJsonLengthInner(account: *const Account) usize {
     var pickled = account.jsonPickle();
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
     return json.pickledLength(pickled);
@@ -541,7 +597,11 @@ pub fn pickledJsonLength(account: *const Account) usize {
 
 /// Writes the account's pickle in vodozemac's format, sealed under `key`,
 /// into `out`.
-pub fn pickleJson(account: *const Account, key: *const [json.key_length]u8, out: []u8) error{NoSpaceLeft}![]u8 {
+pub inline fn pickleJson(account: *const Account, key: *const [json.key_length]u8, out: []u8) error{NoSpaceLeft}![]u8 {
+    return stack.callThenBurn(.large, pickleJsonInner, .{ account, key, out });
+}
+
+fn pickleJsonInner(account: *const Account, key: *const [json.key_length]u8, out: []u8) error{NoSpaceLeft}![]u8 {
     var pickled = account.jsonPickle();
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
     return json.pickle(pickled, key, out);
@@ -558,7 +618,11 @@ pub const UnpickleJsonError = json.UnpickleError || error{
 /// one-time keys and this account `max_one_time_keys`, so of more it keeps
 /// the newest. A fallback key with no current one beside it cannot be
 /// held, and fails as `CorruptedPickle`.
-pub fn unpickleJson(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!Account {
+pub inline fn unpickleJson(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!Account {
+    return stack.callThenBurn(.deep, unpickleJsonInner, .{ key, pickled });
+}
+
+fn unpickleJsonInner(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!Account {
     var p = try json.unpickle(JsonPickle, key, pickled);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&p));
     return fromJsonPickle(&p);
@@ -652,14 +716,27 @@ pub const DehydrateError = error{
 /// of its one-time keys in the order of their IDs, and its current
 /// fallback key, sealed with ChaCha20-Poly1305 under `key` and a random
 /// nonce from `io`. The device holds no sessions.
-pub fn dehydrate(account: *const Account, io: std.Io, key: *const [dehydration_key_length]u8, out: []u8) DehydrateError!Dehydrated {
+pub inline fn dehydrate(account: *const Account, io: std.Io, key: *const [dehydration_key_length]u8, out: []u8) DehydrateError!Dehydrated {
+    return stack.callThenBurn(.symmetric, dehydrateInner, .{ account, io, key, out });
+}
+
+fn dehydrateInner(account: *const Account, io: std.Io, key: *const [dehydration_key_length]u8, out: []u8) DehydrateError!Dehydrated {
     var nonce: [dehydration_nonce_length]u8 = undefined;
     io.random(&nonce);
-    return account.dehydrateDeterministic(key, nonce, out);
+    return account.dehydrateDeterministicInner(key, nonce, out);
 }
 
 /// `dehydrate` under the nonce given.
-pub fn dehydrateDeterministic(
+pub inline fn dehydrateDeterministic(
+    account: *const Account,
+    key: *const [dehydration_key_length]u8,
+    nonce: [dehydration_nonce_length]u8,
+    out: []u8,
+) DehydrateError!Dehydrated {
+    return stack.callThenBurn(.symmetric, dehydrateDeterministicInner, .{ account, key, nonce, out });
+}
+
+fn dehydrateDeterministicInner(
     account: *const Account,
     key: *const [dehydration_key_length]u8,
     nonce: [dehydration_nonce_length]u8,
@@ -715,7 +792,11 @@ pub const RehydrateError = pickling.Error || error{
 /// key takes the ID 0, published too. Of more than `max_one_time_keys`
 /// keys, the account keeps the last. As in vodozemac, bytes after the
 /// pickle are ignored.
-pub fn rehydrate(key: *const [dehydration_key_length]u8, ciphertext: []u8, nonce: []const u8) RehydrateError!Account {
+pub inline fn rehydrate(key: *const [dehydration_key_length]u8, ciphertext: []u8, nonce: []const u8) RehydrateError!Account {
+    return stack.callThenBurn(.large, rehydrateInner, .{ key, ciphertext, nonce });
+}
+
+fn rehydrateInner(key: *const [dehydration_key_length]u8, ciphertext: []u8, nonce: []const u8) RehydrateError!Account {
     const unpadded_nonce = base64.trimPadding(nonce) catch return error.InvalidNonce;
     var nonce_bytes: [dehydration_nonce_length]u8 = undefined;
     if ((base64.decodedLength(unpadded_nonce.len) catch return error.InvalidNonce) != nonce_bytes.len)
@@ -735,7 +816,7 @@ pub fn rehydrate(key: *const [dehydration_key_length]u8, ciphertext: []u8, nonce
     var account: Account = .empty;
     errdefer account.deinit();
     account.curve25519_key = x25519.generateDeterministic(try r.readArray(x25519.secret_length));
-    account.ed25519_key = .generateDeterministic(try r.readArray(ed25519.seed_length));
+    account.ed25519_key = ed25519.generateDeterministic(try r.readArray(ed25519.seed_length));
     const count = try r.readU32();
     // matrix-pickle refuses a list longer than this.
     if (count > std.math.maxInt(u16)) return error.CorruptedPickle;
@@ -808,6 +889,56 @@ const SingleIterator = struct {
 
 const testing = std.testing;
 const vodozemac = @import("pickle/vectors.zig");
+
+test "each call that handles the account's secrets stays within the stack it overwrites" {
+    const seed: [seed_length]u8 = @splat(8);
+    try stack.expectWithin(.large, generateDeterministicInner, .{seed});
+    try stack.expectWithin(.large, generateInner, .{testing.io});
+
+    // A full account, whose calls copy the most.
+    var account: Account = .generateDeterministic(seed);
+    defer account.deinit();
+    var seeds: [max_one_time_keys][key_seed_length]u8 = undefined;
+    for (&seeds, 0..) |*key_seed, i| key_seed.* = @splat(@intCast(i));
+    try stack.expectWithinRestoring(.curve, generateOneTimeKeysDeterministicInner, .{ &account, &seeds }, &account);
+    try stack.expectWithinRestoring(.curve, generateOneTimeKeysInner, .{ &account, testing.io, 3 }, &account);
+    account.generateOneTimeKeysDeterministic(&seeds);
+    account.generateFallbackKeyDeterministic(@splat(0xf0));
+    const fallback_seed: [key_seed_length]u8 = @splat(0xf1);
+    try stack.expectWithinRestoring(.curve, generateFallbackKeyDeterministicInner, .{ &account, fallback_seed }, &account);
+    try stack.expectWithinRestoring(.curve, generateFallbackKeyInner, .{ &account, testing.io }, &account);
+    account.generateFallbackKeyDeterministic(fallback_seed);
+    // The newest key, the first, so that every other key moves.
+    try stack.expectWithinRestoring(.shallow, removeOneTimeKeyInner, .{ &account, account.one_time_keys[0].key_pair.public_key }, &account);
+
+    var raw: [8192]u8 = undefined;
+    const raw_length = account.rawPickleLength();
+    var w: pickling.Writer = .fixed(raw[0..raw_length]);
+    try stack.expectWithinRestoring(.shallow, writePickleInner, .{ &account, &w }, &w);
+    account.writePickle(&w);
+    var r: pickling.Reader = .fixed(raw[0..raw_length]);
+    try stack.expectWithinRestoring(.large, readPickleInner, .{&r}, &r);
+
+    var pickled: [16384]u8 = undefined;
+    try stack.expectWithin(.symmetric, pickleInner, .{ &account, "key", &pickled });
+    const sealed = try account.pickle("key", &pickled);
+    try stack.expectWithinRestoring(.large, unpickleModeInner, .{ "key", sealed, .strict }, &pickled);
+
+    const json_key: [json.key_length]u8 = @splat(5);
+    var pickled_json: [64 * 1024]u8 = undefined;
+    try stack.expectWithin(.large, pickledJsonLengthInner, .{&account});
+    try stack.expectWithin(.large, pickleJsonInner, .{ &account, &json_key, &pickled_json });
+    const sealed_json = try account.pickleJson(&json_key, &pickled_json);
+    try stack.expectWithinRestoring(.deep, unpickleJsonInner, .{ &json_key, sealed_json }, &pickled_json);
+
+    const dehydration_key: [dehydration_key_length]u8 = @splat(9);
+    const nonce: [dehydration_nonce_length]u8 = @splat(1);
+    var dehydrated: [16384]u8 = undefined;
+    try stack.expectWithin(.symmetric, dehydrateInner, .{ &account, testing.io, &dehydration_key, &dehydrated });
+    try stack.expectWithin(.symmetric, dehydrateDeterministicInner, .{ &account, &dehydration_key, nonce, &dehydrated });
+    const device = try account.dehydrateDeterministic(&dehydration_key, nonce, &dehydrated);
+    try stack.expectWithinRestoring(.large, rehydrateInner, .{ &dehydration_key, device.ciphertext, &device.nonce }, &dehydrated);
+}
 
 test "an account keeps the newest hundred one-time keys, the newest first" {
     var account = generateDeterministic(@splat(7));

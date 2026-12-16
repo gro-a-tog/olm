@@ -25,18 +25,23 @@
 //! the chains and the skipped keys differs from its own.
 //!
 //! A session has a fixed size and allocates nothing.
+//!
+//! Each call that handles the session's secrets overwrites the stack after
+//! it (`crypto/stack.zig`): it is inline, and does its work in a function
+//! of the same name ending in `Inner`, which the other calls here call.
 
 const std = @import("std");
-const x25519 = @import("crypto/x25519.zig");
+const stack = @import("crypto/stack.zig");
+const x25519 = @import("crypto/x25519.zig").With(.caller);
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Account = @import("Account.zig");
-const cipher = @import("cipher.zig");
+const cipher = @import("cipher.zig").With(.caller);
 const message = @import("message.zig");
-const pickling = @import("pickle.zig");
+const pickling = @import("pickle.zig").With(.caller);
 const json = @import("pickle/json.zig");
-const base64 = @import("base64.zig");
-const HmacSha256 = @import("crypto/hmac.zig").HmacSha256;
-const HkdfSha256 = @import("crypto/hmac.zig").HkdfSha256;
+const base64 = @import("base64.zig").With(.caller);
+const HmacSha256 = @import("crypto/hmac.zig").Hmac(.caller);
+const HkdfSha256 = @import("crypto/hmac.zig").Hkdf(.caller);
 
 const Session = @This();
 
@@ -184,17 +189,27 @@ pub const CreateError = error{
 /// Starts a session with the owner of `their_identity_key`, using one of
 /// their one-time keys, from `outbound_seed_length` random bytes, as
 /// libolm's `olm_create_outbound_session` does: of version `v1`.
-pub fn createOutboundDeterministic(
+pub inline fn createOutboundDeterministic(
     account: *const Account,
     their_identity_key: [32]u8,
     their_one_time_key: [32]u8,
     seed: [outbound_seed_length]u8,
 ) CreateError!Session {
-    return createOutboundDeterministicWithVersion(account, their_identity_key, their_one_time_key, seed, .v1);
+    return stack.callThenBurn(.curve, createOutboundDeterministicWithVersionInner, .{ account, their_identity_key, their_one_time_key, seed, .v1 });
 }
 
 /// `createOutboundDeterministic` for a session of `version`.
-pub fn createOutboundDeterministicWithVersion(
+pub inline fn createOutboundDeterministicWithVersion(
+    account: *const Account,
+    their_identity_key: [32]u8,
+    their_one_time_key: [32]u8,
+    seed: [outbound_seed_length]u8,
+    version: message.Version,
+) CreateError!Session {
+    return stack.callThenBurn(.curve, createOutboundDeterministicWithVersionInner, .{ account, their_identity_key, their_one_time_key, seed, version });
+}
+
+fn createOutboundDeterministicWithVersionInner(
     account: *const Account,
     their_identity_key: [32]u8,
     their_one_time_key: [32]u8,
@@ -227,7 +242,16 @@ pub fn createOutboundDeterministicWithVersion(
 }
 
 /// `createOutboundDeterministic` with random bytes from `io`.
-pub fn createOutbound(
+pub inline fn createOutbound(
+    io: std.Io,
+    account: *const Account,
+    their_identity_key: [32]u8,
+    their_one_time_key: [32]u8,
+) CreateError!Session {
+    return stack.callThenBurn(.curve, createOutboundInner, .{ io, account, their_identity_key, their_one_time_key });
+}
+
+fn createOutboundInner(
     io: std.Io,
     account: *const Account,
     their_identity_key: [32]u8,
@@ -236,11 +260,21 @@ pub fn createOutbound(
     var seed: [outbound_seed_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &seed);
     io.random(&seed);
-    return createOutboundDeterministic(account, their_identity_key, their_one_time_key, seed);
+    return createOutboundDeterministicWithVersionInner(account, their_identity_key, their_one_time_key, seed, .v1);
 }
 
 /// `createOutboundDeterministicWithVersion` with random bytes from `io`.
-pub fn createOutboundWithVersion(
+pub inline fn createOutboundWithVersion(
+    io: std.Io,
+    account: *const Account,
+    their_identity_key: [32]u8,
+    their_one_time_key: [32]u8,
+    version: message.Version,
+) CreateError!Session {
+    return stack.callThenBurn(.curve, createOutboundWithVersionInner, .{ io, account, their_identity_key, their_one_time_key, version });
+}
+
+fn createOutboundWithVersionInner(
     io: std.Io,
     account: *const Account,
     their_identity_key: [32]u8,
@@ -250,7 +284,7 @@ pub fn createOutboundWithVersion(
     var seed: [outbound_seed_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &seed);
     io.random(&seed);
-    return createOutboundDeterministicWithVersion(account, their_identity_key, their_one_time_key, seed, version);
+    return createOutboundDeterministicWithVersionInner(account, their_identity_key, their_one_time_key, seed, version);
 }
 
 pub const CreateInboundError = CreateError || error{
@@ -267,12 +301,12 @@ pub const CreateInboundError = CreateError || error{
 /// message must come from it. The one-time key the message used stays in the
 /// account until `Account.removeOneTimeKey`, as in libolm; decrypt the
 /// message with the new session first.
-pub fn createInbound(
+pub inline fn createInbound(
     account: *const Account,
     their_identity_key: ?[32]u8,
     pre_key_message: []const u8,
 ) CreateInboundError!Session {
-    return createInboundWithVersion(account, their_identity_key, pre_key_message, .v1);
+    return stack.callThenBurn(.curve, createInboundWithVersionInner, .{ account, their_identity_key, pre_key_message, .v1 });
 }
 
 /// `createInbound` for a session of `version`. A pre-key message of the
@@ -283,7 +317,16 @@ pub fn createInbound(
 /// decrypt the message, and `decrypt` returns `error.BadMessageVersion`.
 /// Either way, a caller that removes the one-time key only once the message
 /// decrypts keeps the key.
-pub fn createInboundWithVersion(
+pub inline fn createInboundWithVersion(
+    account: *const Account,
+    their_identity_key: ?[32]u8,
+    pre_key_message: []const u8,
+    version: message.Version,
+) CreateInboundError!Session {
+    return stack.callThenBurn(.curve, createInboundWithVersionInner, .{ account, their_identity_key, pre_key_message, version });
+}
+
+fn createInboundWithVersionInner(
     account: *const Account,
     their_identity_key: ?[32]u8,
     pre_key_message: []const u8,
@@ -395,7 +438,16 @@ pub const EncryptError = CreateError || error{NoSpaceLeft};
 /// Encrypts `plaintext` into `out`, which holds `encryptedLength` bytes.
 /// `seed` makes the new ratchet key when `encryptRandomLength` is not
 /// zero, and is ignored otherwise.
-pub fn encryptDeterministic(
+pub inline fn encryptDeterministic(
+    session: *Session,
+    plaintext: []const u8,
+    seed: [ratchet_seed_length]u8,
+    out: []u8,
+) EncryptError!Encrypted {
+    return stack.callThenBurn(.curve, encryptDeterministicInner, .{ session, plaintext, seed, out });
+}
+
+fn encryptDeterministicInner(
     session: *Session,
     plaintext: []const u8,
     seed: [ratchet_seed_length]u8,
@@ -434,11 +486,15 @@ pub fn encryptDeterministic(
 }
 
 /// `encryptDeterministic` with random bytes from `io` when they are needed.
-pub fn encrypt(session: *Session, io: std.Io, plaintext: []const u8, out: []u8) EncryptError!Encrypted {
+pub inline fn encrypt(session: *Session, io: std.Io, plaintext: []const u8, out: []u8) EncryptError!Encrypted {
+    return stack.callThenBurn(.curve, encryptInner, .{ session, io, plaintext, out });
+}
+
+fn encryptInner(session: *Session, io: std.Io, plaintext: []const u8, out: []u8) EncryptError!Encrypted {
     var seed: [ratchet_seed_length]u8 = @splat(0);
     defer std.crypto.secureZero(u8, &seed);
     if (!session.has_sender_chain) io.random(&seed);
-    return session.encryptDeterministic(plaintext, seed, out);
+    return session.encryptDeterministicInner(plaintext, seed, out);
 }
 
 /// Derives a new root key and chain key from the root key and a Diffie-
@@ -487,7 +543,11 @@ fn messageBody(message_type: MessageType, bytes: []const u8) DecryptError![]cons
 /// Decrypts `bytes`, a message of `message_type` before base64, into
 /// `out`, which holds `maxPlaintextLength` bytes, and returns the
 /// plaintext. Leaves the session as it was on an error.
-pub fn decrypt(session: *Session, message_type: MessageType, bytes: []const u8, out: []u8) DecryptError![]u8 {
+pub inline fn decrypt(session: *Session, message_type: MessageType, bytes: []const u8, out: []u8) DecryptError![]u8 {
+    return stack.callThenBurn(.curve, decryptInner, .{ session, message_type, bytes, out });
+}
+
+fn decryptInner(session: *Session, message_type: MessageType, bytes: []const u8, out: []u8) DecryptError![]u8 {
     const body = try messageBody(message_type, bytes);
     // A message of the other version fails as a bad version, as libolm
     // fails a message of a version it does not know.
@@ -637,7 +697,11 @@ pub fn rawPickleLength(session: *const Session) usize {
 
 /// Writes the raw pickle. The skipped keys go in libolm's list, the newest
 /// first, each with its chain's ratchet key.
-pub fn writePickle(session: *const Session, w: *pickling.Writer) void {
+pub inline fn writePickle(session: *const Session, w: *pickling.Writer) void {
+    return stack.callThenBurn(.shallow, writePickleInner, .{ session, w });
+}
+
+fn writePickleInner(session: *const Session, w: *pickling.Writer) void {
     w.writeU32(pickle_version);
     w.writeBool(session.has_received_message);
     w.writeBytes(&session.alice_identity_key);
@@ -671,7 +735,11 @@ pub fn writePickle(session: *const Session, w: *pickling.Writer) void {
 
 /// Reads a raw pickle of libolm's version 1, or of the version that also
 /// stored a chain index.
-pub fn readPickle(r: *pickling.Reader) pickling.Error!Session {
+pub inline fn readPickle(r: *pickling.Reader) pickling.Error!Session {
+    return stack.callThenBurn(.large, readPickleInner, .{r});
+}
+
+fn readPickleInner(r: *pickling.Reader) pickling.Error!Session {
     var session: Session = .empty;
     errdefer session.deinit();
     const version = try r.readU32();
@@ -743,12 +811,16 @@ pub const PickleError = error{
 };
 
 /// Writes the session's pickle, encrypted under `key`, into `out`.
-pub fn pickle(session: *const Session, key: []const u8, out: []u8) PickleError![]u8 {
+pub inline fn pickle(session: *const Session, key: []const u8, out: []u8) PickleError![]u8 {
+    return stack.callThenBurn(.symmetric, pickleInner, .{ session, key, out });
+}
+
+fn pickleInner(session: *const Session, key: []const u8, out: []u8) PickleError![]u8 {
     if (session.version != .v1) return error.UnsupportedVersion;
     const raw_length = session.rawPickleLength();
     if (out.len < pickling.encodedLength(raw_length)) return error.NoSpaceLeft;
     var w: pickling.Writer = .fixed(out[pickling.rawOffset(raw_length)..][0..raw_length]);
-    session.writePickle(&w);
+    session.writePickleInner(&w);
     return pickling.seal(key, out, raw_length);
 }
 
@@ -756,15 +828,19 @@ pub const UnpickleError = pickling.Error || pickling.DecryptError;
 
 /// Reads a session from a pickle encrypted under `key`. Decrypts `pickled`
 /// in place, so its bytes are lost.
-pub fn unpickle(key: []const u8, pickled: []u8) UnpickleError!Session {
-    return unpickleMode(key, pickled, .strict);
+pub inline fn unpickle(key: []const u8, pickled: []u8) UnpickleError!Session {
+    return stack.callThenBurn(.large, unpickleModeInner, .{ key, pickled, .strict });
 }
 
-pub fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Session {
+pub inline fn unpickleMode(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Session {
+    return stack.callThenBurn(.large, unpickleModeInner, .{ key, pickled, mode });
+}
+
+fn unpickleModeInner(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) UnpickleError!Session {
     const raw = try pickling.open(key, pickled, mode);
     defer std.crypto.secureZero(u8, raw);
     var r: pickling.Reader = .fixed(raw);
-    var session = try readPickle(&r);
+    var session = try readPickleInner(&r);
     errdefer session.deinit();
     try r.finish();
     return session;
@@ -998,7 +1074,11 @@ fn receiverChainJson(session: *const Session, position: u8) ReceiverChainJson {
 
 /// The length of the session's pickle in vodozemac's format, which depends
 /// on its secrets.
-pub fn pickledJsonLength(session: *const Session) usize {
+pub inline fn pickledJsonLength(session: *const Session) usize {
+    return stack.callThenBurn(.large, pickledJsonLengthInner, .{session});
+}
+
+fn pickledJsonLengthInner(session: *const Session) usize {
     var pickled = session.jsonPickle();
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
     return json.pickledLength(pickled);
@@ -1014,7 +1094,11 @@ pub const PickleJsonError = error{
 
 /// Writes the session's pickle in vodozemac's format, sealed under `key`,
 /// into `out`. A session of either version fits.
-pub fn pickleJson(session: *const Session, key: *const [json.key_length]u8, out: []u8) PickleJsonError![]u8 {
+pub inline fn pickleJson(session: *const Session, key: *const [json.key_length]u8, out: []u8) PickleJsonError![]u8 {
+    return stack.callThenBurn(.large, pickleJsonInner, .{ session, key, out });
+}
+
+fn pickleJsonInner(session: *const Session, key: *const [json.key_length]u8, out: []u8) PickleJsonError![]u8 {
     if (!session.has_sender_chain and session.receiver_chain_count == 0) return error.NoChain;
     var pickled = session.jsonPickle();
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
@@ -1036,7 +1120,11 @@ pub const UnpickleJsonError = json.UnpickleError || error{
 /// inactive ratchet whose ratchet key is not the newest chain's, which
 /// vodozemac does not write, cannot be held, and fails as
 /// `CorruptedPickle`.
-pub fn unpickleJson(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!Session {
+pub inline fn unpickleJson(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!Session {
+    return stack.callThenBurn(.deep, unpickleJsonInner, .{ key, pickled });
+}
+
+fn unpickleJsonInner(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!Session {
     var p = try json.unpickle(JsonPickle, key, pickled);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&p));
     return fromJsonPickle(&p);
@@ -1180,6 +1268,61 @@ fn expectReceived(session: *Session, sent: *const Sent, plaintext: []const u8) !
 fn expectRefused(session: *Session, sent: *const Sent) !void {
     var out: [512]u8 = undefined;
     try testing.expectError(error.AuthenticationFailed, session.decrypt(sent.message_type, sent.bytes(), &out));
+}
+
+test "each call that handles the session's secrets stays within the stack it overwrites" {
+    var pair: Pair = try .init();
+    defer pair.deinit();
+    const bob_identity_key = pair.bob.curve25519_key.public_key;
+    const bob_one_time_key = pair.bob.one_time_keys[0].key_pair.public_key;
+    const seed: [outbound_seed_length]u8 = @splat(4);
+    try stack.expectWithin(.curve, createOutboundDeterministicWithVersionInner, .{ &pair.alice, bob_identity_key, bob_one_time_key, seed, .v1 });
+    try stack.expectWithin(.curve, createOutboundInner, .{ testing.io, &pair.alice, bob_identity_key, bob_one_time_key });
+    try stack.expectWithin(.curve, createOutboundWithVersionInner, .{ testing.io, &pair.alice, bob_identity_key, bob_one_time_key, .v1 });
+
+    const first = try send(&pair.alice_session, "the first message", 5);
+    try stack.expectWithin(.curve, createInboundWithVersionInner, .{ &pair.bob, null, first.bytes(), .v1 });
+    var bob_session = try createInbound(&pair.bob, null, first.bytes());
+    defer bob_session.deinit();
+    var out: [512]u8 = undefined;
+    _ = try bob_session.decrypt(first.message_type, first.bytes(), &out);
+
+    // Bob's first reply moves him to a new ratchet key, the most an
+    // encryption does.
+    var reply: [512]u8 = undefined;
+    const ratchet_seed: [ratchet_seed_length]u8 = @splat(6);
+    try stack.expectWithinRestoring(.curve, encryptDeterministicInner, .{ &bob_session, "a reply of a few blocks, so that AES encrypts it in a group", ratchet_seed, &reply }, &bob_session);
+    try stack.expectWithinRestoring(.curve, encryptInner, .{ &bob_session, testing.io, "a reply", &reply }, &bob_session);
+
+    // Alice decrypts Bob's fiftieth reply first: a new chain, and the keys
+    // of the replies before it skipped, the most a decryption does.
+    var replies: [50]Sent = undefined;
+    for (&replies, 0..) |*sent, i| sent.* = try send(&bob_session, "a reply", @intCast(i));
+    const last = &replies[replies.len - 1];
+    try stack.expectWithinRestoring(.curve, decryptInner, .{ &pair.alice_session, last.message_type, last.bytes(), &out }, &pair.alice_session);
+    _ = try pair.alice_session.decrypt(last.message_type, last.bytes(), &out);
+
+    // Alice's session now holds two chains and forty skipped keys.
+    const session = &pair.alice_session;
+    var raw: [8192]u8 = undefined;
+    const raw_length = session.rawPickleLength();
+    var w: pickling.Writer = .fixed(raw[0..raw_length]);
+    try stack.expectWithinRestoring(.shallow, writePickleInner, .{ session, &w }, &w);
+    session.writePickle(&w);
+    var r: pickling.Reader = .fixed(raw[0..raw_length]);
+    try stack.expectWithinRestoring(.large, readPickleInner, .{&r}, &r);
+
+    var pickled: [8192]u8 = undefined;
+    try stack.expectWithin(.symmetric, pickleInner, .{ session, "key", &pickled });
+    const sealed = try session.pickle("key", &pickled);
+    try stack.expectWithinRestoring(.large, unpickleModeInner, .{ "key", sealed, .strict }, &pickled);
+
+    const json_key: [json.key_length]u8 = @splat(5);
+    var pickled_json: [32 * 1024]u8 = undefined;
+    try stack.expectWithin(.large, pickledJsonLengthInner, .{session});
+    try stack.expectWithin(.large, pickleJsonInner, .{ session, &json_key, &pickled_json });
+    const sealed_json = try session.pickleJson(&json_key, &pickled_json);
+    try stack.expectWithinRestoring(.deep, unpickleJsonInner, .{ &json_key, sealed_json }, &pickled_json);
 }
 
 test "a session carries messages both ways, pre-key messages until the first reply" {

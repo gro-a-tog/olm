@@ -12,9 +12,16 @@
 //! the value. When one value resets several, they share a key, so this
 //! hashes its padded key once for all of them, where libolm hashes it again
 //! for each.
+//!
+//! `advance` and `advanceTo` overwrite the stack after them, as each public
+//! call of olm does (`crypto/stack.zig`). The sessions advance their
+//! ratchets by `steps.zig`, which leaves that to the session's own call.
+//! The calls that only copy a ratchet are inline, so that they have no
+//! frame to leave a copy in.
 
 const std = @import("std");
-const HmacSha256 = @import("../crypto/hmac.zig").HmacSha256;
+const stack = @import("../crypto/stack.zig");
+const steps = @import("steps.zig");
 const json = @import("../pickle/json.zig");
 
 const Ratchet = @This();
@@ -26,7 +33,7 @@ pub const part_count = 4;
 pub const part_length = 32;
 pub const length = part_count * part_length;
 
-pub fn init(data: *const [length]u8, counter: u32) Ratchet {
+pub inline fn init(data: *const [length]u8, counter: u32) Ratchet {
     // A copy through a pointer, as `std.mem.bytesToValue` makes one: a
     // `@bitCast` of the array compiles to a shift for each byte, which cost
     // nineteen thousand instructions where a copy costs a dozen.
@@ -48,61 +55,23 @@ pub const JsonPickle = struct {
     counter: json.Unsigned(u32),
 };
 
-pub fn jsonPickle(ratchet: *const Ratchet) JsonPickle {
+pub inline fn jsonPickle(ratchet: *const Ratchet) JsonPickle {
     return .{ .inner = .{ .bytes = ratchet.bytes().* }, .counter = .{ .value = ratchet.counter } };
 }
 
-pub fn fromJsonPickle(pickled: *const JsonPickle) Ratchet {
+pub inline fn fromJsonPickle(pickled: *const JsonPickle) Ratchet {
     return .init(&pickled.inner.bytes, pickled.counter.value);
 }
 
-/// Sets R(to) to the hash of R(from), for each `to` from 3 down to
-/// `lowest`, from the value R(from) had before any of them.
-fn rehash(ratchet: *Ratchet, from: usize, lowest: usize) void {
-    var keyed: HmacSha256 = .init(&ratchet.data[from]);
-    defer keyed.deinit();
-    var to: usize = part_count;
-    while (to > lowest) {
-        to -= 1;
-        ratchet.data[to] = keyed.mac(&.{@intCast(to)});
-    }
-}
-
 /// Advances the ratchet by one.
-pub fn advance(ratchet: *Ratchet) void {
-    ratchet.counter +%= 1;
-    // The highest part whose byte of the counter rolled over to zero, or
-    // R(3) when none did.
-    var h: usize = 0;
-    var mask: u32 = 0x00ff_ffff;
-    while (h < part_count) : (h += 1) {
-        if (ratchet.counter & mask == 0) break;
-        mask >>= 8;
-    }
-    ratchet.rehash(@min(h, part_count - 1), @min(h, part_count - 1));
+pub inline fn advance(ratchet: *Ratchet) void {
+    stack.callThenBurn(.symmetric, steps.advance, .{ratchet});
 }
 
 /// Advances the ratchet to `index`, which wraps around past 2^32 as the
 /// counter does, as libolm's `megolm_advance_to` does.
-pub fn advanceTo(ratchet: *Ratchet, index: u32) void {
-    for (0..part_count) |j| {
-        const shift: u5 = @intCast((part_count - j - 1) * 8);
-        const mask: u32 = @as(u32, std.math.maxInt(u32)) << shift;
-        // How many times R(j) must be rehashed; the mask handles wrapping.
-        var steps: u32 = ((index >> shift) -% (ratchet.counter >> shift)) & 0xff;
-        if (steps == 0) {
-            // Only R(0) can see this: the index wrapped around past the
-            // counter, and R(0) goes round all 256 times.
-            if (index < ratchet.counter) steps = 0x100 else continue;
-        }
-        // All but the last step touch R(j) alone.
-        while (steps > 1) : (steps -= 1) {
-            HmacSha256.create(&ratchet.data[j], &.{@intCast(j)}, &ratchet.data[j]);
-        }
-        // The last also resets the parts after it.
-        ratchet.rehash(j, j);
-        ratchet.counter = index & mask;
-    }
+pub inline fn advanceTo(ratchet: *Ratchet, index: u32) void {
+    stack.callThenBurn(.symmetric, steps.advanceTo, .{ ratchet, index });
 }
 
 const testing = std.testing;
@@ -156,6 +125,16 @@ test "advanceTo agrees with single steps across each byte's rollover" {
         jumped.advanceTo(target);
         try testing.expectEqualSlices(u8, stepped.bytes(), jumped.bytes());
     }
+}
+
+test "advancing stays within the stack it overwrites" {
+    // A step from the index before every byte of the counter rolls over
+    // rehashes all four parts, the most a step does, and advancing from
+    // zero to the last index rehashes each part 255 times.
+    var ratchet: Ratchet = .init(libolm_seed, 0xffff_ffff);
+    try stack.expectWithinRestoring(.symmetric, steps.advance, .{&ratchet}, &ratchet);
+    ratchet = .init(libolm_seed, 0);
+    try stack.expectWithinRestoring(.symmetric, steps.advanceTo, .{ &ratchet, 0xffff_ffff }, &ratchet);
 }
 
 test "advanceTo wraps around as libolm's test_megolm.cpp expects" {

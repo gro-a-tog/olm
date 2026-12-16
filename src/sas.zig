@@ -20,13 +20,18 @@
 //!
 //! It refuses a public key of small order, which would make the shared
 //! secret known to anyone, as vodozemac does; libolm accepts one.
+//!
+//! Each call that handles a secret overwrites the stack after it
+//! (`crypto/stack.zig`): it is inline, and does its work in a function of
+//! the same name ending in `Inner`, which the other calls here call.
 
 const std = @import("std");
-const base64 = @import("base64.zig");
-const x25519 = @import("crypto/x25519.zig");
+const stack = @import("crypto/stack.zig");
+const base64 = @import("base64.zig").With(.caller);
+const x25519 = @import("crypto/x25519.zig").With(.caller);
 const hmac = @import("crypto/hmac.zig");
-const HmacSha256 = hmac.HmacSha256;
-const HkdfSha256 = hmac.HkdfSha256;
+const HmacSha256 = hmac.Hmac(.caller);
+const HkdfSha256 = hmac.Hkdf(.caller);
 
 pub const public_length = x25519.public_length;
 pub const seed_length = x25519.seed_length;
@@ -46,21 +51,33 @@ pub const KeyPair = struct {
 
     /// The key pair whose secret key is `seed`, as libolm's
     /// `olm_create_sas` makes it from its random bytes.
-    pub fn generateDeterministic(seed: [seed_length]u8) KeyPair {
+    pub inline fn generateDeterministic(seed: [seed_length]u8) KeyPair {
+        return stack.callThenBurn(.curve, generateDeterministicInner, .{seed});
+    }
+
+    fn generateDeterministicInner(seed: [seed_length]u8) KeyPair {
         const pair = x25519.generateDeterministic(seed);
         return .{ .public_key = pair.public_key, .secret_key = pair.secret_key };
     }
 
-    pub fn generate(io: std.Io) KeyPair {
+    pub inline fn generate(io: std.Io) KeyPair {
+        return stack.callThenBurn(.curve, generateInner, .{io});
+    }
+
+    fn generateInner(io: std.Io) KeyPair {
         var seed: [seed_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &seed);
         io.random(&seed);
-        return generateDeterministic(seed);
+        return generateDeterministicInner(seed);
     }
 
     /// Agrees the secret with the other side's public key. Fails for a key
     /// of small order.
-    pub fn establish(pair: *const KeyPair, their_public_key: [public_length]u8) IdentityElementError!Established {
+    pub inline fn establish(pair: *const KeyPair, their_public_key: [public_length]u8) IdentityElementError!Established {
+        return stack.callThenBurn(.curve, establishInner, .{ pair, their_public_key });
+    }
+
+    fn establishInner(pair: *const KeyPair, their_public_key: [public_length]u8) IdentityElementError!Established {
         var shared = try x25519.scalarmult(pair.secret_key, their_public_key);
         defer std.crypto.secureZero(u8, &shared);
         var prk = HkdfSha256.extract("", &shared);
@@ -100,7 +117,11 @@ pub const Established = struct {
     /// bytes of the short authentication string, six for emoji and five
     /// for numbers. Past 255 blocks the counter wraps, as libolm's does,
     /// where std's `Hkdf.expand` asserts that it stops.
-    pub fn generateBytes(established: *const Established, info: []const u8, out: []u8) void {
+    pub inline fn generateBytes(established: *const Established, info: []const u8, out: []u8) void {
+        return stack.callThenBurn(.symmetric, generateBytesInner, .{ established, info, out });
+    }
+
+    fn generateBytesInner(established: *const Established, info: []const u8, out: []u8) void {
         var block: [HkdfSha256.prk_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &block);
         var counter: u8 = 1;
@@ -120,38 +141,46 @@ pub const Established = struct {
 
     /// HMAC-SHA-256 of `input` under the 32 bytes that `generateBytes`
     /// derives from `info`, as `hkdf-hmac-sha256` and its `.v2` compute it.
-    pub fn calculateMac(established: *const Established, input: []const u8, info: []const u8) [mac_length]u8 {
-        return established.macUnder(32, input, info);
+    pub inline fn calculateMac(established: *const Established, input: []const u8, info: []const u8) [mac_length]u8 {
+        return stack.callThenBurn(.symmetric, macUnder, .{ established, 32, input, info });
     }
 
     /// HMAC-SHA-256 of `input` under 256 bytes that `generateBytes` derives
     /// from `info`, as `MacMethod.long_kdf` computes it.
-    pub fn calculateMacLongKdf(established: *const Established, input: []const u8, info: []const u8) [mac_length]u8 {
-        return established.macUnder(256, input, info);
+    pub inline fn calculateMacLongKdf(established: *const Established, input: []const u8, info: []const u8) [mac_length]u8 {
+        return stack.callThenBurn(.symmetric, macUnder, .{ established, 256, input, info });
     }
 
     fn macUnder(established: *const Established, comptime key_length: usize, input: []const u8, info: []const u8) [mac_length]u8 {
         var key: [key_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &key);
-        established.generateBytes(info, &key);
+        established.generateBytesInner(info, &key);
         var mac: [mac_length]u8 = undefined;
         HmacSha256.create(&mac, input, &key);
         return mac;
     }
 
     /// The MAC of `input` under `info` in base64, as `method` computes it.
-    pub fn calculateMacBase64(established: *const Established, input: []const u8, info: []const u8, method: MacMethod) [mac_base64_length]u8 {
+    pub inline fn calculateMacBase64(established: *const Established, input: []const u8, info: []const u8, method: MacMethod) [mac_base64_length]u8 {
+        return stack.callThenBurn(.symmetric, calculateMacBase64Inner, .{ established, input, info, method });
+    }
+
+    fn calculateMacBase64Inner(established: *const Established, input: []const u8, info: []const u8, method: MacMethod) [mac_base64_length]u8 {
         return switch (method) {
-            .hkdf_hmac_sha256_v2 => encodeMac(established.calculateMac(input, info)),
-            .hkdf_hmac_sha256 => encodeMacInPlace(established.calculateMac(input, info)),
-            .long_kdf => encodeMacInPlace(established.calculateMacLongKdf(input, info)),
+            .hkdf_hmac_sha256_v2 => encodeMac(established.macUnder(32, input, info)),
+            .hkdf_hmac_sha256 => encodeMacInPlace(established.macUnder(32, input, info)),
+            .long_kdf => encodeMacInPlace(established.macUnder(256, input, info)),
         };
     }
 
     /// Checks the other side's MAC of `input` under `info`, in constant
     /// time.
-    pub fn verifyMac(established: *const Established, input: []const u8, info: []const u8, mac: [mac_length]u8) AuthenticationError!void {
-        var is_equal = std.crypto.timing_safe.eql([mac_length]u8, established.calculateMac(input, info), mac);
+    pub inline fn verifyMac(established: *const Established, input: []const u8, info: []const u8, mac: [mac_length]u8) AuthenticationError!void {
+        return stack.callThenBurn(.symmetric, verifyMacInner, .{ established, input, info, mac });
+    }
+
+    fn verifyMacInner(established: *const Established, input: []const u8, info: []const u8, mac: [mac_length]u8) AuthenticationError!void {
+        var is_equal = std.crypto.timing_safe.eql([mac_length]u8, established.macUnder(32, input, info), mac);
         // The caller learns whether the MACs matched, so it is no secret.
         std.crypto.timing_safe.declassify(&is_equal);
         if (!is_equal) return error.AuthenticationFailed;
@@ -160,9 +189,13 @@ pub const Established = struct {
     /// Checks the other side's MAC in base64 as `method` writes it, in
     /// constant time. libolm's form cannot be decoded back to the MAC, so
     /// the strings are compared.
-    pub fn verifyMacBase64(established: *const Established, input: []const u8, info: []const u8, method: MacMethod, mac: []const u8) AuthenticationError!void {
+    pub inline fn verifyMacBase64(established: *const Established, input: []const u8, info: []const u8, method: MacMethod, mac: []const u8) AuthenticationError!void {
+        return stack.callThenBurn(.symmetric, verifyMacBase64Inner, .{ established, input, info, method, mac });
+    }
+
+    fn verifyMacBase64Inner(established: *const Established, input: []const u8, info: []const u8, method: MacMethod, mac: []const u8) AuthenticationError!void {
         if (mac.len != mac_base64_length) return error.AuthenticationFailed;
-        const expected = established.calculateMacBase64(input, info, method);
+        const expected = established.calculateMacBase64Inner(input, info, method);
         var is_equal = std.crypto.timing_safe.eql([mac_base64_length]u8, expected, mac[0..mac_base64_length].*);
         std.crypto.timing_safe.declassify(&is_equal);
         if (!is_equal) return error.AuthenticationFailed;
@@ -228,6 +261,26 @@ fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
 /// The private keys of libolm's own SAS tests, and their public keys.
 const alice_seed = hexToBytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
 const bob_seed = hexToBytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+
+test "each call that handles a secret stays within the stack it overwrites" {
+    try stack.expectWithin(.curve, KeyPair.generateDeterministicInner, .{alice_seed});
+    try stack.expectWithin(.curve, KeyPair.generateInner, .{testing.io});
+    const alice: KeyPair = .generateDeterministic(alice_seed);
+    const bob: KeyPair = .generateDeterministic(bob_seed);
+    try stack.expectWithin(.curve, KeyPair.establishInner, .{ &alice, bob.public_key });
+    var established = try alice.establish(bob.public_key);
+    defer established.deinit();
+
+    // Past one block, so that each block feeds the next.
+    var bytes: [100]u8 = undefined;
+    try stack.expectWithin(.symmetric, Established.generateBytesInner, .{ &established, "info", &bytes });
+    try stack.expectWithin(.symmetric, Established.macUnder, .{ &established, 256, "input", "info" });
+    try stack.expectWithin(.symmetric, Established.calculateMacBase64Inner, .{ &established, "input", "info", MacMethod.long_kdf });
+    const mac = established.calculateMac("input", "info");
+    try stack.expectWithin(.symmetric, Established.verifyMacInner, .{ &established, "input", "info", mac });
+    const mac_base64 = established.calculateMacBase64("input", "info", .long_kdf);
+    try stack.expectWithin(.symmetric, Established.verifyMacBase64Inner, .{ &established, "input", "info", MacMethod.long_kdf, &mac_base64 });
+}
 
 test "both sides agree the bytes and MACs, and the public keys are libolm's" {
     var alice: KeyPair = .generateDeterministic(alice_seed);

@@ -21,7 +21,7 @@
 // zlinter-disable function_naming no_name_prefix no_c_outside_ffi - libolm's C ABI, whose names are libolm's and whose objects are memory the caller passes untyped
 
 const std = @import("std");
-const x25519 = @import("crypto/x25519.zig");
+const x25519 = @import("crypto/x25519.zig").With(.callee);
 const olm = @import("root.zig");
 const Account = olm.Account;
 const Session = olm.Session;

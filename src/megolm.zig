@@ -6,8 +6,8 @@
 pub const Ratchet = @import("megolm/Ratchet.zig");
 pub const OutboundSession = @import("megolm/OutboundSession.zig");
 pub const InboundSession = @import("megolm/InboundSession.zig");
-const ed25519 = @import("crypto/ed25519.zig");
-const base64 = @import("base64.zig");
+const ed25519 = @import("crypto/ed25519.zig").With(.caller);
+const base64 = @import("base64.zig").With(.caller);
 
 /// A message of a batch across sessions, for `decryptBatch`.
 pub const BatchItem = struct {
@@ -28,7 +28,7 @@ pub const BatchItem = struct {
 /// each message is decrypted in the order given, so that every result,
 /// and every session, is what one `decrypt` after another would leave.
 /// The messages of a session need not be next to each other.
-pub fn decryptBatch(items: []BatchItem) void {
+pub inline fn decryptBatch(items: []BatchItem) void {
     const Each = struct {
         pub fn sessionOf(_: @This(), item: *const BatchItem) *InboundSession {
             return item.session;
