@@ -191,11 +191,13 @@ fn writeDecimal(out: *[4]u8, byte: u8) usize {
 /// It reads the digits by masks, as `std/crypto/codecs/base64_hex_ct.zig`
 /// decodes, so that no branch and no table index depends on one. Each mask
 /// comes from `std.crypto.timing_safe.mask`, which hides it from the
-/// optimizer: a mask it could see is either 0 or all ones, and it turned
-/// the check of a value above 255 back into a branch. How many digits a
-/// byte has is declassified, since the JSON's length shows it, and where
-/// the next byte starts is found from it. Whether the array was valid is
-/// declassified once, at the end.
+/// optimizer: a mask the optimizer could see is either 0 or all ones, and
+/// it turned the check of a value above 255 back into a branch. The mask
+/// is hidden unless the program sets std's `side_channels_mitigations` to
+/// `.none`, the barrier that `isZero` in `crypto/kernel/field.zig` relies
+/// on as well. How many digits a byte has is declassified, since the
+/// JSON's length shows it, and where the next byte starts is found from
+/// it. Whether the array was valid is declassified once, at the end.
 fn readMinified(text: []const u8, out: []u8) ?usize {
     const mask = std.crypto.timing_safe.mask;
     var at: usize = 0;
