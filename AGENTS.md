@@ -1,10 +1,12 @@
 # Working in this repository
 
-olm is Matrix's end-to-end encryption, Olm and Megolm, written in Zig on `std.crypto`, with a C ABI that any language can call. The owner's Matrix client, built on zui (`/home/wizard/projects/zig/zui`), uses it. This file holds the rules the code cannot tell you.
+olm is Matrix's end-to-end encryption, Olm and Megolm, written in Zig on `std.crypto`, with libolm's C ABI beside it. The owner's Matrix client, built on zui (`/home/wizard/projects/zig/zui`), uses it. This file holds the rules the code cannot tell you.
 
-## Every language is the user
+## Zig's Olm and Megolm are the product
 
-Zig speaks the C ABI, so everything this library does is offered through a C header as well as through Zig. The owner said on 2026-12-02 that this is the real benefit of the work: the whole software world can take it. The C surface aims to be a drop-in replacement for libolm's: the same function names, arguments, errors and pickle format, so that a program still on libolm, which matrix.org deprecated in July 2024, can swap the library and change nothing. The build installs a shared and a static library, the headers, and a pkg-config file.
+The owner said on 2026-12-16: "we just need secure and fast olm/megolm", and that the C interop is no concern. Spend the work on the Zig library's security and speed, and measure speed on the Zig calls.
+
+The C surface (`src/c.zig`, `include/olm/`) stays as it is: libolm's function names, arguments, errors and pickle format, built as a shared and a static library with the headers and a pkg-config file. Keep it passing its tests and libolm's, and as secure as the Zig calls under it. Its speed is whatever those calls give it. A new part of the library needs no C API. This replaces the owner's view of 2026-12-02 that the C ABI was the real benefit of the work.
 
 ## Security comes first
 
