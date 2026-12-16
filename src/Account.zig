@@ -717,7 +717,7 @@ pub const DehydrateError = error{
 /// fallback key, sealed with ChaCha20-Poly1305 under `key` and a random
 /// nonce from `io`. The device holds no sessions.
 pub inline fn dehydrate(account: *const Account, io: std.Io, key: *const [dehydration_key_length]u8, out: []u8) DehydrateError!Dehydrated {
-    return stack.callThenBurn(.symmetric, dehydrateInner, .{ account, io, key, out });
+    return stack.callThenBurn(.hash, dehydrateInner, .{ account, io, key, out });
 }
 
 fn dehydrateInner(account: *const Account, io: std.Io, key: *const [dehydration_key_length]u8, out: []u8) DehydrateError!Dehydrated {
@@ -733,7 +733,7 @@ pub inline fn dehydrateDeterministic(
     nonce: [dehydration_nonce_length]u8,
     out: []u8,
 ) DehydrateError!Dehydrated {
-    return stack.callThenBurn(.symmetric, dehydrateDeterministicInner, .{ account, key, nonce, out });
+    return stack.callThenBurn(.hash, dehydrateDeterministicInner, .{ account, key, nonce, out });
 }
 
 fn dehydrateDeterministicInner(
@@ -934,8 +934,8 @@ test "each call that handles the account's secrets stays within the stack it ove
     const dehydration_key: [dehydration_key_length]u8 = @splat(9);
     const nonce: [dehydration_nonce_length]u8 = @splat(1);
     var dehydrated: [16384]u8 = undefined;
-    try stack.expectWithin(.symmetric, dehydrateInner, .{ &account, testing.io, &dehydration_key, &dehydrated });
-    try stack.expectWithin(.symmetric, dehydrateDeterministicInner, .{ &account, &dehydration_key, nonce, &dehydrated });
+    try stack.expectWithin(.hash, dehydrateInner, .{ &account, testing.io, &dehydration_key, &dehydrated });
+    try stack.expectWithin(.hash, dehydrateDeterministicInner, .{ &account, &dehydration_key, nonce, &dehydrated });
     const device = try account.dehydrateDeterministic(&dehydration_key, nonce, &dehydrated);
     try stack.expectWithinRestoring(.large, rehydrateInner, .{ &dehydration_key, device.ciphertext, &device.nonce }, &dehydrated);
 }

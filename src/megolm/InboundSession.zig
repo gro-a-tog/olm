@@ -346,7 +346,7 @@ fn verifyItems(session: *InboundSession, comptime Item: type, items: []Item, con
 /// decrypt the messages before it. Does nothing when the session already
 /// starts at or after `index`.
 pub inline fn advanceTo(session: *InboundSession, index: u32) void {
-    stack.callThenBurn(.symmetric, advanceToInner, .{ session, index });
+    stack.callThenBurn(.hash, advanceToInner, .{ session, index });
 }
 
 fn advanceToInner(session: *InboundSession, index: u32) void {
@@ -362,7 +362,7 @@ fn advanceToInner(session: *InboundSession, index: u32) void {
 /// a ratchet that the earlier one's does not reach. Neither changes, and
 /// the ratchets compare in constant time.
 pub inline fn order(lhs: *const InboundSession, rhs: *const InboundSession) ?std.math.Order {
-    return stack.callThenBurn(.symmetric, orderInner, .{ lhs, rhs });
+    return stack.callThenBurn(.hash, orderInner, .{ lhs, rhs });
 }
 
 fn orderInner(lhs: *const InboundSession, rhs: *const InboundSession) ?std.math.Order {
@@ -388,7 +388,7 @@ fn orderInner(lhs: *const InboundSession, rhs: *const InboundSession) ?std.math.
 /// verified when either is. Null when `order` finds them no copies of one
 /// session.
 pub inline fn merge(lhs: *const InboundSession, rhs: *const InboundSession) ?InboundSession {
-    return stack.callThenBurn(.symmetric, mergeInner, .{ lhs, rhs });
+    return stack.callThenBurn(.hash, mergeInner, .{ lhs, rhs });
 }
 
 fn mergeInner(lhs: *const InboundSession, rhs: *const InboundSession) ?InboundSession {
@@ -406,7 +406,7 @@ fn mergeInner(lhs: *const InboundSession, rhs: *const InboundSession) ?InboundSe
 /// `firstKnownIndex`: the version, the index, the ratchet and the public
 /// key, unsigned.
 pub inline fn exportAt(session: *const InboundSession, index: u32) error{UnknownMessageIndex}![export_length]u8 {
-    return stack.callThenBurn(.symmetric, exportAtInner, .{ session, index });
+    return stack.callThenBurn(.hash, exportAtInner, .{ session, index });
 }
 
 fn exportAtInner(session: *const InboundSession, index: u32) error{UnknownMessageIndex}![export_length]u8 {
@@ -528,7 +528,7 @@ fn jsonPickle(session: *const InboundSession) JsonPickle {
 /// The length of the session's pickle in vodozemac's format, which
 /// depends on its secrets.
 pub inline fn pickledJsonLength(session: *const InboundSession) usize {
-    return stack.callThenBurn(.symmetric, pickledJsonLengthInner, .{session});
+    return stack.callThenBurn(.hash, pickledJsonLengthInner, .{session});
 }
 
 fn pickledJsonLengthInner(session: *const InboundSession) usize {
@@ -612,13 +612,13 @@ test "each call that handles the ratchets stays within the stack it overwrites" 
     };
     try stack.expectWithinRestoring(.deep, decryptItemsInner, .{ BatchItem, items[0..], One{ .session = &session } }, &session);
 
-    try stack.expectWithinRestoring(.symmetric, advanceToInner, .{ &session, far }, &session);
+    try stack.expectWithinRestoring(.hash, advanceToInner, .{ &session, far }, &session);
     const later_key = try session.exportAt(far);
     var later: InboundSession = try .import(&later_key);
     defer later.deinit();
-    try stack.expectWithin(.symmetric, orderInner, .{ &session, &later });
-    try stack.expectWithin(.symmetric, mergeInner, .{ &session, &later });
-    try stack.expectWithin(.symmetric, exportAtInner, .{ &session, far });
+    try stack.expectWithin(.hash, orderInner, .{ &session, &later });
+    try stack.expectWithin(.hash, mergeInner, .{ &session, &later });
+    try stack.expectWithin(.hash, exportAtInner, .{ &session, far });
 
     var raw: [raw_pickle_length]u8 = undefined;
     var w: pickling.Writer = .fixed(&raw);
@@ -633,7 +633,7 @@ test "each call that handles the ratchets stays within the stack it overwrites" 
 
     const json_key: [json.key_length]u8 = @splat(5);
     var pickled_json: [2048]u8 = undefined;
-    try stack.expectWithin(.symmetric, pickledJsonLengthInner, .{&session});
+    try stack.expectWithin(.hash, pickledJsonLengthInner, .{&session});
     try stack.expectWithin(.symmetric, pickleJsonInner, .{ &session, &json_key, &pickled_json });
     const sealed = try session.pickleJson(&json_key, &pickled_json);
     try stack.expectWithinRestoring(.symmetric, unpickleJsonInner, .{ &json_key, sealed }, &pickled_json);

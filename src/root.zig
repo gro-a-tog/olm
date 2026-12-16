@@ -46,7 +46,7 @@ pub const libolm_version: std.SemanticVersion = .{ .major = 3, .minor = 2, .patc
 /// The input may be secret, so the call overwrites the stack after it, as
 /// each call of olm that handles a secret does (`crypto/stack.zig`).
 pub inline fn sha256(input: []const u8) [32]u8 {
-    return stack.callThenBurn(.symmetric, dispatch.sha256, .{input});
+    return stack.callThenBurn(.hash, dispatch.sha256, .{input});
 }
 
 /// Which build of the kernel, the code that costs, this processor runs:
@@ -61,7 +61,7 @@ pub fn kernelBuildName() []const u8 {
 pub const verifyEd25519 = ed25519.verify;
 
 test "sha256 stays within the stack it overwrites" {
-    try stack.expectWithin(.symmetric, dispatch.sha256, .{"an input that may be secret, longer than one block of SHA-256's"});
+    try stack.expectWithin(.hash, dispatch.sha256, .{"an input that may be secret, longer than one block of SHA-256's"});
 }
 
 test {

@@ -21,52 +21,22 @@
 //! a key, since no one knows its discrete logarithm.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Sha512 = std.crypto.hash.sha2.Sha512;
 const StdEdwards25519 = std.crypto.ecc.Edwards25519;
 const scalar = StdEdwards25519.scalar;
 const edwards = @import("edwards.zig");
 const Edwards25519 = edwards.Edwards25519;
 const Fe = @import("field.zig").Fe;
-const stack = @import("stack.zig");
-
-/// How many bytes of stack below their caller `signInner` and
-/// `publicKeyInner` may write, which `sign` and `publicKey` overwrite after
-/// them (`stack.zig`), so that no nonce outlives a signature: std's
-/// `scalar.reduce64` and `scalar.mulAdd` leave it in their frames, and with
-/// the signature it gives the secret scalar, and `edwards.mulBase` leaves
-/// the multiples its scalar's digits selected. The test "signing and making
-/// a public key burn the stack they reach" measures the depth in each
-/// optimize mode and on each build of the kernel. On 2026-12-15, on each
-/// build for x86-64 and for the native processor, the deepest was
-/// `signInner`'s: 148,113 bytes in Debug, 3,168 in ReleaseSafe, 3,064 in
-/// ReleaseFast and 3,440 in ReleaseSmall.
-const burn_length = switch (builtin.mode) {
-    .debug => 192 * 1024,
-    .safe => 4096,
-    .fast => 4096,
-    .small => 5 * 1024,
-};
 
 /// The public key of a clamped scalar, or of one reduced modulo the order.
-/// The scalar comes by pointer, as `sign`'s key does, so that no frame
-/// above the stack that `stack.burn` overwrites holds a copy of it, as a
-/// safe build's frame holds an array passed by value.
+/// The scalar comes by pointer, as `sign`'s key does.
 pub fn publicKey(secret_scalar: *const [32]u8) [32]u8 {
-    return stack.callThenBurn(burn_length, publicKeyInner, .{secret_scalar});
-}
-
-fn publicKeyInner(secret_scalar: *const [32]u8) [32]u8 {
     return edwards.mulBase(secret_scalar.*).toBytes();
 }
 
 /// Signs `msg` with the expanded `secret_key`, the clamped scalar then the
 /// prefix of each nonce, deterministically, as RFC 8032 and libolm do.
 pub fn sign(secret_key: *const [64]u8, public_key: [32]u8, msg: []const u8) [64]u8 {
-    return stack.callThenBurn(burn_length, signInner, .{ secret_key, &public_key, msg });
-}
-
-fn signInner(secret_key: *const [64]u8, public_key: *const [32]u8, msg: []const u8) [64]u8 {
     var h = Sha512.init(.{});
     h.update(secret_key[32..64]);
     h.update(msg);
@@ -80,7 +50,7 @@ fn signInner(secret_key: *const [64]u8, public_key: *const [32]u8, msg: []const 
 
     h = Sha512.init(.{});
     h.update(&r);
-    h.update(public_key);
+    h.update(&public_key);
     h.update(msg);
     var hram64: [64]u8 = undefined;
     h.final(&hram64);
@@ -517,73 +487,4 @@ test "RFC 8032, test 1 and test 3" {
     const pk3 = hexToBytes("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025");
     try verify(pk3, &hexToBytes("af82"), sig3);
     try testing.expectError(error.SignatureVerificationFailed, verify(pk3, "af83", sig3));
-}
-
-/// The stack pointer of the function this is inlined into, below which
-/// the functions it calls keep their frames, read as std/Thread.zig reads
-/// a segment register.
-inline fn stackPointer() usize {
-    return asm volatile ("movq %%rsp, %[sp]"
-        : [sp] "=r" (-> usize),
-    );
-}
-
-/// How much of the stack below a test's frame it reads: more than three
-/// times what signing writes in a debug build, whose frames hold every
-/// temporary, and over a hundred times what it writes in a release build.
-const window_length = 512 * 1024;
-
-/// The `window_length` bytes below `sp`, through a volatile pointer, so
-/// that the test reads and clears them from its own frame: a function
-/// called to do it would cover the top of them with its own frame.
-inline fn stackBelow(sp: usize) *volatile [window_length]u8 {
-    return @ptrFromInt(sp - window_length);
-}
-
-fn expectNoCopy(saved: []const u8, secrets: []const []const u8) !void {
-    for (secrets) |secret| try testing.expect(std.mem.find(u8, saved, secret) == null);
-}
-
-test "signing and making a public key leave no copy of a secret on the stack" {
-    if (@import("builtin").cpu.arch != .x86_64) return error.SkipZigTest;
-    const saved = try testing.allocator.create([window_length]u8);
-    defer testing.allocator.destroy(saved);
-    var expanded: [64]u8 = undefined;
-    Sha512.hash("a key whose nonce must not outlive its signature", &expanded, .{});
-    scalar.clamp(expanded[0..32]);
-    const msg = "a message to sign";
-    var nonce64: [64]u8 = undefined;
-    var h = Sha512.init(.{});
-    h.update(expanded[32..64]);
-    h.update(msg);
-    h.final(&nonce64);
-    // The nonce as SHA-512's state holds it, in words of the machine's
-    // order, and reduced: with the signature, any copy of it gives the
-    // secret scalar.
-    var nonce_state: [64]u8 = undefined;
-    for (0..8) |i| std.mem.writeInt(u64, nonce_state[8 * i ..][0..8], std.mem.readInt(u64, nonce64[8 * i ..][0..8], .big), .native);
-    const nonce = scalar.reduce64(nonce64);
-    const public_key = publicKey(expanded[0..32]);
-
-    const sp = stackPointer();
-    for (stackBelow(sp)) |*byte| byte.* = 0;
-    const signature = sign(&expanded, public_key, msg);
-    for (saved, stackBelow(sp)) |*to, from| to.* = from;
-    std.mem.doNotOptimizeAway(&signature);
-    try expectNoCopy(saved, &.{ expanded[0..32], expanded[32..64], &nonce64, &nonce_state, &nonce });
-
-    for (stackBelow(sp)) |*byte| byte.* = 0;
-    const again = publicKey(expanded[0..32]);
-    for (saved, stackBelow(sp)) |*to, from| to.* = from;
-    std.mem.doNotOptimizeAway(&again);
-    try expectNoCopy(saved, &.{expanded[0..32]});
-}
-
-test "signing and making a public key burn the stack they reach" {
-    var expanded: [64]u8 = undefined;
-    Sha512.hash("a key whose nonce must not outlive its signature", &expanded, .{});
-    scalar.clamp(expanded[0..32]);
-    const public_key = publicKey(expanded[0..32]);
-    try stack.expectWithin(burn_length, signInner, .{ &expanded, &public_key, "a message to sign" });
-    try stack.expectWithin(burn_length, publicKeyInner, .{expanded[0..32]});
 }

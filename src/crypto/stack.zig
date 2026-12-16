@@ -29,24 +29,35 @@ const dispatch = @import("dispatch.zig");
 
 /// How deep below its caller a public call may write, by the work it does,
 /// in each optimize mode: what `burn` overwrites after it. The lengths are
-/// the deepest that the tests measured for the calls of each kind, on each
-/// build of the kernel for x86-64 and on the native processor, with room
-/// to spare.
+/// the deepest that the tests measured for the calls of each kind, with
+/// room to spare, on every build of the kernel that x86-64 runs, for the
+/// baseline processor and for this one. The deepest on 2026-12-16 follow
+/// each kind, in Debug, ReleaseSafe, ReleaseFast and ReleaseSmall.
 pub const Depth = enum {
-    /// Copies and base64, and no hash.
+    /// Copies and base64, and no hash: 6,881, 736, 752 and 868 bytes.
     shallow,
-    /// HMAC, HKDF, AES-CBC, base64 and JSON, and no curve.
+    /// HMAC, HKDF, SHA-256 and std's ChaCha20-Poly1305, as a Megolm
+    /// ratchet's steps and the MACs of SAS do, and no AES and no curve:
+    /// 15,537, 2,584, 2,544 and 2,592.
+    hash,
+    /// AES-CBC, with hashes beside it, as a pickle's encryption does, and
+    /// no curve: 24,049, 3,816, 3,656 and 6,416 where AES runs on the
+    /// processor's instructions, and 62,089, 15,076, 14,928 and 11,480
+    /// where it runs in software (`software_aes`).
     symmetric,
-    /// X25519 or Ed25519, with symmetric work beside them.
+    /// X25519 or Ed25519, with AES and hashes beside them: 263,601, 6,968,
+    /// 6,544 and 8,592, and 15,412, 15,424 and 11,784 in the release modes
+    /// where AES runs in software.
     curve,
     /// A call whose frames hold whole copies of an `Account` or a
     /// `Session`, 7.5 and 3 KiB, or of the JSON of their pickles, as
-    /// making, reading or writing one does.
+    /// making, reading or writing one does: 336,049, 30,104, 30,168 and
+    /// 29,960.
     large,
     /// `megolm.InboundSession.decryptBatch`, which keeps its batch's
     /// scratch on the stack, and the parse of an account's or a session's
     /// pickle in vodozemac's format, whose JSON std's parser copies whole
-    /// from frame to frame.
+    /// from frame to frame: 556,113, 99,352, 91,528 and 92,192.
     deep,
 
     /// The bytes that `burn` overwrites after a call of `depth`.
@@ -54,21 +65,34 @@ pub const Depth = enum {
         return switch (depth) {
             .shallow => switch (builtin.mode) {
                 .debug => 8 * 1024,
-                .safe, .fast, .small => 1024,
+                .safe, .fast => 1024,
+                .small => 1280,
             },
-            .symmetric => switch (builtin.mode) {
+            .hash => switch (builtin.mode) {
+                .debug => 20 * 1024,
+                .safe, .fast, .small => 4 * 1024,
+            },
+            .symmetric => if (software_aes) switch (builtin.mode) {
+                .debug => 80 * 1024,
+                .safe, .fast => 20 * 1024,
+                .small => 16 * 1024,
+            } else switch (builtin.mode) {
                 .debug => 32 * 1024,
                 .safe, .fast => 6 * 1024,
                 .small => 8 * 1024,
             },
-            .curve => switch (builtin.mode) {
+            .curve => if (software_aes) switch (builtin.mode) {
                 .debug => 320 * 1024,
-                .safe, .fast => 8 * 1024,
+                .safe, .fast => 20 * 1024,
+                .small => 16 * 1024,
+            } else switch (builtin.mode) {
+                .debug => 320 * 1024,
+                .safe, .fast => 10 * 1024,
                 .small => 12 * 1024,
             },
             .large => switch (builtin.mode) {
                 .debug => 512 * 1024,
-                .safe, .fast, .small => 32 * 1024,
+                .safe, .fast, .small => 40 * 1024,
             },
             .deep => switch (builtin.mode) {
                 .debug => 1024 * 1024,
@@ -77,6 +101,13 @@ pub const Depth = enum {
         };
     }
 };
+
+/// Whether a build of the kernel that computes AES in software may run:
+/// the target's, when the target has no AES instructions, as a build for
+/// the baseline x86-64 has none. Software AES keeps sixteen blocks and the
+/// round keys on its stack and reaches about 11 KiB deeper than AES-NI, so
+/// a call that encrypts or decrypts burns that much more where it may run.
+const software_aes = !dispatch.has_hardware_aes;
 
 /// Calls `function` with `args`, a tuple, as `std.Thread.spawn` does, in a
 /// frame of its own, then overwrites the stack below the caller's frame as

@@ -65,13 +65,13 @@ pub inline fn fromJsonPickle(pickled: *const JsonPickle) Ratchet {
 
 /// Advances the ratchet by one.
 pub inline fn advance(ratchet: *Ratchet) void {
-    stack.callThenBurn(.symmetric, steps.advance, .{ratchet});
+    stack.callThenBurn(.hash, steps.advance, .{ratchet});
 }
 
 /// Advances the ratchet to `index`, which wraps around past 2^32 as the
 /// counter does, as libolm's `megolm_advance_to` does.
 pub inline fn advanceTo(ratchet: *Ratchet, index: u32) void {
-    stack.callThenBurn(.symmetric, steps.advanceTo, .{ ratchet, index });
+    stack.callThenBurn(.hash, steps.advanceTo, .{ ratchet, index });
 }
 
 const testing = std.testing;
@@ -132,9 +132,9 @@ test "advancing stays within the stack it overwrites" {
     // rehashes all four parts, the most a step does, and advancing from
     // zero to the last index rehashes each part 255 times.
     var ratchet: Ratchet = .init(libolm_seed, 0xffff_ffff);
-    try stack.expectWithinRestoring(.symmetric, steps.advance, .{&ratchet}, &ratchet);
+    try stack.expectWithinRestoring(.hash, steps.advance, .{&ratchet}, &ratchet);
     ratchet = .init(libolm_seed, 0);
-    try stack.expectWithinRestoring(.symmetric, steps.advanceTo, .{ &ratchet, 0xffff_ffff }, &ratchet);
+    try stack.expectWithinRestoring(.hash, steps.advanceTo, .{ &ratchet, 0xffff_ffff }, &ratchet);
 }
 
 test "advanceTo wraps around as libolm's test_megolm.cpp expects" {

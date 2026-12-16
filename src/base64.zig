@@ -194,3 +194,14 @@ test "strict decoding refuses what lax decoding lets through" {
     // A set top bit is masked off: 0xc1 reads as 'A'.
     try testing.expectEqualSlices(u8, try exported.decodeLax(out[4..], "QUFB"), try exported.decodeLax(&out, "\xd1UFB"));
 }
+
+test "each call stays within the stack it overwrites" {
+    // Long enough for the widest vectors of every build of the kernel.
+    const raw: [300]u8 = @splat(0xa5);
+    var encoded: [exported.encodedLength(raw.len)]u8 = undefined;
+    var decoded: [raw.len]u8 = undefined;
+    try stack.expectWithin(.shallow, dispatch.base64Encode, .{ &encoded, &raw });
+    _ = exported.encode(&encoded, &raw);
+    try stack.expectWithin(.shallow, dispatch.base64Decode, .{ &decoded, &encoded });
+    try stack.expectWithin(.shallow, dispatch.base64DecodeLax, .{ &decoded, &encoded });
+}

@@ -69,6 +69,11 @@ else if (std.Target.x86.featureSetHasAll(builtin.cpu.features, v2_aes_features))
 else
     .target;
 
+/// Whether every build of the kernel that may run computes AES with the
+/// processor's instructions: the target's does when the target has them,
+/// and the builds above it all do.
+pub const has_hardware_aes = portable.aes_cbc.aes256.has_hardware_support;
+
 /// The build that serves `wanted`: the target's for every level the target
 /// has already.
 fn Kernel(comptime wanted: Level) type {

@@ -48,7 +48,7 @@ pub fn With(comptime clearing: stack.Clearing) type {
             /// Derives the keys with HKDF-SHA-256, an empty salt and
             /// `context` as its info.
             pub inline fn derive(secret: []const u8, context: []const u8) Keys {
-                return stack.call(clearing, .symmetric, deriveInner, .{ secret, context });
+                return stack.call(clearing, .hash, deriveInner, .{ secret, context });
             }
 
             fn deriveInner(secret: []const u8, context: []const u8) Keys {
@@ -71,7 +71,7 @@ pub fn With(comptime clearing: stack.Clearing) type {
 
             /// The truncated MAC of `data`.
             pub inline fn authenticate(keys: *const Keys, data: []const u8) [mac_length]u8 {
-                return stack.call(clearing, .symmetric, authenticateInner, .{ keys, data });
+                return stack.call(clearing, .hash, authenticateInner, .{ keys, data });
             }
 
             fn authenticateInner(keys: *const Keys, data: []const u8) [mac_length]u8 {
@@ -80,7 +80,7 @@ pub fn With(comptime clearing: stack.Clearing) type {
 
             /// The whole MAC of `data`.
             pub inline fn authenticateFull(keys: *const Keys, data: []const u8) [full_mac_length]u8 {
-                return stack.call(clearing, .symmetric, authenticateFullInner, .{ keys, data });
+                return stack.call(clearing, .hash, authenticateFullInner, .{ keys, data });
             }
 
             fn authenticateFullInner(keys: *const Keys, data: []const u8) [full_mac_length]u8 {
@@ -92,7 +92,7 @@ pub fn With(comptime clearing: stack.Clearing) type {
             /// Whether `mac` is the truncated MAC of `data`, compared in
             /// constant time.
             pub inline fn isAuthentic(keys: *const Keys, data: []const u8, mac: *const [mac_length]u8) bool {
-                return stack.call(clearing, .symmetric, isAuthenticInner, .{ keys, data, mac });
+                return stack.call(clearing, .hash, isAuthenticInner, .{ keys, data, mac });
             }
 
             fn isAuthenticInner(keys: *const Keys, data: []const u8, mac: *const [mac_length]u8) bool {
@@ -103,7 +103,7 @@ pub fn With(comptime clearing: stack.Clearing) type {
             /// the MAC of `data` of its length, compared in constant time.
             /// Its length is public: the message's version fixes it.
             pub inline fn isAuthenticOfLength(keys: *const Keys, data: []const u8, mac: []const u8) bool {
-                return stack.call(clearing, .symmetric, isAuthenticOfLengthInner, .{ keys, data, mac });
+                return stack.call(clearing, .hash, isAuthenticOfLengthInner, .{ keys, data, mac });
             }
 
             fn isAuthenticOfLengthInner(keys: *const Keys, data: []const u8, mac: []const u8) bool {
@@ -162,4 +162,24 @@ test "Keys" {
     var out: [ciphertext.len]u8 = undefined;
     const n = try keys.decrypt(&out, &ciphertext);
     try std.testing.expectEqualStrings(plaintext, out[0..n]);
+}
+
+test "each call with the keys stays within the stack it overwrites" {
+    const Keys = exported.Keys;
+    try stack.expectWithin(.hash, Keys.deriveInner, .{ "a message key", exported.info.megolm });
+    var keys: Keys = .derive("a message key", exported.info.megolm);
+    defer keys.deinit();
+    // Long enough for the wide decryption of every build of the kernel.
+    const plaintext: [300]u8 = @splat('p');
+    var ciphertext: [exported.ciphertextLength(plaintext.len)]u8 = undefined;
+    try stack.expectWithin(.symmetric, Keys.encryptInner, .{ &keys, &ciphertext, &plaintext });
+    keys.encrypt(&ciphertext, &plaintext);
+    const mac = keys.authenticate(&ciphertext);
+    const full_mac = keys.authenticateFull(&ciphertext);
+    try stack.expectWithin(.hash, Keys.authenticateInner, .{ &keys, &ciphertext });
+    try stack.expectWithin(.hash, Keys.authenticateFullInner, .{ &keys, &ciphertext });
+    try stack.expectWithin(.hash, Keys.isAuthenticInner, .{ &keys, &ciphertext, &mac });
+    try stack.expectWithin(.hash, Keys.isAuthenticOfLengthInner, .{ &keys, &ciphertext, &full_mac });
+    var out: [ciphertext.len]u8 = undefined;
+    try stack.expectWithin(.symmetric, Keys.decryptInner, .{ &keys, &out, &ciphertext });
 }

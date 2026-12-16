@@ -265,7 +265,7 @@ pub const Channel = struct {
     /// holds `ciphertextLength(plaintext.len)` bytes, and returns the
     /// ciphertext.
     pub inline fn encrypt(channel: *Channel, plaintext: []const u8, ciphertext: []u8) error{NoSpaceLeft}![]u8 {
-        return stack.callThenBurn(.symmetric, encryptInner, .{ channel, plaintext, ciphertext });
+        return stack.callThenBurn(.hash, encryptInner, .{ channel, plaintext, ciphertext });
     }
 
     fn encryptInner(channel: *Channel, plaintext: []const u8, ciphertext: []u8) error{NoSpaceLeft}![]u8 {
@@ -283,7 +283,7 @@ pub const Channel = struct {
     /// Once it has checked `out`, it takes the next nonce, whether or not
     /// the ciphertext decrypts, as vodozemac's does.
     pub inline fn decrypt(channel: *Channel, ciphertext: []const u8, out: []u8) DecryptError![]u8 {
-        return stack.callThenBurn(.symmetric, decryptInner, .{ channel, ciphertext, out });
+        return stack.callThenBurn(.hash, decryptInner, .{ channel, ciphertext, out });
     }
 
     fn decryptInner(channel: *Channel, ciphertext: []const u8, out: []u8) DecryptError![]u8 {
@@ -432,10 +432,10 @@ test "each call that handles a secret stays within the stack it overwrites" {
 
     const plaintext = "a plaintext of a few blocks, so that ChaCha20 encrypts it in a group";
     var ciphertext: [ciphertextLength(plaintext.len)]u8 = undefined;
-    try stack.expectWithinRestoring(.symmetric, Channel.encryptInner, .{ &initiator, plaintext, &ciphertext }, &initiator);
+    try stack.expectWithinRestoring(.hash, Channel.encryptInner, .{ &initiator, plaintext, &ciphertext }, &initiator);
     const sent = try initiator.encrypt(plaintext, &ciphertext);
     var out: [plaintext.len]u8 = undefined;
-    try stack.expectWithinRestoring(.symmetric, Channel.decryptInner, .{ &recipient, sent, &out }, &recipient);
+    try stack.expectWithinRestoring(.hash, Channel.decryptInner, .{ &recipient, sent, &out }, &recipient);
 }
 
 test "messages decode and encode again as vodozemac's own tests have them" {

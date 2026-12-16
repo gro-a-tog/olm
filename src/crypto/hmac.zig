@@ -35,23 +35,23 @@ pub fn Hmac(comptime clearing: stack.Clearing) type {
         /// Computes the MAC of `msg` under `key` into `out`, which may be
         /// `key`, and overwrites the states after.
         pub inline fn create(out: *[mac_length]u8, msg: []const u8, key: []const u8) void {
-            stack.call(clearing, .symmetric, dispatch.hmacCreate, .{ out, msg, key });
+            stack.call(clearing, .hash, dispatch.hmacCreate, .{ out, msg, key });
         }
 
         /// Hashes the padded keys. A copy of the result starts another MAC
         /// under the same key without hashing them again.
         pub inline fn init(key: []const u8) Self {
             var ctx: Self = undefined;
-            stack.call(clearing, .symmetric, dispatch.hmacInit, .{ &ctx.state, key });
+            stack.call(clearing, .hash, dispatch.hmacInit, .{ &ctx.state, key });
             return ctx;
         }
 
         pub inline fn update(ctx: *Self, msg: []const u8) void {
-            stack.call(clearing, .symmetric, dispatch.hmacUpdate, .{ &ctx.state, msg });
+            stack.call(clearing, .hash, dispatch.hmacUpdate, .{ &ctx.state, msg });
         }
 
         pub inline fn final(ctx: *Self, out: *[mac_length]u8) void {
-            stack.call(clearing, .symmetric, dispatch.hmacFinal, .{ &ctx.state, out });
+            stack.call(clearing, .hash, dispatch.hmacFinal, .{ &ctx.state, out });
         }
 
         pub inline fn finalResult(ctx: *Self) [mac_length]u8 {
@@ -63,7 +63,7 @@ pub fn Hmac(comptime clearing: stack.Clearing) type {
         /// The MAC of `msg` under the key `ctx` was made with. `ctx` is
         /// left as it was, ready for another message.
         pub inline fn mac(ctx: *const Self, msg: []const u8) [mac_length]u8 {
-            return stack.call(clearing, .symmetric, dispatch.hmacMac, .{ &ctx.state, msg });
+            return stack.call(clearing, .hash, dispatch.hmacMac, .{ &ctx.state, msg });
         }
 
         /// Overwrites the states, which are as secret as the key.
@@ -81,7 +81,7 @@ pub fn Hkdf(comptime clearing: stack.Clearing) type {
         /// Returns a pseudorandom key from a salt and the input keying
         /// material.
         pub inline fn extract(salt: []const u8, ikm: []const u8) [prk_length]u8 {
-            return stack.call(clearing, .symmetric, dispatch.hkdfExtract, .{ salt, ikm });
+            return stack.call(clearing, .hash, dispatch.hkdfExtract, .{ salt, ikm });
         }
 
         /// The longest output of an expansion: 255 blocks, since RFC 5869
@@ -94,12 +94,12 @@ pub fn Hkdf(comptime clearing: stack.Clearing) type {
         /// `max_length` fails to compile, where std's `Hkdf.expand` asserts
         /// at run time.
         pub inline fn expand(comptime length: usize, out: *[length]u8, ctx: []const u8, prk: [prk_length]u8) void {
-            stack.call(clearing, .symmetric, Sized(length).expand, .{ out, ctx, prk });
+            stack.call(clearing, .hash, Sized(length).expand, .{ out, ctx, prk });
         }
 
         /// Extract and expand in one call.
         pub inline fn derive(comptime length: usize, out: *[length]u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
-            stack.call(clearing, .symmetric, Sized(length).derive, .{ out, salt, ikm, ctx });
+            stack.call(clearing, .hash, Sized(length).derive, .{ out, salt, ikm, ctx });
         }
 
         /// The kernel's calls for one output length, with no parameter
@@ -155,4 +155,22 @@ test HkdfSha256 {
     try testing.expectEqualSlices(u8, &hexToBytes("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"), &okm);
     HkdfSha256.derive(okm.len, &okm, "", &ikm, "");
     try testing.expectEqualSlices(u8, &hexToBytes("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"), &okm);
+}
+
+test "each call stays within the stack it overwrites" {
+    // A key longer than a block, which is hashed first, and messages that
+    // cross blocks.
+    const key: [131]u8 = @splat(0xaa);
+    const msg: [200]u8 = @splat('m');
+    var out: [32]u8 = undefined;
+    try stack.expectWithin(.hash, dispatch.hmacCreate, .{ &out, &msg, &key });
+    var ctx: HmacSha256 = undefined;
+    try stack.expectWithin(.hash, dispatch.hmacInit, .{ &ctx.state, &key });
+    try stack.expectWithin(.hash, dispatch.hmacMac, .{ &ctx.state, &msg });
+    try stack.expectWithinRestoring(.hash, dispatch.hmacUpdate, .{ &ctx.state, &msg }, &ctx);
+    try stack.expectWithinRestoring(.hash, dispatch.hmacFinal, .{ &ctx.state, &out }, &ctx);
+    var okm: [80]u8 = undefined;
+    try stack.expectWithin(.hash, dispatch.hkdfExtract, .{ &key, &msg });
+    try stack.expectWithin(.hash, HkdfSha256.Sized(okm.len).expand, .{ &okm, &msg, out });
+    try stack.expectWithin(.hash, HkdfSha256.Sized(okm.len).derive, .{ &okm, &key, &msg, &msg });
 }

@@ -223,6 +223,31 @@ test "each call with the secret key stays within the stack it overwrites" {
     try stack.expectWithin(.curve, dispatch.ed25519Sign, .{ &kp.secret_key, kp.public_key, "a message to sign" });
 }
 
+/// Signs through the call that olm exports, in a frame of its own, as a
+/// caller of olm's does.
+fn signExported(kp: *const KeyPair, msg: []const u8) [signature_length]u8 {
+    return With(.callee).sign(kp, msg);
+}
+
+test "signing leaves no copy of the key or the nonce below its caller" {
+    var expanded: [secret_length]u8 = undefined;
+    Sha512.hash("a key whose nonce must not outlive its signature", &expanded, .{});
+    const kp: KeyPair = .fromSecretKey(expanded);
+    const msg = "a message to sign";
+    var nonce64: [64]u8 = undefined;
+    var h = Sha512.init(.{});
+    h.update(kp.secret_key[32..64]);
+    h.update(msg);
+    h.final(&nonce64);
+    // The nonce as SHA-512's state holds it, in words of the machine's
+    // order, and reduced: with the signature, any copy of it gives the
+    // secret scalar.
+    var nonce_state: [64]u8 = undefined;
+    for (0..8) |i| std.mem.writeInt(u64, nonce_state[8 * i ..][0..8], std.mem.readInt(u64, nonce64[8 * i ..][0..8], .big), .native);
+    const nonce = Curve.scalar.reduce64(nonce64);
+    try stack.expectNoCopyLeft(&.{ &kp.secret_key, &nonce64, &nonce_state, &nonce }, signExported, .{ &kp, msg });
+}
+
 test "a signature with any one bit changed is refused" {
     const kp = KeyPair.generateDeterministic(@splat(0x42));
     const msg = "It's a secret to everybody";

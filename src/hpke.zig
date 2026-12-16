@@ -528,7 +528,7 @@ pub const Channel = struct {
     /// ciphertext next, and discard the channel if that fails. Fails at the
     /// recipient, and at a sender that has accepted a response.
     pub inline fn acceptResponse(channel: *Channel, response_nonce: [response_nonce_length]u8) error{AlreadyBidirectional}!void {
-        return stack.callThenBurn(.symmetric, acceptResponseInner, .{ channel, response_nonce });
+        return stack.callThenBurn(.hash, acceptResponseInner, .{ channel, response_nonce });
     }
 
     fn acceptResponseInner(channel: *Channel, response_nonce: [response_nonce_length]u8) error{AlreadyBidirectional}!void {
@@ -554,7 +554,7 @@ pub const Channel = struct {
     /// which holds `ciphertextLength(plaintext.len)` bytes, and returns the
     /// ciphertext.
     pub inline fn seal(channel: *Channel, plaintext: []const u8, aad: []const u8, ciphertext: []u8) SealError![]u8 {
-        return stack.callThenBurn(.symmetric, sealInner, .{ channel, plaintext, aad, ciphertext });
+        return stack.callThenBurn(.hash, sealInner, .{ channel, plaintext, aad, ciphertext });
     }
 
     fn sealInner(channel: *Channel, plaintext: []const u8, aad: []const u8, ciphertext: []u8) SealError![]u8 {
@@ -577,7 +577,7 @@ pub const Channel = struct {
     /// plaintext. A ciphertext that fails to open, or one opened before,
     /// changes nothing.
     pub inline fn open(channel: *Channel, ciphertext: []const u8, aad: []const u8, out: []u8) OpenError![]u8 {
-        return stack.callThenBurn(.symmetric, openInner, .{ channel, ciphertext, aad, out });
+        return stack.callThenBurn(.hash, openInner, .{ channel, ciphertext, aad, out });
     }
 
     fn openInner(channel: *Channel, ciphertext: []const u8, aad: []const u8, out: []u8) OpenError![]u8 {
@@ -857,15 +857,15 @@ test "each call that handles a secret stays within the stack it overwrites" {
     try stack.expectWithinRestoring(.curve, Channel.initRecipientInner, .{ testing.io, &bob, sender.encapsulated_key, options }, &bob);
     var recipient: Channel = try .initRecipientDeterministic(response_nonce, &bob, sender.encapsulated_key, options);
     defer recipient.deinit();
-    try stack.expectWithinRestoring(.symmetric, Channel.acceptResponseInner, .{ &sender, response_nonce }, &sender);
+    try stack.expectWithinRestoring(.hash, Channel.acceptResponseInner, .{ &sender, response_nonce }, &sender);
     try sender.acceptResponse(response_nonce);
 
     const plaintext = "a plaintext of a few blocks, so that ChaCha20 encrypts it in a group";
     var ciphertext: [ciphertextLength(plaintext.len)]u8 = undefined;
-    try stack.expectWithinRestoring(.symmetric, Channel.sealInner, .{ &sender, plaintext, "aad", &ciphertext }, &sender);
+    try stack.expectWithinRestoring(.hash, Channel.sealInner, .{ &sender, plaintext, "aad", &ciphertext }, &sender);
     const sealed = try sender.seal(plaintext, "aad", &ciphertext);
     var out: [plaintext.len]u8 = undefined;
-    try stack.expectWithinRestoring(.symmetric, Channel.openInner, .{ &recipient, sealed, "aad", &out }, &recipient);
+    try stack.expectWithinRestoring(.hash, Channel.openInner, .{ &recipient, sealed, "aad", &out }, &recipient);
 }
 
 test "messages decode and encode again as vodozemac's own tests have them" {

@@ -118,7 +118,7 @@ pub const Established = struct {
     /// for numbers. Past 255 blocks the counter wraps, as libolm's does,
     /// where std's `Hkdf.expand` asserts that it stops.
     pub inline fn generateBytes(established: *const Established, info: []const u8, out: []u8) void {
-        return stack.callThenBurn(.symmetric, generateBytesInner, .{ established, info, out });
+        return stack.callThenBurn(.hash, generateBytesInner, .{ established, info, out });
     }
 
     fn generateBytesInner(established: *const Established, info: []const u8, out: []u8) void {
@@ -142,13 +142,13 @@ pub const Established = struct {
     /// HMAC-SHA-256 of `input` under the 32 bytes that `generateBytes`
     /// derives from `info`, as `hkdf-hmac-sha256` and its `.v2` compute it.
     pub inline fn calculateMac(established: *const Established, input: []const u8, info: []const u8) [mac_length]u8 {
-        return stack.callThenBurn(.symmetric, macUnder, .{ established, 32, input, info });
+        return stack.callThenBurn(.hash, macUnder, .{ established, 32, input, info });
     }
 
     /// HMAC-SHA-256 of `input` under 256 bytes that `generateBytes` derives
     /// from `info`, as `MacMethod.long_kdf` computes it.
     pub inline fn calculateMacLongKdf(established: *const Established, input: []const u8, info: []const u8) [mac_length]u8 {
-        return stack.callThenBurn(.symmetric, macUnder, .{ established, 256, input, info });
+        return stack.callThenBurn(.hash, macUnder, .{ established, 256, input, info });
     }
 
     fn macUnder(established: *const Established, comptime key_length: usize, input: []const u8, info: []const u8) [mac_length]u8 {
@@ -162,7 +162,7 @@ pub const Established = struct {
 
     /// The MAC of `input` under `info` in base64, as `method` computes it.
     pub inline fn calculateMacBase64(established: *const Established, input: []const u8, info: []const u8, method: MacMethod) [mac_base64_length]u8 {
-        return stack.callThenBurn(.symmetric, calculateMacBase64Inner, .{ established, input, info, method });
+        return stack.callThenBurn(.hash, calculateMacBase64Inner, .{ established, input, info, method });
     }
 
     fn calculateMacBase64Inner(established: *const Established, input: []const u8, info: []const u8, method: MacMethod) [mac_base64_length]u8 {
@@ -176,7 +176,7 @@ pub const Established = struct {
     /// Checks the other side's MAC of `input` under `info`, in constant
     /// time.
     pub inline fn verifyMac(established: *const Established, input: []const u8, info: []const u8, mac: [mac_length]u8) AuthenticationError!void {
-        return stack.callThenBurn(.symmetric, verifyMacInner, .{ established, input, info, mac });
+        return stack.callThenBurn(.hash, verifyMacInner, .{ established, input, info, mac });
     }
 
     fn verifyMacInner(established: *const Established, input: []const u8, info: []const u8, mac: [mac_length]u8) AuthenticationError!void {
@@ -190,7 +190,7 @@ pub const Established = struct {
     /// constant time. libolm's form cannot be decoded back to the MAC, so
     /// the strings are compared.
     pub inline fn verifyMacBase64(established: *const Established, input: []const u8, info: []const u8, method: MacMethod, mac: []const u8) AuthenticationError!void {
-        return stack.callThenBurn(.symmetric, verifyMacBase64Inner, .{ established, input, info, method, mac });
+        return stack.callThenBurn(.hash, verifyMacBase64Inner, .{ established, input, info, method, mac });
     }
 
     fn verifyMacBase64Inner(established: *const Established, input: []const u8, info: []const u8, method: MacMethod, mac: []const u8) AuthenticationError!void {
@@ -273,13 +273,13 @@ test "each call that handles a secret stays within the stack it overwrites" {
 
     // Past one block, so that each block feeds the next.
     var bytes: [100]u8 = undefined;
-    try stack.expectWithin(.symmetric, Established.generateBytesInner, .{ &established, "info", &bytes });
-    try stack.expectWithin(.symmetric, Established.macUnder, .{ &established, 256, "input", "info" });
-    try stack.expectWithin(.symmetric, Established.calculateMacBase64Inner, .{ &established, "input", "info", MacMethod.long_kdf });
+    try stack.expectWithin(.hash, Established.generateBytesInner, .{ &established, "info", &bytes });
+    try stack.expectWithin(.hash, Established.macUnder, .{ &established, 256, "input", "info" });
+    try stack.expectWithin(.hash, Established.calculateMacBase64Inner, .{ &established, "input", "info", MacMethod.long_kdf });
     const mac = established.calculateMac("input", "info");
-    try stack.expectWithin(.symmetric, Established.verifyMacInner, .{ &established, "input", "info", mac });
+    try stack.expectWithin(.hash, Established.verifyMacInner, .{ &established, "input", "info", mac });
     const mac_base64 = established.calculateMacBase64("input", "info", .long_kdf);
-    try stack.expectWithin(.symmetric, Established.verifyMacBase64Inner, .{ &established, "input", "info", MacMethod.long_kdf, &mac_base64 });
+    try stack.expectWithin(.hash, Established.verifyMacBase64Inner, .{ &established, "input", "info", MacMethod.long_kdf, &mac_base64 });
 }
 
 test "both sides agree the bytes and MACs, and the public keys are libolm's" {

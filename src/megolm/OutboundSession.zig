@@ -242,7 +242,7 @@ fn jsonPickle(session: *const OutboundSession) JsonPickle {
 /// The length of the session's pickle in vodozemac's format, which
 /// depends on its secrets.
 pub inline fn pickledJsonLength(session: *const OutboundSession) usize {
-    return stack.callThenBurn(.symmetric, pickledJsonLengthInner, .{session});
+    return stack.callThenBurn(.hash, pickledJsonLengthInner, .{session});
 }
 
 fn pickledJsonLengthInner(session: *const OutboundSession) usize {
@@ -310,7 +310,7 @@ test "each call that handles the ratchet or the signing key stays within the sta
     // A session with a seed, whose key `unpickleJson` expands.
     const json_key: [json.key_length]u8 = @splat(5);
     var pickled_json: [2048]u8 = undefined;
-    try stack.expectWithin(.symmetric, pickledJsonLengthInner, .{&session});
+    try stack.expectWithin(.hash, pickledJsonLengthInner, .{&session});
     try stack.expectWithin(.symmetric, pickleJsonInner, .{ &session, &json_key, &pickled_json });
     const sealed = try session.pickleJson(&json_key, &pickled_json);
     try stack.expectWithinRestoring(.curve, unpickleJsonInner, .{ &json_key, sealed }, &pickled_json);

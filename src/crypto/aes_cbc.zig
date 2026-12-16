@@ -73,3 +73,16 @@ test "encrypt chains the blocks as NIST SP 800-38A, F.2.5, says for AES-256" {
     try testing.expectEqualSlices(u8, &plaintext, ciphertext[0..n]);
     try testing.expectError(error.InvalidPadding, exported.decrypt(key, &ciphertext, ciphertext[0..15], iv));
 }
+
+test "encrypting and decrypting stay within the stack they overwrite" {
+    const key: [32]u8 = @splat(0x42);
+    const iv: [16]u8 = @splat(0x24);
+    // Long enough for the wide decryption of every build, and the narrow
+    // one after it.
+    const text: [300]u8 = @splat('t');
+    var ciphertext: [exported.paddedLength(text.len)]u8 = undefined;
+    var plaintext: [ciphertext.len]u8 = undefined;
+    try stack.expectWithin(.symmetric, dispatch.aes256CbcEncrypt, .{ key, &ciphertext, &text, iv });
+    try stack.expectWithin(.symmetric, dispatch.aes256CbcDecrypt, .{ key, &plaintext, &ciphertext, iv });
+    try testing.expectEqualSlices(u8, &text, plaintext[0..text.len]);
+}

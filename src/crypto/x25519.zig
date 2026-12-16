@@ -67,3 +67,10 @@ test "generateDeterministic gives std's key pairs" {
         try std.testing.expectEqualSlices(u8, &expected.secret_key, &actual.secret_key);
     }
 }
+
+test "each call with the secret key stays within the stack it overwrites" {
+    const secret: [exported.secret_length]u8 = @splat(0x77);
+    const public = exported.recoverPublicKey(@splat(0x42));
+    try stack.expectWithin(.curve, dispatch.x25519, .{ secret, public });
+    try stack.expectWithin(.curve, dispatch.x25519PublicKey, .{secret});
+}
