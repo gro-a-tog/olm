@@ -36,7 +36,7 @@ pub const Keys = struct {
     pub fn derive(secret: []const u8, context: []const u8) Keys {
         var okm: [80]u8 = undefined;
         defer std.crypto.secureZero(u8, &okm);
-        HkdfSha256.derive(&okm, "", secret, context);
+        HkdfSha256.derive(okm.len, &okm, "", secret, context);
         return .{ .aes_key = okm[0..32].*, .mac_key = okm[32..64].*, .iv = okm[64..80].* };
     }
 

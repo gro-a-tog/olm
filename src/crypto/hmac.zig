@@ -65,14 +65,21 @@ pub const HkdfSha256 = struct {
         return dispatch.hkdfExtract(salt, ikm);
     }
 
-    /// Fills `out` with key material derived from `prk` and the context `ctx`.
-    pub fn expand(out: []u8, ctx: []const u8, prk: [prk_length]u8) void {
-        dispatch.hkdfExpand(out, ctx, prk);
+    /// The longest output of an expansion: 255 blocks, since RFC 5869
+    /// counts them in a byte.
+    pub const max_length = 255 * prk_length;
+
+    /// Fills `out` with key material derived from `prk` and the context
+    /// `ctx`. The output's length is a parameter of its own, as in
+    /// `std.leb128.writeUnsignedFixed`, so that a length over `max_length`
+    /// fails to compile, where std's `Hkdf.expand` asserts at run time.
+    pub fn expand(comptime length: usize, out: *[length]u8, ctx: []const u8, prk: [prk_length]u8) void {
+        dispatch.hkdfExpand(length, out, ctx, prk);
     }
 
     /// Extract and expand in one call.
-    pub fn derive(out: []u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
-        dispatch.hkdfDerive(out, salt, ikm, ctx);
+    pub fn derive(comptime length: usize, out: *[length]u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
+        dispatch.hkdfDerive(length, out, salt, ikm, ctx);
     }
 };
 
@@ -108,8 +115,8 @@ test HkdfSha256 {
     const salt = hexToBytes("000102030405060708090a0b0c");
     const info = hexToBytes("f0f1f2f3f4f5f6f7f8f9");
     var okm: [42]u8 = undefined;
-    HkdfSha256.derive(&okm, &salt, &ikm, &info);
+    HkdfSha256.derive(okm.len, &okm, &salt, &ikm, &info);
     try testing.expectEqualSlices(u8, &hexToBytes("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"), &okm);
-    HkdfSha256.derive(&okm, "", &ikm, "");
+    HkdfSha256.derive(okm.len, &okm, "", &ikm, "");
     try testing.expectEqualSlices(u8, &hexToBytes("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"), &okm);
 }

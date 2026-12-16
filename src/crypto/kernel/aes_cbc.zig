@@ -18,7 +18,9 @@
 //! so this file is written here.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const aes = @import("aes.zig");
+const stack = @import("stack.zig");
 
 pub const block_length = 16;
 
@@ -128,20 +130,50 @@ pub fn decrypt(
 pub const aes256 = struct {
     pub const key_length = aes.Aes256.key_bits / 8;
     /// Whether this build computes AES with the processor's instructions.
-    /// Without them, std's software AES reads its tables at addresses that
-    /// depend on the key and the data, within a cache line or two, as
-    /// `std.options.side_channels_mitigations` sets.
+    /// Without them, it computes AES bitsliced (`aes_soft.zig`), in
+    /// constant time and more slowly.
     pub const has_hardware_support = aes.has_hardware_support;
 
-    /// `encrypt` under `key`.
+    /// `encrypt` under `key`, which then overwrites the stack it used,
+    /// round keys and all (`stack.zig`).
     pub fn encrypt(key: [key_length]u8, dst: []u8, src: []const u8, iv: [block_length]u8) void {
+        stack.callThenBurn(burn_length, encryptInner, .{ key, dst, src, iv });
+    }
+
+    /// `decrypt` under `key`, which then overwrites the stack it used.
+    pub fn decrypt(key: [key_length]u8, dst: []u8, src: []const u8, iv: [block_length]u8) DecryptError!usize {
+        return stack.callThenBurn(burn_length, decryptInner, .{ key, dst, src, iv });
+    }
+
+    fn encryptInner(key: [key_length]u8, dst: []u8, src: []const u8, iv: [block_length]u8) void {
         cbc.encrypt(aes.AesEncryptCtx(aes.Aes256), .init(key), dst, src, iv);
     }
 
-    /// `decrypt` under `key`.
-    pub fn decrypt(key: [key_length]u8, dst: []u8, src: []const u8, iv: [block_length]u8) DecryptError!usize {
+    fn decryptInner(key: [key_length]u8, dst: []u8, src: []const u8, iv: [block_length]u8) DecryptError!usize {
         return cbc.decrypt(aes.AesDecryptCtx(aes.Aes256), .init(key), dst, src, iv);
     }
+
+    /// How many bytes of stack below their caller `encryptInner` and
+    /// `decryptInner` may write, which `encrypt` and `decrypt` overwrite
+    /// after them: the deepest that the test "aes256 burns the stack its
+    /// calls reach" measured in each optimize mode, on each build of the
+    /// kernel for x86-64 and on the native processor, with room to spare.
+    /// Software AES keeps a batch of sixteen blocks and fifteen packed
+    /// round keys on the stack, and goes deeper than AES-NI by far. On
+    /// 2026-12-15, with AES-NI the deepest was 11,345 bytes in Debug, 288
+    /// in ReleaseSafe, 336 in ReleaseFast and 4,144 in ReleaseSmall; in
+    /// software 56,185, 12,812, 12,768 and 9,208.
+    const burn_length = if (has_hardware_support) switch (builtin.mode) {
+        .debug => 16 * 1024,
+        .safe => 512,
+        .fast => 512,
+        .small => 5 * 1024,
+    } else switch (builtin.mode) {
+        .debug => 64 * 1024,
+        .safe => 16 * 1024,
+        .fast => 16 * 1024,
+        .small => 12 * 1024,
+    };
 };
 
 // zlinter-disable-next-line declaration_naming - a namespace naming itself, as std/mem.zig does with `const mem = @This();`
@@ -245,6 +277,19 @@ test "decrypt refuses padding that PKCS #7 does not allow" {
         }
     }
     try testing.expectError(error.InvalidPadding, decrypt(aes.AesDecryptCtx(aes.Aes256), dec, &out, out[0..15], iv));
+}
+
+test "aes256 burns the stack its calls reach" {
+    const key: [32]u8 = @splat(0x42);
+    const iv: [16]u8 = @splat(0x24);
+    // Long enough for the wide decryption of every build, and the narrow
+    // one after it.
+    const text: [300]u8 = @splat('t');
+    var ciphertext: [paddedLength(text.len)]u8 = undefined;
+    var plaintext: [ciphertext.len]u8 = undefined;
+    try stack.expectWithin(aes256.burn_length, aes256.encryptInner, .{ key, &ciphertext, &text, iv });
+    try stack.expectWithin(aes256.burn_length, aes256.decryptInner, .{ key, &plaintext, &ciphertext, iv });
+    try testing.expectEqualSlices(u8, &text, plaintext[0..text.len]);
 }
 
 test "aes256 is the cipher over its contexts" {

@@ -323,8 +323,8 @@ fn deriveResponseContext(
     var prk = HkdfSha256.extract(&salt, response_secret);
     defer std.crypto.secureZero(u8, &prk);
     var context: Context = .{ .key = undefined, .base_nonce = undefined };
-    HkdfSha256.expand(&context.key, "key", prk);
-    HkdfSha256.expand(&context.base_nonce, "nonce", prk);
+    HkdfSha256.expand(context.key.len, &context.key, "key", prk);
+    HkdfSha256.expand(context.base_nonce.len, &context.base_nonce, "nonce", prk);
     return context;
 }
 
