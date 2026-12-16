@@ -7,15 +7,44 @@
 //! or an address.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Fe = @import("field.zig").Fe;
 const edwards = @import("edwards.zig");
+const stack = @import("stack.zig");
 const IdentityElementError = std.crypto.errors.IdentityElementError;
+
+/// How many bytes of stack below their caller `scalarmultInner` and
+/// `recoverPublicKeyInner` may write, which `scalarmult` and
+/// `recoverPublicKey` overwrite after them (`stack.zig`), so that the
+/// ladder's last values, which give the shared secret, and the multiples
+/// of B that the scalar's digits selected do not outlive the call. The
+/// test "X25519 burns the stack its calls reach" measures the depth in each
+/// optimize mode and on each build of the kernel. On 2026-12-15, on each
+/// build for x86-64 and for the native processor, the deepest was
+/// `scalarmultInner`'s in Debug, 243,633 bytes, and `recoverPublicKeyInner`'s
+/// in the others: 2,416 in ReleaseSafe, 2,328 in ReleaseFast and 2,720 in
+/// ReleaseSmall.
+const burn_length = switch (builtin.mode) {
+    .debug => 288 * 1024,
+    .safe => 3072,
+    .fast => 3072,
+    .small => 4096,
+};
 
 /// Multiplies the point whose u coordinate `public_key` encodes by the
 /// clamped `secret_key`, as std's `X25519.scalarmult` does, top bit of
 /// the point ignored and all.
 pub fn scalarmult(secret_key: [32]u8, public_key: [32]u8) IdentityElementError![32]u8 {
-    return ladder(Fe.fromBytes(public_key), &secret_key, 255);
+    // A copy that this frame zeroes, since the inner call needs the key in
+    // memory, and a parameter's place in this frame, above the burn, would
+    // keep it after the call.
+    var s = secret_key;
+    defer std.crypto.secureZero(u8, &s);
+    return stack.callThenBurn(burn_length, scalarmultInner, .{ &s, public_key });
+}
+
+fn scalarmultInner(secret_key: *const [32]u8, public_key: [32]u8) IdentityElementError![32]u8 {
+    return ladder(Fe.fromBytes(public_key), secret_key, 255);
 }
 
 /// Takes the secret key by pointer, as std's `scalar.clamp` takes the
@@ -66,7 +95,14 @@ fn ladder(x1: Fe, secret_key: *const [32]u8, comptime bits: usize) IdentityEleme
 /// scalar times B from `edwards.mulBase`'s table, mapped to its Montgomery
 /// u = (1 + y) / (1 − y).
 pub fn recoverPublicKey(secret_key: [32]u8) [32]u8 {
+    // As in `scalarmult`.
     var s = secret_key;
+    defer std.crypto.secureZero(u8, &s);
+    return stack.callThenBurn(burn_length, recoverPublicKeyInner, .{&s});
+}
+
+fn recoverPublicKeyInner(secret_key: *const [32]u8) [32]u8 {
+    var s = secret_key.*;
     defer std.crypto.secureZero(u8, &s);
     std.crypto.ecc.Curve25519.scalar.clamp(&s);
     const p = edwards.mulBase(s);
@@ -155,4 +191,11 @@ test "recoverPublicKey gives std's X25519 public keys" {
         random.bytes(&secret);
         try testing.expectEqualSlices(u8, &X25519.recoverPublicKey(secret), &recoverPublicKey(secret));
     }
+}
+
+test "X25519 burns the stack its calls reach" {
+    const secret: [32]u8 = @splat(0x77);
+    const public = recoverPublicKey(@splat(0x42));
+    try stack.expectWithin(burn_length, scalarmultInner, .{ &secret, public });
+    try stack.expectWithin(burn_length, recoverPublicKeyInner, .{&secret});
 }

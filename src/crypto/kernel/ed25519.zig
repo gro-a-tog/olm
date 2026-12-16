@@ -28,53 +28,45 @@ const scalar = StdEdwards25519.scalar;
 const edwards = @import("edwards.zig");
 const Edwards25519 = edwards.Edwards25519;
 const Fe = @import("field.zig").Fe;
+const stack = @import("stack.zig");
 
-/// How much of the stack `scrubStack` zeroes below the frames of `sign`
-/// and `publicKey`: more than twice what their work writes
-/// there in each release mode, under 3.1 KiB, and more than it writes in
-/// a debug build, about 145 KiB, whose frames hold every temporary. The
-/// probe in `.audit/probes/crypto-review/ed25519` measures it, and the
-/// last test in this file fails if a secret outlives the scrub.
-const scrub_length = if (builtin.mode == .debug) 256 * 1024 else 8 * 1024;
-
-/// Zeroes the `scrub_length` bytes of stack below its caller's frame,
-/// where the functions its caller called kept their locals, which nothing
-/// zeroed when they returned: std's `scalar.reduce64` and `scalar.mulAdd`
-/// leave the nonce there, which with the signature gives the secret
-/// scalar, and `edwards.mulBase` the multiples it selected by the digits
-/// of its scalar. std has nothing that does this; libsodium's
-/// `sodium_stackzero` does.
-noinline fn scrubStack() void {
-    var region: [scrub_length]u8 = undefined;
-    std.crypto.secureZero(u8, &region);
-}
+/// How many bytes of stack below their caller `signInner` and
+/// `publicKeyInner` may write, which `sign` and `publicKey` overwrite after
+/// them (`stack.zig`), so that no nonce outlives a signature: std's
+/// `scalar.reduce64` and `scalar.mulAdd` leave it in their frames, and with
+/// the signature it gives the secret scalar, and `edwards.mulBase` leaves
+/// the multiples its scalar's digits selected. The test "signing and making
+/// a public key burn the stack they reach" measures the depth in each
+/// optimize mode and on each build of the kernel. On 2026-12-15, on each
+/// build for x86-64 and for the native processor, the deepest was
+/// `signInner`'s: 148,113 bytes in Debug, 3,168 in ReleaseSafe, 3,064 in
+/// ReleaseFast and 3,440 in ReleaseSmall.
+const burn_length = switch (builtin.mode) {
+    .debug => 192 * 1024,
+    .safe => 4096,
+    .fast => 4096,
+    .small => 5 * 1024,
+};
 
 /// The public key of a clamped scalar, or of one reduced modulo the order.
 /// The scalar comes by pointer, as `sign`'s key does, so that no frame
-/// above the stack that `scrubStack` zeroes holds a copy of it, as a safe
-/// build's frame holds an array passed by value.
+/// above the stack that `stack.burn` overwrites holds a copy of it, as a
+/// safe build's frame holds an array passed by value.
 pub fn publicKey(secret_scalar: *const [32]u8) [32]u8 {
-    defer scrubStack();
-    return publicKeyInner(secret_scalar);
+    return stack.callThenBurn(burn_length, publicKeyInner, .{secret_scalar});
 }
 
-/// `publicKey`'s work, in a frame of its own below `publicKey`'s, as
-/// std/debug.zig puts `captureCurrentStackTraceInner` below
-/// `captureCurrentStackTrace`, so that `scrubStack` reaches all of it.
-noinline fn publicKeyInner(secret_scalar: *const [32]u8) [32]u8 {
+fn publicKeyInner(secret_scalar: *const [32]u8) [32]u8 {
     return edwards.mulBase(secret_scalar.*).toBytes();
 }
 
 /// Signs `msg` with the expanded `secret_key`, the clamped scalar then the
 /// prefix of each nonce, deterministically, as RFC 8032 and libolm do.
 pub fn sign(secret_key: *const [64]u8, public_key: [32]u8, msg: []const u8) [64]u8 {
-    defer scrubStack();
-    return signInner(secret_key, &public_key, msg);
+    return stack.callThenBurn(burn_length, signInner, .{ secret_key, &public_key, msg });
 }
 
-/// `sign`'s work, in a frame of its own below `sign`'s, which
-/// `scrubStack` zeroes with what the calls below it left.
-noinline fn signInner(secret_key: *const [64]u8, public_key: *const [32]u8, msg: []const u8) [64]u8 {
+fn signInner(secret_key: *const [64]u8, public_key: *const [32]u8, msg: []const u8) [64]u8 {
     var h = Sha512.init(.{});
     h.update(secret_key[32..64]);
     h.update(msg);
@@ -548,14 +540,14 @@ inline fn stackBelow(sp: usize) *volatile [window_length]u8 {
     return @ptrFromInt(sp - window_length);
 }
 
-fn expectNoCopy(stack: []const u8, secrets: []const []const u8) !void {
-    for (secrets) |secret| try testing.expect(std.mem.find(u8, stack, secret) == null);
+fn expectNoCopy(saved: []const u8, secrets: []const []const u8) !void {
+    for (secrets) |secret| try testing.expect(std.mem.find(u8, saved, secret) == null);
 }
 
 test "signing and making a public key leave no copy of a secret on the stack" {
     if (@import("builtin").cpu.arch != .x86_64) return error.SkipZigTest;
-    const stack = try testing.allocator.create([window_length]u8);
-    defer testing.allocator.destroy(stack);
+    const saved = try testing.allocator.create([window_length]u8);
+    defer testing.allocator.destroy(saved);
     var expanded: [64]u8 = undefined;
     Sha512.hash("a key whose nonce must not outlive its signature", &expanded, .{});
     scalar.clamp(expanded[0..32]);
@@ -576,13 +568,22 @@ test "signing and making a public key leave no copy of a secret on the stack" {
     const sp = stackPointer();
     for (stackBelow(sp)) |*byte| byte.* = 0;
     const signature = sign(&expanded, public_key, msg);
-    for (stack, stackBelow(sp)) |*to, from| to.* = from;
+    for (saved, stackBelow(sp)) |*to, from| to.* = from;
     std.mem.doNotOptimizeAway(&signature);
-    try expectNoCopy(stack, &.{ expanded[0..32], expanded[32..64], &nonce64, &nonce_state, &nonce });
+    try expectNoCopy(saved, &.{ expanded[0..32], expanded[32..64], &nonce64, &nonce_state, &nonce });
 
     for (stackBelow(sp)) |*byte| byte.* = 0;
     const again = publicKey(expanded[0..32]);
-    for (stack, stackBelow(sp)) |*to, from| to.* = from;
+    for (saved, stackBelow(sp)) |*to, from| to.* = from;
     std.mem.doNotOptimizeAway(&again);
-    try expectNoCopy(stack, &.{expanded[0..32]});
+    try expectNoCopy(saved, &.{expanded[0..32]});
+}
+
+test "signing and making a public key burn the stack they reach" {
+    var expanded: [64]u8 = undefined;
+    Sha512.hash("a key whose nonce must not outlive its signature", &expanded, .{});
+    scalar.clamp(expanded[0..32]);
+    const public_key = publicKey(expanded[0..32]);
+    try stack.expectWithin(burn_length, signInner, .{ &expanded, &public_key, "a message to sign" });
+    try stack.expectWithin(burn_length, publicKeyInner, .{expanded[0..32]});
 }
