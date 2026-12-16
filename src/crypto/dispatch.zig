@@ -39,7 +39,7 @@ const x86_64_v3_sha = if (is_x86_64) @import("kernel_x86_64_v3_sha") else portab
 /// table, so the levels count from 0 and fill a word: the table is then
 /// indexed by the level as it was loaded, with no subtraction and no
 /// widening, and a call costs no more than it did with three levels.
-const Level = enum(usize) {
+pub const Level = enum(usize) {
     target = 0,
     x86_64_v2_aes = 1,
     x86_64_v3 = 2,
@@ -68,6 +68,11 @@ else if (std.Target.x86.featureSetHasAll(builtin.cpu.features, v2_aes_features))
     .x86_64_v2_aes
 else
     .target;
+
+/// Whether every build of the kernel that may run computes AES with the
+/// processor's instructions: the target's does when the target has them,
+/// and the builds above it all do.
+pub const has_hardware_aes = portable.aes_cbc.aes256.has_hardware_support;
 
 /// The build that serves `wanted`: the target's for every level the target
 /// has already.
@@ -102,6 +107,34 @@ fn detect() Level {
     const found = processorLevel();
     detected.store(@backingInt(found), .monotonic);
     return found;
+}
+
+/// Room for every level, for `testedLevels`.
+pub const LevelBuffer = [@typeInfo(Level).@"enum".field_names.len]Level;
+
+/// For tests that must hold on each build of the kernel, as the depth of
+/// each public call must (`stack.expectWithin`): the levels whose builds
+/// the processor runs, lowest first. The target's own build serves every
+/// level the target has, so it comes once, as the target's level.
+pub fn testedLevels(buffer: *LevelBuffer) []const Level {
+    if (!builtin.is_test) @compileError("not testing");
+    buffer[0] = target_level;
+    if (target_level == .x86_64_v3_sha) return buffer[0..1];
+    const runnable = processorLevel();
+    var count: usize = 1;
+    for (@backingInt(target_level) + 1..@backingInt(runnable) + 1) |above| {
+        buffer[count] = @fromBackingInt(above);
+        count += 1;
+    }
+    return buffer[0..count];
+}
+
+/// For tests: makes the calls take the build of `wanted`, one of
+/// `testedLevels`, or for null the processor's own again.
+pub fn useLevel(wanted: ?Level) void {
+    if (!builtin.is_test) @compileError("not testing");
+    const chosen = wanted orelse processorLevel();
+    detected.store(@backingInt(chosen), .monotonic);
 }
 
 /// The highest level whose features the processor has, and whose vector
@@ -181,8 +214,9 @@ pub const IdentityElementError = std.crypto.errors.IdentityElementError;
 pub const VerifyError = error{SignatureVerificationFailed};
 pub const DecodeError = error{InvalidCharacter};
 
-/// The Ed25519 public key of a clamped or reduced scalar.
-pub fn ed25519PublicKey(secret_scalar: [32]u8) [32]u8 {
+/// The Ed25519 public key of a clamped or reduced scalar, which comes by
+/// pointer so that no frame here holds a copy of it.
+pub fn ed25519PublicKey(secret_scalar: *const [32]u8) [32]u8 {
     return switch (level()) {
         inline else => |l| Kernel(l).ed25519.publicKey(secret_scalar),
     };
@@ -195,7 +229,8 @@ pub fn ed25519Sign(secret_key: *const [64]u8, public_key: [32]u8, msg: []const u
     };
 }
 
-/// Strict Ed25519 verification, as std's `verifyStrict`.
+/// Strict Ed25519 verification, as ed25519-dalek's `verify_strict`, which
+/// vodozemac calls.
 pub fn ed25519Verify(public_key: [32]u8, msg: []const u8, signature: [64]u8) VerifyError!void {
     return switch (level()) {
         inline else => |l| Kernel(l).ed25519.verify(public_key, msg, signature),
@@ -217,11 +252,11 @@ pub const batch_key_alignment = portable.ed25519.batch_key_bytes.alignment;
 
 comptime {
     for ([_]type{ x86_64_v2_aes, x86_64_v3, x86_64_v3_sha }) |kernel| {
-        std.debug.assert(kernel.ed25519.PublicKey.decoded_length == decoded_key_length);
-        std.debug.assert(kernel.hmac.state_bytes.length == hmac_state_length);
-        std.debug.assert(kernel.hmac.state_bytes.alignment == hmac_state_alignment);
-        std.debug.assert(kernel.ed25519.batch_key_bytes.length == batch_key_length);
-        std.debug.assert(kernel.ed25519.batch_key_bytes.alignment == batch_key_alignment);
+        std.lang.assert(kernel.ed25519.PublicKey.decoded_length == decoded_key_length);
+        std.lang.assert(kernel.hmac.state_bytes.length == hmac_state_length);
+        std.lang.assert(kernel.hmac.state_bytes.alignment == hmac_state_alignment);
+        std.lang.assert(kernel.ed25519.batch_key_bytes.length == batch_key_length);
+        std.lang.assert(kernel.ed25519.batch_key_bytes.alignment == batch_key_alignment);
     }
 }
 
@@ -333,15 +368,15 @@ pub fn hkdfExtract(salt: []const u8, ikm: []const u8) [32]u8 {
     };
 }
 
-pub fn hkdfExpand(out: []u8, ctx: []const u8, prk: [32]u8) void {
+pub fn hkdfExpand(comptime length: usize, out: *[length]u8, ctx: []const u8, prk: [32]u8) void {
     return switch (level()) {
-        inline else => |l| Kernel(l).hmac.HkdfSha256.expand(out, ctx, prk),
+        inline else => |l| Kernel(l).hmac.HkdfSha256.expand(length, out, ctx, prk),
     };
 }
 
-pub fn hkdfDerive(out: []u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
+pub fn hkdfDerive(comptime length: usize, out: *[length]u8, salt: []const u8, ikm: []const u8, ctx: []const u8) void {
     return switch (level()) {
-        inline else => |l| Kernel(l).hmac.HkdfSha256.derive(out, salt, ikm, ctx),
+        inline else => |l| Kernel(l).hmac.HkdfSha256.derive(length, out, salt, ikm, ctx),
     };
 }
 
@@ -368,16 +403,28 @@ pub fn aes256CbcDecrypt(key: [32]u8, dst: []u8, src: []const u8, iv: [16]u8) Aes
 }
 
 test "each build the processor can run agrees with the target's" {
-    if (target_level == .x86_64_v3_sha) return error.SkipZigTest;
-    const chosen = level();
-    inline for (.{ Level.x86_64_v2_aes, Level.x86_64_v3, Level.x86_64_v3_sha }) |l| {
-        if (@backingInt(l) > @backingInt(target_level) and @backingInt(l) <= @backingInt(chosen)) {
-            try expectSameAsTarget(Kernel(l));
+    // The builds themselves, not `Kernel`'s choice among them, which is the
+    // target's own build for each level the target has: on a target with
+    // the SHA extensions that would compare the target's build with
+    // itself. Other architectures have only the target's build.
+    if (!is_x86_64) return error.SkipZigTest;
+    const runnable = processorLevel();
+    var compared: usize = 0;
+    inline for (.{
+        .{ Level.x86_64_v2_aes, x86_64_v2_aes },
+        .{ Level.x86_64_v3, x86_64_v3 },
+        .{ Level.x86_64_v3_sha, x86_64_v3_sha },
+    }) |build| {
+        if (@backingInt(build[0]) <= @backingInt(runnable)) {
+            try expectSameAsTarget(build[1]);
+            compared += 1;
         }
     }
+    // A processor without AES-NI runs no build but the target's.
+    if (compared == 0) return error.SkipZigTest;
 }
 
-fn expectSameAsTarget(comptime kernel: type) !void {
+fn expectSameAsTarget(comptime Candidate: type) !void {
     const testing = std.testing;
     var prng: std.Random.DefaultPrng = .init(0xd15);
     const random = prng.random();
@@ -387,41 +434,47 @@ fn expectSameAsTarget(comptime kernel: type) !void {
         var expanded: [64]u8 = undefined;
         random.bytes(&expanded);
         std.crypto.ecc.Edwards25519.scalar.clamp(expanded[0..32]);
-        const public_key = portable.ed25519.publicKey(expanded[0..32].*);
-        try testing.expectEqual(public_key, kernel.ed25519.publicKey(expanded[0..32].*));
+        const public_key = portable.ed25519.publicKey(expanded[0..32]);
+        try testing.expectEqual(public_key, Candidate.ed25519.publicKey(expanded[0..32]));
         const signature = portable.ed25519.sign(&expanded, public_key, &secret);
-        try testing.expectEqual(signature, kernel.ed25519.sign(&expanded, public_key, &secret));
-        try kernel.ed25519.verify(public_key, &secret, signature);
+        try testing.expectEqual(signature, Candidate.ed25519.sign(&expanded, public_key, &secret));
+        try Candidate.ed25519.verify(public_key, &secret, signature);
         const other = portable.x25519.recoverPublicKey(secret);
-        try testing.expectEqual(other, kernel.x25519.recoverPublicKey(secret));
-        try testing.expectEqual(try portable.x25519.scalarmult(secret, other), try kernel.x25519.scalarmult(secret, other));
+        try testing.expectEqual(other, Candidate.x25519.recoverPublicKey(secret));
+        try testing.expectEqual(try portable.x25519.scalarmult(secret, other), try Candidate.x25519.scalarmult(secret, other));
 
         var raw: [100]u8 = undefined;
         random.bytes(&raw);
         var a: [portable.base64.encodedLength(100)]u8 = undefined;
         var b: [portable.base64.encodedLength(100)]u8 = undefined;
         portable.base64.encode(&a, &raw);
-        kernel.base64.encode(&b, &raw);
+        Candidate.base64.encode(&b, &raw);
         try testing.expectEqualSlices(u8, &a, &b);
 
-        try testing.expectEqual(portable.hmac.sha256(&raw), kernel.hmac.sha256(&raw));
+        try testing.expectEqual(portable.hmac.sha256(&raw), Candidate.hmac.sha256(&raw));
         var mac_a: [32]u8 = undefined;
         var mac_b: [32]u8 = undefined;
         portable.hmac.HmacSha256.create(&mac_a, &raw, &secret);
-        kernel.hmac.HmacSha256.create(&mac_b, &raw, &secret);
+        Candidate.hmac.HmacSha256.create(&mac_b, &raw, &secret);
         try testing.expectEqual(mac_a, mac_b);
         var okm_a: [80]u8 = undefined;
         var okm_b: [80]u8 = undefined;
-        portable.hmac.HkdfSha256.derive(&okm_a, "", &secret, "OLM_KEYS");
-        kernel.hmac.HkdfSha256.derive(&okm_b, "", &secret, "OLM_KEYS");
+        portable.hmac.HkdfSha256.derive(okm_a.len, &okm_a, "", &secret, "OLM_KEYS");
+        Candidate.hmac.HkdfSha256.derive(okm_b.len, &okm_b, "", &secret, "OLM_KEYS");
         try testing.expectEqual(okm_a, okm_b);
 
-        var cipher_a: [portable.aes_cbc.paddedLength(100)]u8 = undefined;
-        var cipher_b: [portable.aes_cbc.paddedLength(100)]u8 = undefined;
-        portable.aes_cbc.aes256.encrypt(secret, &cipher_a, &raw, okm_a[0..16].*);
-        kernel.aes_cbc.aes256.encrypt(secret, &cipher_b, &raw, okm_a[0..16].*);
+        // Long enough for the wide decryption of every build: groups of 16
+        // blocks in software and of 8 with AES-NI.
+        var long: [300]u8 = undefined;
+        random.bytes(&long);
+        var cipher_a: [portable.aes_cbc.paddedLength(long.len)]u8 = undefined;
+        var cipher_b: [portable.aes_cbc.paddedLength(long.len)]u8 = undefined;
+        portable.aes_cbc.aes256.encrypt(secret, &cipher_a, &long, okm_a[0..16].*);
+        Candidate.aes_cbc.aes256.encrypt(secret, &cipher_b, &long, okm_a[0..16].*);
         try testing.expectEqualSlices(u8, &cipher_a, &cipher_b);
-        const n = try kernel.aes_cbc.aes256.decrypt(secret, &cipher_b, &cipher_b, okm_a[0..16].*);
-        try testing.expectEqualSlices(u8, &raw, cipher_b[0..n]);
+        const n = try Candidate.aes_cbc.aes256.decrypt(secret, &cipher_b, &cipher_b, okm_a[0..16].*);
+        try testing.expectEqualSlices(u8, &long, cipher_b[0..n]);
+        const m = try portable.aes_cbc.aes256.decrypt(secret, &cipher_a, &cipher_a, okm_a[0..16].*);
+        try testing.expectEqualSlices(u8, &long, cipher_a[0..m]);
     }
 }

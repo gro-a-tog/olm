@@ -1,6 +1,9 @@
 //! AES-256 for this build of the kernel: std's AES-NI code
 //! (std/crypto/aes/aesni.zig), cut to AES-256, when this build's processor
-//! has AES, and std's AES (std/crypto/aes.zig) otherwise.
+//! has AES; std's AES (std/crypto/aes.zig) when std computes it with the
+//! processor's instructions, as on AArch64 with its AES; and otherwise the
+//! kernel's copy of std's software AES (`aes_soft.zig`), which sets a key
+//! up in constant time where std's does not.
 //!
 //! std chooses its AES once for the whole program, by the target of the
 //! program's root module, so a library built for the baseline processor
@@ -20,6 +23,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const soft = @import("aes_soft.zig");
 
 /// Whether this build computes AES with the processor's instructions.
 pub const has_hardware_support = has_aesni or std.crypto.core.aes.has_hardware_support;
@@ -31,9 +35,16 @@ const has_aesni = builtin.cpu.arch == .x86_64 and builtin.zig_backend != .stage2
 /// in the SSE one.
 const has_avx = builtin.cpu.has(.x86, .avx);
 
-pub const Aes256 = if (has_aesni) aesni.Aes256 else std.crypto.core.aes.Aes256;
-pub const AesEncryptCtx = if (has_aesni) aesni.AesEncryptCtx else std.crypto.core.aes.AesEncryptCtx;
-pub const AesDecryptCtx = if (has_aesni) aesni.AesDecryptCtx else std.crypto.core.aes.AesDecryptCtx;
+/// The AES of the other builds: std's when std's is in hardware, and the
+/// kernel's constant-time copy of std's software AES otherwise.
+const fallback = if (std.crypto.core.aes.has_hardware_support) std.crypto.core.aes else soft;
+
+// zlinter-disable-next-line declaration_naming - a type that comptime chooses, which the rule takes for a value
+pub const Aes256 = if (has_aesni) aesni.Aes256 else fallback.Aes256;
+// zlinter-disable-next-line declaration_naming - a type that comptime chooses, which the rule takes for a value
+pub const AesEncryptCtx = if (has_aesni) aesni.AesEncryptCtx else fallback.AesEncryptCtx;
+// zlinter-disable-next-line declaration_naming - a type that comptime chooses, which the rule takes for a value
+pub const AesDecryptCtx = if (has_aesni) aesni.AesDecryptCtx else fallback.AesDecryptCtx;
 
 const aesni = struct {
     /// A single AES block.
@@ -247,7 +258,7 @@ const aesni = struct {
 
     /// A context to perform encryption using the standard AES key schedule.
     pub fn AesEncryptCtx(comptime Aes: type) type {
-        comptime std.debug.assert(Aes == aesni.Aes256);
+        comptime std.lang.assert(Aes == aesni.Aes256);
         const rounds = Aes.rounds;
 
         return struct {
@@ -276,7 +287,7 @@ const aesni = struct {
 
     /// A context to perform decryption using the standard AES key schedule.
     pub fn AesDecryptCtx(comptime Aes: type) type {
-        comptime std.debug.assert(Aes == aesni.Aes256);
+        comptime std.lang.assert(Aes == aesni.Aes256);
         const rounds = Aes.rounds;
 
         return struct {
@@ -320,6 +331,7 @@ const aesni = struct {
     pub const Aes256 = struct {
         pub const key_bits: usize = 256;
         pub const rounds = ((key_bits - 64) / 32 + 8);
+        // zlinter-disable-next-line declaration_naming - std's block modes read `block`, as std/crypto/aes/aesni.zig names it
         pub const block = Block;
 
         /// Create a new context for encryption.

@@ -39,8 +39,8 @@ pub fn encrypt(
     src: []const u8,
     iv: [block_length]u8,
 ) void {
-    comptime std.debug.assert(BlockCipher.block_length == block_length);
-    std.debug.assert(dst.len == paddedLength(src.len));
+    comptime std.lang.assert(BlockCipher.block_length == block_length);
+    std.lang.assert(dst.len == paddedLength(src.len));
     var chain = iv;
     var block: [block_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &block);
@@ -78,9 +78,9 @@ pub fn decrypt(
     src: []const u8,
     iv: [block_length]u8,
 ) DecryptError!usize {
-    comptime std.debug.assert(BlockCipher.block_length == block_length);
+    comptime std.lang.assert(BlockCipher.block_length == block_length);
     if (src.len == 0 or src.len % block_length != 0) return error.InvalidPadding;
-    std.debug.assert(dst.len >= src.len);
+    std.lang.assert(dst.len >= src.len);
 
     const wide_count = BlockCipher.block.parallel.optimal_parallel_blocks;
     const wide_length = wide_count * block_length;
@@ -128,9 +128,8 @@ pub fn decrypt(
 pub const aes256 = struct {
     pub const key_length = aes.Aes256.key_bits / 8;
     /// Whether this build computes AES with the processor's instructions.
-    /// Without them, std's software AES reads its tables at addresses that
-    /// depend on the key and the data, within a cache line or two, as
-    /// `std.options.side_channels_mitigations` sets.
+    /// Without them, it computes AES bitsliced (`aes_soft.zig`), in
+    /// constant time and more slowly.
     pub const has_hardware_support = aes.has_hardware_support;
 
     /// `encrypt` under `key`.
@@ -144,6 +143,7 @@ pub const aes256 = struct {
     }
 };
 
+// zlinter-disable-next-line declaration_naming - a namespace naming itself, as std/mem.zig does with `const mem = @This();`
 const cbc = @This();
 
 /// 0xff when `x` is zero, else 0, without a branch.

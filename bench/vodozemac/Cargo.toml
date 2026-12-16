@@ -11,10 +11,20 @@ publish = false
 # libolm's PK encryption, which vodozemac keeps behind a feature for its
 # flawed MAC; the interop step and the benchmark measure it.
 vodozemac = { version = "=0.12.0", features = ["insecure-pk-encryption"] }
+# vodozemac's own pickles are JSON; the interop test edits one to give
+# vodozemac a session of version 2 in a state of ours.
+serde_json = { version = "1", optional = true }
 
 [features]
-# Links this library's static C library into the interop binary.
-interop = []
+# Links this library's static C library, and the exports of its Zig API
+# for the test, into the interop binary. It turns on vodozemac's version 2
+# of Olm and Megolm, which the interop test checks, for that binary alone:
+# the benchmark measures vodozemac as matrix-rust-sdk builds it.
+interop = ["dep:serde_json", "vodozemac/experimental-session-config"]
+# The same version 2 for the benchmark's measures of it, in a program of
+# its own, bench-v2, since the feature changes version 1 too
+# (src/bin/bench-v2.rs).
+session-v2 = ["vodozemac/experimental-session-config"]
 
 [[bin]]
 name = "interop"
@@ -22,6 +32,10 @@ required-features = ["interop"]
 
 [[bin]]
 name = "bench"
+
+[[bin]]
+name = "bench-v2"
+required-features = ["session-v2"]
 
 [profile.release]
 # vodozemac at its fastest: one unit, whole-program optimization.

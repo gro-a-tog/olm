@@ -4,9 +4,16 @@
 
 For each measure and program it gives the median and the range over the
 rounds of the instructions of one operation and its time, and beside them
-how ours compares with vodozemac. The measures that decrypt several
+how ours compares with vodozemac: in instructions with its native build,
+and in time with the faster of its native and generic builds, since the
+native one stalls in SHA-256 on some processors. The measures that decrypt several
 messages in each operation, megolm-each-<n> and megolm-batch-<n>, go in
 tables of their own, per message. Then the memory a session keeps.
+
+A program that lacks a measure, such as libolm and our C API for the
+parts of vodozemac that libolm lacks, prints `none` for it, and run.sh
+records no row; its cell, and the ratio when ours or vodozemac's is
+missing, show "—".
 """
 
 import csv
@@ -17,12 +24,13 @@ from pathlib import Path
 
 MANY = re.compile(r"^megolm-(each|batch)-(\d+)$")
 
-PROGRAMS = ["olm", "olm-c", "libolm", "vodozemac"]
+PROGRAMS = ["olm", "olm-c", "libolm", "vodozemac", "vodozemac-generic"]
 TITLES = {
     "olm": "ours, Zig",
     "olm-c": "ours, C API",
     "libolm": "libolm 3.2.16",
     "vodozemac": "vodozemac 0.12.0",
+    "vodozemac-generic": "vodozemac 0.12.0, generic x86-64",
 }
 
 
@@ -49,8 +57,13 @@ def table(measures, results, key, show, unit):
             values = [r[key] for r in results.get((measure, program), [])]
             row.append(cell(values, show) if values else "—")
         ours = [r[key] for r in results.get((measure, "olm"), [])]
-        theirs = [r[key] for r in results.get((measure, "vodozemac"), [])]
-        ratio = f"{statistics.median(ours) / statistics.median(theirs):.2f}" if ours and theirs else "—"
+        # Time goes against the faster of vodozemac's builds, since its
+        # native build stalls in SHA-256 on some processors; instructions
+        # against its native build alone.
+        builds = ["vodozemac", "vodozemac-generic"] if key == "ns" else ["vodozemac"]
+        theirs = [[r[key] for r in results.get((measure, b), [])] for b in builds]
+        best = min((statistics.median(values) for values in theirs if values), default=None)
+        ratio = f"{statistics.median(ours) / best:.2f}" if ours and best else "—"
         print(f"| {measure} | " + " | ".join(row) + f" | {ratio} |")
     print()
 
@@ -83,6 +96,8 @@ def main():
             )
 
     print(f"Median (min–max) of {len(rounds)} runs. Instructions are user-space, by `perf stat`.")
+    print("The ratio of instructions is against vodozemac's native build, and the ratio of time against")
+    print("the faster of its native and generic builds for each measure.")
     print()
     single = [m for m in measures if not MANY.match(m)]
     many = [m for m in measures if MANY.match(m)]

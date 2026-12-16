@@ -6,7 +6,8 @@
 pub const Ratchet = @import("megolm/Ratchet.zig");
 pub const OutboundSession = @import("megolm/OutboundSession.zig");
 pub const InboundSession = @import("megolm/InboundSession.zig");
-const ed25519 = @import("crypto/ed25519.zig");
+const ed25519 = @import("crypto/ed25519.zig").With(.caller);
+const base64 = @import("base64.zig").With(.caller);
 
 /// A message of a batch across sessions, for `decryptBatch`.
 pub const BatchItem = struct {
@@ -27,7 +28,7 @@ pub const BatchItem = struct {
 /// each message is decrypted in the order given, so that every result,
 /// and every session, is what one `decrypt` after another would leave.
 /// The messages of a session need not be next to each other.
-pub fn decryptBatch(items: []BatchItem) void {
+pub inline fn decryptBatch(items: []BatchItem) void {
     const Each = struct {
         pub fn sessionOf(_: @This(), item: *const BatchItem) *InboundSession {
             return item.session;
@@ -44,6 +45,7 @@ test {
 
 const std = @import("std");
 const testing = std.testing;
+const vodozemac = @import("pickle/vectors.zig");
 
 /// A message and the buffer it lives in.
 const Sent = struct {
@@ -382,4 +384,153 @@ test "a batch reports each kind of failure as decrypt does, and moves the ratche
     var items = [_]BatchItem{.{ .session = &case.batched[case.senders[0]], .message = case.message(0), .out = &out }};
     decryptBatch(&items);
     try testing.expectError(error.NoSpaceLeft, items[0].result);
+}
+
+test "a session of version 2 keeps its whole MAC, and a session of the other version refuses its messages" {
+    var outbound: OutboundSession = .generateDeterministicWithVersion(@splat(9), .v2);
+    defer outbound.deinit();
+    const key = outbound.sessionKey();
+    const sent = try send(&outbound, "whole MAC");
+    try testing.expectEqual(4, sent.bytes()[0]);
+    var v1_outbound: OutboundSession = .generateDeterministic(@splat(9));
+    defer v1_outbound.deinit();
+    try testing.expectEqual(v1_outbound.encryptedLength(9) + 24, outbound.encryptedLength(9));
+
+    var inbound: InboundSession = try .initWithVersion(&key, .v2);
+    defer inbound.deinit();
+    try expectReceived(&inbound, &sent, 0, "whole MAC");
+
+    var out: [256]u8 = undefined;
+    var v1: InboundSession = try .init(&key);
+    defer v1.deinit();
+    try testing.expectError(error.BadMessageVersion, v1.decrypt(sent.bytes(), &out));
+    var imported: InboundSession = try .importWithVersion(&(try inbound.exportAt(0)), .v2);
+    defer imported.deinit();
+    try expectReceived(&imported, &sent, 0, "whole MAC");
+
+    var pickled: [InboundSession.pickled_length]u8 = undefined;
+    try testing.expectError(error.UnsupportedVersion, inbound.pickle("key", &pickled));
+    var outbound_pickled: [OutboundSession.pickled_length]u8 = undefined;
+    try testing.expectError(error.UnsupportedVersion, outbound.pickle("key", &outbound_pickled));
+}
+
+test "two copies of one session order by their first index, and merge into the better" {
+    var outbound: OutboundSession = .generateDeterministic(@splat(10));
+    defer outbound.deinit();
+    var full: InboundSession = try .init(&outbound.sessionKey());
+    defer full.deinit();
+    var sent: [5]Sent = undefined;
+    for (&sent) |*s| s.* = try send(&outbound, "message");
+    // The full copy has moved its latest ratchet past the other's start.
+    try expectReceived(&full, &sent[4], 4, "message");
+    var later: InboundSession = try .import(&(try full.exportAt(3)));
+    defer later.deinit();
+
+    try testing.expectEqual(.lt, full.order(&later));
+    try testing.expectEqual(.gt, later.order(&full));
+    try testing.expectEqual(.eq, later.order(&later));
+
+    var merged = later.merge(&full).?;
+    defer merged.deinit();
+    try testing.expectEqual(0, merged.firstKnownIndex());
+    try testing.expect(merged.is_verified);
+    try expectReceived(&merged, &sent[1], 1, "message");
+
+    // Another session, the same session under another version, and a copy
+    // whose ratchet is not the session's are no copies of it.
+    var other_outbound: OutboundSession = .generateDeterministic(@splat(11));
+    defer other_outbound.deinit();
+    var other: InboundSession = try .init(&other_outbound.sessionKey());
+    defer other.deinit();
+    try testing.expectEqual(null, full.order(&other));
+    try testing.expectEqual(null, full.merge(&other));
+    var v2: InboundSession = try .importWithVersion(&(try full.exportAt(3)), .v2);
+    defer v2.deinit();
+    try testing.expectEqual(null, full.order(&v2));
+    var forged_key = try full.exportAt(3);
+    forged_key[5] ^= 1;
+    var forged: InboundSession = try .import(&forged_key);
+    defer forged.deinit();
+    try testing.expectEqual(null, full.order(&forged));
+    try testing.expectEqual(null, forged.order(&full));
+}
+
+test "a session advanced to an index no longer decrypts what came before it" {
+    var outbound: OutboundSession = .generateDeterministic(@splat(12));
+    defer outbound.deinit();
+    var inbound: InboundSession = try .init(&outbound.sessionKey());
+    defer inbound.deinit();
+    var sent: [4]Sent = undefined;
+    for (&sent) |*s| s.* = try send(&outbound, "message");
+    inbound.advanceTo(2);
+    try testing.expectEqual(2, inbound.firstKnownIndex());
+    inbound.advanceTo(1);
+    try testing.expectEqual(2, inbound.firstKnownIndex());
+    var out: [256]u8 = undefined;
+    try testing.expectError(error.UnknownMessageIndex, inbound.decrypt(sent[1].bytes(), &out));
+    try expectReceived(&inbound, &sent[3], 3, "message");
+    try expectReceived(&inbound, &sent[2], 2, "message");
+}
+
+test "group sessions pickle in vodozemac's format as vodozemac does, byte for byte, and read its pickles" {
+    var seed: [OutboundSession.seed_length]u8 = undefined;
+    for (&seed, 0..) |*byte, i| byte.* = @truncate(i * 7 + 3);
+    var buffer: [2048]u8 = undefined;
+
+    var outbound: OutboundSession = .generateDeterministic(seed);
+    defer outbound.deinit();
+    for (0..3) |_| outbound.ratchet.advance();
+    try expectPickleJson(OutboundSession, &outbound, vodozemac.group_v1);
+    var outbound_v2: OutboundSession = .generateDeterministicWithVersion(seed, .v2);
+    defer outbound_v2.deinit();
+    for (0..3) |_| outbound_v2.ratchet.advance();
+    try expectPickleJson(OutboundSession, &outbound_v2, vodozemac.group_v2);
+    // libolm's pickle keeps no seed, so vodozemac's has the expansion.
+    var outbound_from_libolm = try OutboundSession.unpickle(vodozemac.libolm_key, try outbound.pickle(vodozemac.libolm_key, &buffer));
+    defer outbound_from_libolm.deinit();
+    try expectPickleJson(OutboundSession, &outbound_from_libolm, vodozemac.group_from_libolm);
+
+    var inbound: InboundSession = try .init(&outbound.sessionKey());
+    defer inbound.deinit();
+    try expectPickleJson(InboundSession, &inbound, vodozemac.inbound);
+    var inbound_from_libolm = try InboundSession.unpickle(vodozemac.libolm_key, try inbound.pickle(vodozemac.libolm_key, &buffer));
+    defer inbound_from_libolm.deinit();
+    try expectPickleJson(InboundSession, &inbound_from_libolm, vodozemac.inbound_from_libolm);
+    var imported: InboundSession = try .import(&try inbound.exportAt(5));
+    defer imported.deinit();
+    try expectPickleJson(InboundSession, &imported, vodozemac.inbound_imported);
+
+    // What vodozemac wrote back reads as the sessions it came from.
+    var copy: [2048]u8 = undefined;
+    @memcpy(copy[0..vodozemac.group_v1.len], vodozemac.group_v1);
+    var outbound_restored = try OutboundSession.unpickleJson(&vodozemac.key, copy[0..vodozemac.group_v1.len]);
+    defer outbound_restored.deinit();
+    try testing.expectEqual(outbound.sessionKey(), outbound_restored.sessionKey());
+    @memcpy(copy[0..vodozemac.inbound.len], vodozemac.inbound);
+    var inbound_restored = try InboundSession.unpickleJson(&vodozemac.key, copy[0..vodozemac.inbound.len]);
+    defer inbound_restored.deinit();
+    const sent = try send(&outbound_restored, "after the pickles");
+    try expectReceived(&inbound_restored, &sent, 3, "after the pickles");
+
+    // A session vodozemac made gives the session key it reported.
+    @memcpy(copy[0..vodozemac.group_native.len], vodozemac.group_native);
+    var native = try OutboundSession.unpickleJson(&vodozemac.key, copy[0..vodozemac.group_native.len]);
+    defer native.deinit();
+    var session_key: [OutboundSession.session_key_length]u8 = undefined;
+    try testing.expectEqualSlices(u8, try base64.decode(&session_key, vodozemac.group_native_session_key), &native.sessionKey());
+    try testing.expectEqual(2, native.messageIndex());
+    try testing.expectEqualStrings(vodozemac.group_native, try native.pickleJson(&vodozemac.key, &buffer));
+}
+
+/// `session`'s pickle in vodozemac's format is `expected`, and reading
+/// `expected` gives a session whose pickle is `expected` again.
+fn expectPickleJson(comptime Session: type, session: *const Session, expected: []const u8) !void {
+    var buffer: [2048]u8 = undefined;
+    try testing.expectEqual(expected.len, session.pickledJsonLength());
+    try testing.expectEqualStrings(expected, try session.pickleJson(&vodozemac.key, &buffer));
+    var copy: [2048]u8 = undefined;
+    @memcpy(copy[0..expected.len], expected);
+    var restored = try Session.unpickleJson(&vodozemac.key, copy[0..expected.len]);
+    defer restored.deinit();
+    try testing.expectEqualStrings(expected, try restored.pickleJson(&vodozemac.key, &buffer));
 }

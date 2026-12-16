@@ -68,10 +68,14 @@ pub const Fe = extern struct {
         return .{ .limbs = r };
     }
 
-    /// Return true if the field element is zero
+    /// Return true if the field element is zero. The limbs meet behind
+    /// `std.crypto.timing_safe.isZero`'s barrier, so that a caller that
+    /// branches on the answer, as X25519 does once it has declassified
+    /// it, branches once on the whole value. Compared plainly, the limbs
+    /// are compared one at a time in a release-fast build, a branch for
+    /// each, so that the time told which limbs of a secret were zero.
     pub fn isZero(fe: Fe) bool {
-        const r = fe.reduce().limbs;
-        return (r[0] | r[1] | r[2] | r[3]) == 0;
+        return std.crypto.timing_safe.isZero([4]u64, fe.reduce().limbs);
     }
 
     /// Return true if both field elements are equivalent
@@ -471,7 +475,7 @@ const safegcd = struct {
             g +%= f *% w;
             q +%= u *% w;
             r +%= v *% w;
-            std.debug.assert(g & m == 0);
+            std.lang.assert(g & m == 0);
         }
         return .{ .{ .u = @bitCast(u), .v = @bitCast(v), .q = @bitCast(q), .r = @bitCast(r) }, eta };
     }
@@ -496,7 +500,8 @@ const safegcd = struct {
         me -= @intCast((modulus_inv62 *% @as(u64, @truncate(@as(u128, @bitCast(ce)))) +% @as(u64, @bitCast(me))) & m62);
         cd += @as(i128, modulus[0]) * md;
         ce += @as(i128, modulus[0]) * me;
-        std.debug.assert(low62(cd) == 0 and low62(ce) == 0);
+        std.lang.assert(low62(cd) == 0);
+        std.lang.assert(low62(ce) == 0);
         cd >>= 62;
         ce >>= 62;
         inline for (1..5) |i| {
@@ -515,7 +520,8 @@ const safegcd = struct {
     fn updateFg(len: usize, f: *Signed62, g: *Signed62, t: Transition) void {
         var cf: i128 = @as(i128, t.u) * f[0] + @as(i128, t.v) * g[0];
         var cg: i128 = @as(i128, t.q) * f[0] + @as(i128, t.r) * g[0];
-        std.debug.assert(low62(cf) == 0 and low62(cg) == 0);
+        std.lang.assert(low62(cf) == 0);
+        std.lang.assert(low62(cg) == 0);
         cf >>= 62;
         cg >>= 62;
         for (1..len) |i| {

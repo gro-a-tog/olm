@@ -7,6 +7,11 @@
 //! run time by what the processor reports. So that the compilations stay
 //! apart, its files import nothing outside this directory but std, and its
 //! functions take and return only arrays, slices and errors.
+//!
+//! The kernel leaves the stack as its calls leave it, round keys, ladders
+//! and nonces and all. The public call of olm that makes them overwrites
+//! it once, after all of its work, as deep as its tests measure that work
+//! reaching on each build of this module (`src/crypto/stack.zig`).
 
 pub const ed25519 = @import("ed25519.zig");
 pub const x25519 = @import("montgomery.zig");
@@ -23,5 +28,7 @@ test {
     _ = hmac;
     _ = aes_cbc;
     _ = @import("aes.zig");
+    _ = @import("aes_soft.zig");
+    _ = @import("aes_bitsliced.zig");
     _ = @import("sha256.zig");
 }

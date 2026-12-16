@@ -12,8 +12,52 @@
 
 const std = @import("std");
 
-/// The protocol version that every message starts with.
-pub const version = 3;
+/// The version of Olm or Megolm that a session speaks, which sets the
+/// first byte of each of its messages and the length of the MAC that ends
+/// them. `v1` is libolm's: a MAC of HMAC-SHA-256 cut to 8 bytes, in
+/// messages that start with 3. `v2` keeps the whole MAC, in messages that
+/// start with 4, as vodozemac's `version_2` session configurations do. A
+/// pre-key message starts with 3 under either, around a message of the
+/// session's version. Both use AES-256-CBC, and Megolm's session keys are
+/// the same under both.
+///
+/// The zero value is `v1`, so a session that `std.mem.zeroes` makes, or
+/// that `deinit` leaves, is libolm's.
+pub const Version = enum {
+    v1,
+    v2,
+
+    /// The byte that starts each message of the version.
+    pub fn toByte(v: Version) u8 {
+        return switch (v) {
+            .v1 => 3,
+            .v2 => 4,
+        };
+    }
+
+    /// The version whose messages start with `byte`, if any.
+    pub fn fromByte(byte: u8) ?Version {
+        return switch (byte) {
+            3 => .v1,
+            4 => .v2,
+            else => null,
+        };
+    }
+
+    /// The version a message says it is of, by its first byte.
+    pub fn of(bytes: []const u8) ?Version {
+        if (bytes.len == 0) return null;
+        return fromByte(bytes[0]);
+    }
+
+    /// The length of the MAC that ends each message of the version.
+    pub fn macLength(v: Version) usize {
+        return switch (v) {
+            .v1 => 8,
+            .v2 => 32,
+        };
+    }
+};
 
 /// An Olm message: the ratchet key and counter of its chain and the
 /// ciphertext, then a MAC over all that precedes it.
@@ -37,12 +81,12 @@ pub const Message = struct {
             1 + varstringLength(ciphertext_length) + mac_length;
     }
 
-    /// Writes the version, the ratchet key and the counter, and the tag
-    /// and length of a ciphertext of `ciphertext_length` bytes, into `out`.
-    /// Returns where the ciphertext goes; the MAC goes after it.
-    pub fn encode(out: []u8, counter: u32, ratchet_key: []const u8, ciphertext_length: usize) []u8 {
+    /// Writes `message_version`, the ratchet key and the counter, and the
+    /// tag and length of a ciphertext of `ciphertext_length` bytes, into
+    /// `out`. Returns where the ciphertext goes; the MAC goes after it.
+    pub fn encode(out: []u8, message_version: u8, counter: u32, ratchet_key: []const u8, ciphertext_length: usize) []u8 {
         var pos: usize = 0;
-        out[pos] = version;
+        out[pos] = message_version;
         pos += 1;
         pos = writeBytes(out, pos, ratchet_key_tag, ratchet_key);
         pos = writeVarintField(out, pos, counter_tag, counter);
@@ -99,7 +143,7 @@ pub const PreKeyMessage = struct {
         message_length: usize,
     ) []u8 {
         var pos: usize = 0;
-        out[pos] = version;
+        out[pos] = Version.v1.toByte();
         pos += 1;
         pos = writeBytes(out, pos, one_time_key_tag, one_time_key);
         pos = writeBytes(out, pos, base_key_tag, base_key);
@@ -140,11 +184,11 @@ pub const GroupMessage = struct {
             mac_length + signature_length;
     }
 
-    /// Writes the version, the index, and the tag and length of the
+    /// Writes `message_version`, the index, and the tag and length of the
     /// ciphertext. Returns where the ciphertext goes.
-    pub fn encode(out: []u8, message_index: u32, ciphertext_length: usize) []u8 {
+    pub fn encode(out: []u8, message_version: u8, message_index: u32, ciphertext_length: usize) []u8 {
         var pos: usize = 0;
-        out[pos] = version;
+        out[pos] = message_version;
         pos += 1;
         pos = writeVarintField(out, pos, message_index_tag, message_index);
         pos = writeLength(out, pos, ciphertext_tag, ciphertext_length);
@@ -284,11 +328,11 @@ const testing = std.testing;
 test Message {
     const ratchet_key: [32]u8 = @splat(0xab);
     var buffer: [Message.encodedLength(300, 32, 40, 8)]u8 = undefined;
-    const ciphertext = Message.encode(&buffer, 300, &ratchet_key, 40);
+    const ciphertext = Message.encode(&buffer, Version.v1.toByte(), 300, &ratchet_key, 40);
     @memset(ciphertext, 0xcc);
     @memset(buffer[buffer.len - 8 ..], 0xdd);
     const m = Message.decode(&buffer, 8);
-    try testing.expectEqual(version, m.version);
+    try testing.expectEqual(Version.v1.toByte(), m.version);
     try testing.expectEqual(300, m.counter.?);
     try testing.expectEqualSlices(u8, &ratchet_key, m.ratchet_key.?);
     try testing.expectEqualSlices(u8, ciphertext, m.ciphertext.?);
@@ -327,7 +371,7 @@ test PreKeyMessage {
 
 test GroupMessage {
     var buffer: [GroupMessage.encodedLength(1 << 20, 32, 8, 64)]u8 = undefined;
-    const ct = GroupMessage.encode(&buffer, 1 << 20, 32);
+    const ct = GroupMessage.encode(&buffer, Version.v1.toByte(), 1 << 20, 32);
     @memset(ct, 7);
     const m = GroupMessage.decode(&buffer, 72);
     try testing.expectEqual(1 << 20, m.message_index.?);

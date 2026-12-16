@@ -62,19 +62,21 @@ pub fn build(b: *std.Build) void {
     , .{libolm_version}));
     b.getInstallStep().dependOn(&b.addInstallFile(pkg_config, "lib/pkgconfig/olm.pc").step);
 
-    // The steps that build the rivals exist only in olm's own build, and
-    // each fetches what it needs only when it runs.
-    if (b.isRoot()) {
+    // The steps that build the rivals, and the linters, exist only in olm's
+    // own build, and each fetches what it needs only when it runs.
+    if (b.package.isRoot()) {
         addLibolmTests(b, target, optimize, shared);
         addLibolmInterop(b, target, optimize, olm);
-        addVodozemacInterop(b, static);
+        addVodozemacInterop(b, target, optimize, static);
         addBenchPrograms(b, target);
         addCtgrind(b);
+        addLint(b);
     }
 
     const test_step = b.step("test", "Run the tests");
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names hold one of these") orelse &.{};
     for ([_]*std.Build.Module{ olm, c_api, kernels.portable }, [_][]const u8{ "olm", "c-api", "kernel" }) |module, name| {
-        const tests = b.addTest(.{ .name = name, .root_module = module });
+        const tests = b.addTest(.{ .name = name, .root_module = module, .filters = test_filters });
         const run_tests = b.addRunArtifact(tests);
         run_tests.has_side_effects = true;
         test_step.dependOn(&run_tests.step);
@@ -91,7 +93,7 @@ pub fn build(b: *std.Build) void {
     }, [_][]const u8{ "kernel-x86_64_v2_aes", "kernel-x86_64_v3", "kernel-x86_64_v3_sha" }) |kernel, can_run, name| {
         const module = kernel orelse continue;
         if (!can_run) continue;
-        const tests = b.addTest(.{ .name = name, .root_module = module });
+        const tests = b.addTest(.{ .name = name, .root_module = module, .filters = test_filters });
         const run_tests = b.addRunArtifact(tests);
         run_tests.has_side_effects = true;
         test_step.dependOn(&run_tests.step);
@@ -174,6 +176,41 @@ fn addKernelCopy(
         .pic = options.pic,
         .valgrind = options.valgrind,
     });
+}
+
+/// `zig build lint`: the linters, which are a package of their own in
+/// `lint/` and run as a child build, so that this build never compiles
+/// their build scripts and a linter that lags Zig master fails `lint` and
+/// nothing else; then the checks on the repository that no linter makes.
+/// `lint/README.md` has each rule and check and why it is on. zui lints
+/// itself the same way.
+fn addLint(b: *std.Build) void {
+    const step = b.step("lint", "Check the code against the conventions std follows, and the repository against its own rules");
+    const linters = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "lint", "--" });
+    linters.setCwd(b.path("lint"));
+    linters.addPassthruArgs();
+    linters.has_side_effects = true;
+    step.dependOn(&linters.step);
+
+    // Each check is a script that names the file to change when it fails.
+    for ([_][]const u8{
+        // No Rust goes into what olm ships.
+        "lint/checks/no-rust.sh",
+        // Agents in other checkouts run the same commands.
+        "lint/checks/no-pattern-kill.sh",
+        // A scratch directory is emptied when its session ends.
+        "lint/checks/no-scratch-paths.sh",
+        // A release build folds functions whose code is the same into one.
+        "lint/checks/no-function-identity.sh",
+        // A project that fetches olm gets only the files `.paths` names.
+        "lint/checks/package.sh",
+    }) |path| {
+        const check = b.addSystemCommand(&.{"sh"});
+        check.addFileArg(b.path(path));
+        check.setCwd(b.path("."));
+        check.has_side_effects = true;
+        step.dependOn(&check.step);
+    }
 }
 
 /// The constant-time check (`tests/ctgrind.zig`), by the ctgrind method:
@@ -267,14 +304,13 @@ fn addLibolmTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
 fn addLibolmInterop(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, olm: *std.Build.Module) void {
     const step = b.step("interop-libolm", "Check that this library and libolm 3.2.16 read what each other writes");
     const libolm = addLibolm(b, step, target) orelse return;
-    const header = libolm.translateApi(b, target, optimize);
     const module = b.createModule(.{
         .root_source_file = b.path("tests/interop/libolm.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "olm", .module = olm },
-            .{ .name = "libolm", .module = header.createModule() },
+            .{ .name = "libolm", .module = libolmApi(b, target, optimize) },
         },
     });
     module.linkLibrary(libolm.library);
@@ -284,26 +320,54 @@ fn addLibolmInterop(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     step.dependOn(&run.step);
 }
 
-/// Tests that messages, keys and pickles cross between this library's C API
-/// and vodozemac each way, and match byte for byte where both hold the same
-/// state. Cargo builds vodozemac in its own harness and target directory.
-fn addVodozemacInterop(b: *std.Build, static: *std.Build.Step.Compile) void {
+/// Tests that messages, keys and pickles cross between this library and
+/// vodozemac each way, and match byte for byte where both hold the same
+/// state: through libolm's C API, in `static`, and through the parts of the
+/// Zig API that have no C API yet, which `tests/interop/vodozemac.zig`
+/// exports for this test alone, in a static library of its own that
+/// nothing installs. `bench/vodozemac/cargo.sh` builds vodozemac in its own
+/// harness and target directory, and passes cargo both libraries' paths.
+fn addVodozemacInterop(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    static: *std.Build.Step.Compile,
+) void {
     const step = b.step("interop-vodozemac", "Check that this library and vodozemac 0.12.0 read what each other writes");
-    // Cargo takes the library's path from the environment, which a run step
-    // cannot fill from a lazy path, so a shell passes it on, made absolute
-    // since the linker runs in another directory.
-    const script = "OLM_STATIC_LIB=\"$(realpath \"$1\")\" exec cargo run --quiet --release --locked " ++
-        "--features interop --manifest-path \"$2\" --bin interop";
-    const run = b.addSystemCommand(&.{ "sh", "-c", script, "sh" });
+    // Built as `static` is, for the same program: position-independent,
+    // and on the program's libc.
+    const olm = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
+    });
+    addKernels(b, target, optimize, .{ .pic = true }).importInto(olm);
+    const exports = b.addLibrary(.{
+        .linkage = .static,
+        .name = "interop_vodozemac",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/interop/vodozemac.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .pic = true,
+            .imports = &.{.{ .name = "olm", .module = olm }},
+        }),
+    });
+    const run = b.addSystemCommand(&.{"sh"});
+    run.addFileArg(b.path("bench/vodozemac/cargo.sh"));
+    run.addArg("interop");
     run.addArtifactArg(static);
-    run.addFileArg(b.path("bench/vodozemac/Cargo.toml"));
+    run.addArtifactArg(exports);
     run.has_side_effects = true;
     step.dependOn(&run.step);
 }
 
 /// The benchmark's programs, each built for speed: `bench-olm` on this
 /// library's Zig API, `bench-olm-c` and `bench-libolm` on the C API of this
-/// library and of libolm, and vodozemac's, which cargo builds in its harness.
+/// library and of libolm, and vodozemac's, which `bench/vodozemac/cargo.sh`
+/// builds in its harness.
 /// `bench/run.sh` builds them and runs them.
 fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
     const step = b.step("bench-programs", "Build the benchmark's programs for this library, libolm 3.2.16 and vodozemac 0.12.0");
@@ -319,8 +383,7 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
     }) });
     step.dependOn(&b.addInstallArtifact(zig_api, .{}).step);
 
-    // One program on libolm's headers, linked to either C library.
-    const header = libolm.translateApi(b, target, .fast);
+    // One program on libolm's API, linked to either C library.
     const c_api = b.createModule(.{
         .root_source_file = b.path("src/c.zig"),
         .target = target,
@@ -334,7 +397,7 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
             .root_source_file = b.path("bench/c_api.zig"),
             .target = target,
             .optimize = .fast,
-            .imports = &.{.{ .name = "libolm", .module = header.createModule() }},
+            .imports = &.{.{ .name = "libolm", .module = libolmApi(b, target, .fast) }},
         });
         // Only this library has the batch call that libolm's header lacks.
         const options = b.addOptions();
@@ -344,10 +407,11 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
         step.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = name, .root_module = module }), .{}).step);
     }
 
-    const cargo = b.addSystemCommand(&.{ "cargo", "build", "--quiet", "--release", "--locked", "--bin", "bench", "--manifest-path" });
-    cargo.addFileArg(b.path("bench/vodozemac/Cargo.toml"));
-    cargo.has_side_effects = true;
-    step.dependOn(&cargo.step);
+    const vodozemac = b.addSystemCommand(&.{"sh"});
+    vodozemac.addFileArg(b.path("bench/vodozemac/cargo.sh"));
+    vodozemac.addArg("bench");
+    vodozemac.has_side_effects = true;
+    step.dependOn(&vodozemac.step);
 }
 
 /// libolm 3.2.16, built from its sources as its CMake build lists them, with
@@ -357,21 +421,18 @@ const Libolm = struct {
     /// The release's source tree.
     source: *std.Build.Dependency,
     library: *std.Build.Step.Compile,
-
-    /// libolm's public headers for Zig: its API, SAS and PK, which olm.h
-    /// does not include.
-    fn translateApi(libolm: Libolm, b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Step.TranslateC {
-        const root = b.addWriteFiles().add("libolm.h",
-            \\#include "olm/olm.h"
-            \\#include "olm/sas.h"
-            \\#include "olm/pk.h"
-            \\
-        );
-        const header = b.addTranslateC(.{ .root_source_file = root, .target = target, .optimize = optimize });
-        header.addIncludePath(libolm.source.path("include"));
-        return header;
-    }
 };
+
+/// libolm's C API for Zig (`tests/libolm_api.zig`), which the program that
+/// imports it links to libolm or to this library's C library.
+fn libolmApi(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("tests/libolm_api.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+}
 
 fn addLibolm(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTarget) ?Libolm {
     const libolm = b.dependencyStep(step, "libolm", .{}) orelse return null;

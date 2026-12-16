@@ -5,8 +5,12 @@
 //! one character at a time with masks, about 60 instructions a byte, and
 //! its decoder stops at the first character outside the alphabet. This
 //! one maps a vector of characters at a time with the same comparisons
-//! and selections: as wide as `std.simd.suggestVectorLength` says the
-//! processor's vectors are, 16 bytes on baseline x86-64 and 32 with AVX2.
+//! and selections: as wide as `std.simd.suggestVectorLengthForCpu` says
+//! the vectors of the processor this build of the kernel is for are, 16
+//! bytes on baseline x86-64 and 32 with AVX2. It asks for the kernel's own
+//! processor, since `std.simd.suggestVectorLength` asks for the root
+//! module's, which a library built for the baseline processor sets for
+//! every build of the kernel in it.
 //! It reads and writes every byte whatever the input, and gathers what is
 //! wrong with the input into a mask that it tests once, at the end. A tail
 //! shorter than a vector goes through the same code from a copy padded
@@ -15,9 +19,10 @@
 //! The callers in `src/base64.zig` check the lengths first.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Characters a step reads or writes.
-const lanes = @max(16, std.simd.suggestVectorLength(u8) orelse 16);
+const lanes = @max(16, std.simd.suggestVectorLengthForCpu(u8, builtin.cpu) orelse 16);
 /// Bytes a step writes or reads.
 const block = lanes / 4 * 3;
 const groups = lanes / 4;
@@ -44,7 +49,7 @@ pub fn decodedLength(encoded_length: usize) usize {
 /// `src` may lie at the end of `dst`: a step writes only bytes whose
 /// source it has read, and reads no further than a step ahead.
 pub fn encode(dst: []u8, src: []const u8) void {
-    std.debug.assert(dst.len == encodedLength(src.len));
+    std.lang.assert(dst.len == encodedLength(src.len));
     var i: usize = 0;
     var o: usize = 0;
     while (i + lanes <= src.len) : ({
@@ -135,9 +140,9 @@ const Mode = enum { strict, lax };
 /// Decodes and returns a mask that is not zero when strict decoding
 /// fails.
 fn decodeAny(dst: []u8, src: []const u8, comptime mode: Mode) u8 {
-    std.debug.assert(src.len % 4 != 1);
+    std.lang.assert(src.len % 4 != 1);
     const len = decodedLength(src.len);
-    std.debug.assert(dst.len >= len);
+    std.lang.assert(dst.len >= len);
     var bad = splat(0);
     var i: usize = 0;
     var o: usize = 0;
@@ -293,8 +298,8 @@ test "every character, in every position: strict refuses what is outside the alp
         for (encoded[0..len]) |*c| c.* = alphabet[random.uintLessThan(usize, 64)];
         // Clear the stray bits of the last character.
         switch (len % 4) {
-            2 => encoded[len - 1] = alphabet[std.mem.indexOfScalar(u8, alphabet, encoded[len - 1]).? & 0x30],
-            3 => encoded[len - 1] = alphabet[std.mem.indexOfScalar(u8, alphabet, encoded[len - 1]).? & 0x3c],
+            2 => encoded[len - 1] = alphabet[std.mem.findScalar(u8, alphabet, encoded[len - 1]).? & 0x30],
+            3 => encoded[len - 1] = alphabet[std.mem.findScalar(u8, alphabet, encoded[len - 1]).? & 0x3c],
             else => {},
         }
         var out: [131]u8 = undefined;
@@ -306,7 +311,7 @@ test "every character, in every position: strict refuses what is outside the alp
             for (0..256) |char| {
                 var changed = encoded;
                 changed[position] = @intCast(char);
-                const in_alphabet = std.mem.indexOfScalar(u8, alphabet, @intCast(char)) != null;
+                const in_alphabet = std.mem.findScalar(u8, alphabet, @intCast(char)) != null;
                 const result = decode(out[0..n], changed[0..len]);
                 if (!in_alphabet) try testing.expectError(error.InvalidCharacter, result);
                 decodeLax(out[0..n], changed[0..len]);

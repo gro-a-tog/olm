@@ -1,14 +1,25 @@
 # Working in this repository
 
-olm is Matrix's end-to-end encryption, Olm and Megolm, written in Zig on `std.crypto`, with a C ABI that any language can call. The owner's Matrix client, built on zui (`/home/wizard/projects/zig/zui`), uses it. This file holds the rules the code cannot tell you.
+olm is Matrix's end-to-end encryption, Olm and Megolm, written in Zig on `std.crypto`, with libolm's C ABI beside it. The owner's Matrix client, built on zui (`/home/wizard/projects/zig/zui`), uses it. This file holds the rules the code cannot tell you.
 
-## Every language is the user
+## Zig's Olm and Megolm are the product
 
-Zig speaks the C ABI, so everything this library does is offered through a C header as well as through Zig. The owner said on 2026-12-02 that this is the real benefit of the work: the whole software world can take it. The C surface aims to be a drop-in replacement for libolm's: the same function names, arguments, errors and pickle format, so that a program still on libolm, which matrix.org deprecated in July 2024, can swap the library and change nothing. The build installs a shared and a static library, the headers, and a pkg-config file.
+The owner said on 2026-12-16: "we just need secure and fast olm/megolm", and that the C interop is no concern. Spend the work on the Zig library's security and speed, and measure speed on the Zig calls.
 
 On 2026-12-15 the owner deferred C for what libolm never had: "we don't need to be reachable by C yet. that can be deferred." A new part, such as vodozemac's ECIES or dehydrated devices, is built in Zig alone until the owner asks for its C functions. libolm's own C API stays a drop-in, and its tests keep passing.
 
-## Faster than Rust is the point
+The C surface (`src/c.zig`, `include/olm/`) stays as it is: libolm's function names, arguments, errors and pickle format, built as a shared and a static library with the headers and a pkg-config file. Keep it passing its tests and libolm's, and as secure as the Zig calls under it. Its speed is whatever those calls give it. A new part of the library needs no C API. This replaces the owner's view of 2026-12-02 that the C ABI was the real benefit of the work.
+
+## Security comes first
+
+The owner said on 2026-12-15: "We want to be fast but we have to always put security first since this is the point of encryption." Where speed and security pull apart, take security, and report what it costs in speed.
+
+- No branch and no table index depends on a secret. Use `std.crypto`'s primitives, and compare MACs with `std.crypto.timing_safe`.
+- Zero a secret when it is freed or overwritten, with `std.crypto.secureZero`.
+- Every format matches the specification and vodozemac byte for byte, and tests show it both ways.
+- A change under `src/crypto/` is done when tests against std's results and the standards' vectors, and `zig build ctgrind`, show it as safe as the code it replaces.
+
+## Faster than Rust
 
 The owner set the bar on 2026-12-02: faster than vodozemac, matrix.org's Rust implementation, by enough to be the obvious answer, as zui is beside gpui, Tauri and Electron. libolm stands beside vodozemac. `bench/` builds both only to measure against and to check correctness against, and nothing of either ships or links into the library. No Rust goes into what ships.
 
@@ -16,19 +27,27 @@ The owner set the bar on 2026-12-02: faster than vodozemac, matrix.org's Rust im
 - A report of a speed puts vodozemac's and libolm's numbers beside ours: the median, the range, the number of runs, and `uptime`. Where we lose, say so and why.
 - Encrypt and decrypt allocate nothing that a caller's buffer can hold.
 
-## Secrets
-
-- No branch and no table index depends on a secret. Use `std.crypto`'s primitives, and compare MACs with `std.crypto.timing_safe`.
-- Zero a secret when it is freed or overwritten, with `std.crypto.secureZero`.
-- Every format matches the specification and vodozemac byte for byte, and tests show it both ways.
-
 ## Zig master is the only Zig
 
 The project follows Zig master, as zui does. `/home/wizard/projects/zig/zui/AGENTS.md`, under "Zig master is the only Zig", lists what remembered Zig gets wrong, and `/home/wizard/projects/zig/zui/docs/research/zig-master.md` has the evidence. The installed std is the source of truth (`zig env` prints `std_dir`). Study it before every write to a Zig file, model your code on the std code that does the same kind of thing, and name that file when you explain a choice.
 
 ## Name things the way std does
 
-Namespaces group (`olm.megolm.InboundSession`), and a prefix on a name is a defect. Functions are camelCase and verb-first, booleans read `isX` or `hasX`, values are snake_case and types TitleCase. The C names follow libolm's, since they are its ABI.
+Namespaces group (`olm.megolm.InboundSession`), and a prefix on a name is a defect. Functions are camelCase and verb-first, booleans read `isX`, `hasX` or `wasX`, namespaces and values are snake_case, types TitleCase, and a field is snake_case even when it holds a type. The C names follow libolm's, since they are its ABI.
+
+- Use std's interfaces where they fit: `std.Io` for randomness and time, a `format` method that takes `*std.Io.Writer`, `std.json` for JSON.
+- Pass context. olm has no global `io` and no mutable default.
+
+## Shaped as Zig, not as vodozemac
+
+The owner said on 2026-12-15 that olm is an idiomatic Zig library and need not take the shape of vodozemac's API. It does what vodozemac does, and its formats match vodozemac's byte for byte, but its types, names and calls follow std: fixed-size values the caller owns, results in the caller's buffers, an error set for each call, and a `Deterministic` form that takes its random bytes beside each call that draws them from `io`. A name of vodozemac's stays only where it is also the Zig name.
+
+## Interfaces and C
+
+Reach first for concrete types, typed callbacks and comptime generics. Ask the owner before either of these two, and say why nothing else works:
+
+- A runtime interface. The linter flags a `VTable` struct and a `vtable` field. An approved one carries the disable comment with its reason.
+- Raw C outside libolm's ABI. `@ptrCast`, `@alignCast`, `@constCast`, `anyopaque` and `[*c]T` belong in the four files `lint/README.md` names, under "Where olm meets C".
 
 ## Libraries
 
@@ -36,7 +55,9 @@ Libraries come from the owner's forge, `https://github.com/gro-a-tog`. Ask the o
 
 ## Proof
 
-A change is done when you have run it and seen it work: `zig build test`, the interoperation tests against vodozemac, libolm's own tests against our C library, and the benchmark. Evidence goes under `.verify/`, which git ignores. A finding a later reader needs goes under `.audit/probes/<lane>/` and is committed.
+A change is done when you have run it and seen it work: `zig build test`, `zig build lint`, the interoperation tests against vodozemac, libolm's own tests against our C library, and the benchmark. Evidence goes under `.verify/`, which git ignores. A finding a later reader needs goes under `.audit/probes/<lane>/` and is committed.
+
+`zig build lint` runs zlinter and ziglint with zui's rules over every Zig file, then the checks on the repository that no linter makes. The owner asked on 2026-12-15 that zui's linting and design rules carry over. `lint/README.md` explains each rule and each check, and why it is on.
 
 ## Commits
 

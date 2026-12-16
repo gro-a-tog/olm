@@ -17,18 +17,37 @@
 //! a slice at the edge, and the library's errors turned into libolm's codes
 //! in one switch for each kind of call. `sas.h` and `pk.h` are here too:
 //! the short authentication string, and PK encryption and signing.
+//!
+//! A call that holds a secret by value, a key pair or a session that it
+//! makes or the random bytes it copies, holds it in its own frame, above
+//! the stack that the library's calls overwrite after them. So each such
+//! call does its work in a frame of its own and overwrites the stack after
+//! it (`crypto/stack.zig`), as the library's public calls do. The calls of
+//! the library that it makes there are the forms that leave the stack to
+//! it, each type's `With(.caller)`, so that it overwrites the stack once,
+//! after all of its work. A test searches the stack below each call that
+//! handles a secret for any copy of it.
+//!
+//! base64 here leaves the stack to the call that runs it. It handles a
+//! secret, a session key or an exported key, only within a call that
+//! overwrites the stack after it; elsewhere it decodes messages,
+//! signatures and public keys, and encodes what the call returns.
+
+// zlinter-disable function_naming no_name_prefix no_c_outside_ffi - libolm's C ABI, whose names are libolm's and whose objects are memory the caller passes untyped
 
 const std = @import("std");
-const x25519 = @import("crypto/x25519.zig");
+const x25519 = @import("crypto/x25519.zig").With(.caller);
+const ed25519 = @import("crypto/ed25519.zig").With(.caller);
+const base64 = @import("base64.zig").With(.caller);
+const stack = @import("crypto/stack.zig");
 const olm = @import("root.zig");
 const Account = olm.Account;
 const Session = olm.Session;
-const OutboundGroupSession = olm.megolm.OutboundSession;
-const InboundGroupSession = olm.megolm.InboundSession;
-const base64 = olm.base64;
+const OutboundGroupSession: type = olm.megolm.OutboundSession;
+const InboundGroupSession: type = olm.megolm.InboundSession;
 const cipher = olm.cipher;
-const ed25519 = olm.ed25519;
 const message = olm.message;
+const Version = message.Version;
 const pickling = olm.pickle;
 const sas = olm.sas;
 const pk = olm.pk;
@@ -203,7 +222,7 @@ fn unpickleErrorCode(err: anyerror) ErrorCode {
 /// replaces the object's value only when the whole pickle reads.
 fn unpickle(object: anytype, key: ?[*]const u8, key_length: usize, pickled: ?[*]u8, pickled_length: usize) usize {
     const T = @TypeOf(object.value);
-    const value = T.unpickleMode(constBytes(key, key_length), bytes(pickled, pickled_length), .lax) catch |err|
+    const value = T.With(.caller).unpickleMode(constBytes(key, key_length), bytes(pickled, pickled_length), .lax) catch |err|
         return fail(object, unpickleErrorCode(err));
     object.value.deinit();
     object.value = value;
@@ -264,7 +283,7 @@ export fn olm_pickle_account(account: *OlmAccount, key: ?[*]const u8, key_length
 }
 
 export fn olm_unpickle_account(account: *OlmAccount, key: ?[*]const u8, key_length: usize, pickled: ?[*]u8, pickled_length: usize) usize {
-    return unpickle(account, key, key_length, pickled, pickled_length);
+    return stack.callThenBurn(.large, unpickle, .{ account, key, key_length, pickled, pickled_length });
 }
 
 export fn olm_create_account_random_length(_: *const OlmAccount) usize {
@@ -274,10 +293,15 @@ export fn olm_create_account_random_length(_: *const OlmAccount) usize {
 /// Sets the account's identity keys from the random bytes, which it then
 /// zeroes, as libolm does; its one-time keys stay.
 export fn olm_create_account(account: *OlmAccount, random: ?[*]u8, random_length: usize) usize {
+    return stack.callThenBurn(.curve, createAccount, .{ account, random, random_length });
+}
+
+/// The work of `olm_create_account`, which overwrites the stack after it.
+fn createAccount(account: *OlmAccount, random: ?[*]u8, random_length: usize) usize {
     const seed = bytes(random, random_length);
     defer std.crypto.secureZero(u8, seed);
     if (seed.len < Account.seed_length) return fail(account, .not_enough_random);
-    account.value.ed25519_key = .generateDeterministic(seed[0..ed25519.seed_length].*);
+    account.value.ed25519_key = ed25519.generateDeterministic(seed[0..ed25519.seed_length].*);
     account.value.curve25519_key = x25519.generateDeterministic(seed[ed25519.seed_length..][0..x25519.secret_length].*);
     return 0;
 }
@@ -352,10 +376,15 @@ export fn olm_account_generate_fallback_key_random_length(_: *const OlmAccount) 
 }
 
 export fn olm_account_generate_fallback_key(account: *OlmAccount, random: ?[*]u8, random_length: usize) usize {
+    return stack.callThenBurn(.curve, generateFallbackKey, .{ account, random, random_length });
+}
+
+/// The work of `olm_account_generate_fallback_key`, which overwrites the stack after it.
+fn generateFallbackKey(account: *OlmAccount, random: ?[*]u8, random_length: usize) usize {
     const seed = bytes(random, random_length);
     defer std.crypto.secureZero(u8, seed);
     if (seed.len < Account.key_seed_length) return fail(account, .not_enough_random);
-    account.value.generateFallbackKeyDeterministic(seed[0..Account.key_seed_length].*);
+    Account.With(.caller).generateFallbackKeyDeterministic(&account.value, seed[0..Account.key_seed_length].*);
     return 1;
 }
 
@@ -422,7 +451,7 @@ export fn olm_pickle_session(session: *OlmSession, key: ?[*]const u8, key_length
 }
 
 export fn olm_unpickle_session(session: *OlmSession, key: ?[*]const u8, key_length: usize, pickled: ?[*]u8, pickled_length: usize) usize {
-    return unpickle(session, key, key_length, pickled, pickled_length);
+    return stack.callThenBurn(.large, unpickle, .{ session, key, key_length, pickled, pickled_length });
 }
 
 export fn olm_create_outbound_session_random_length(_: *const OlmSession) usize {
@@ -442,6 +471,20 @@ export fn olm_create_outbound_session(
     random: ?[*]u8,
     random_length: usize,
 ) usize {
+    return stack.callThenBurn(.curve, createOutboundSession, .{ session, account, their_identity_key, their_identity_key_length, their_one_time_key, their_one_time_key_length, random, random_length });
+}
+
+/// The work of `olm_create_outbound_session`, which overwrites the stack after it.
+fn createOutboundSession(
+    session: *OlmSession,
+    account: *const OlmAccount,
+    their_identity_key: ?[*]const u8,
+    their_identity_key_length: usize,
+    their_one_time_key: ?[*]const u8,
+    their_one_time_key_length: usize,
+    random: ?[*]u8,
+    random_length: usize,
+) usize {
     const identity_key = decodeKey(constBytes(their_identity_key, their_identity_key_length)) orelse
         return fail(session, .invalid_base64);
     const one_time_key = decodeKey(constBytes(their_one_time_key, their_one_time_key_length)) orelse
@@ -449,7 +492,7 @@ export fn olm_create_outbound_session(
     const seed = bytes(random, random_length);
     defer std.crypto.secureZero(u8, seed);
     if (seed.len < Session.outbound_seed_length) return fail(session, .not_enough_random);
-    const created = Session.createOutboundDeterministic(&account.value, identity_key, one_time_key, seed[0..Session.outbound_seed_length].*) catch
+    const created = Session.With(.caller).createOutboundDeterministic(&account.value, identity_key, one_time_key, seed[0..Session.outbound_seed_length].*) catch
         return fail(session, .bad_message_key_id);
     session.value.deinit();
     session.value = created;
@@ -457,7 +500,7 @@ export fn olm_create_outbound_session(
 }
 
 fn createInbound(session: *OlmSession, account: *OlmAccount, their_identity_key: ?[32]u8, raw: []const u8) usize {
-    const created = Session.createInbound(&account.value, their_identity_key, raw) catch |err| return fail(session, switch (err) {
+    const created = Session.With(.caller).createInbound(&account.value, their_identity_key, raw) catch |err| return fail(session, switch (err) {
         error.BadMessageFormat => .bad_message_format,
         error.BadMessageKeyId, error.IdentityElement => .bad_message_key_id,
     });
@@ -473,7 +516,7 @@ export fn olm_create_inbound_session(
     message_length: usize,
 ) usize {
     const raw = decodeInPlace(bytes(one_time_key_message, message_length)) orelse return fail(session, .invalid_base64);
-    return createInbound(session, account, null, raw);
+    return stack.callThenBurn(.curve, createInbound, .{ session, account, null, raw });
 }
 
 export fn olm_create_inbound_session_from(
@@ -487,7 +530,7 @@ export fn olm_create_inbound_session_from(
     const identity_key = decodeKey(constBytes(their_identity_key, their_identity_key_length)) orelse
         return fail(session, .invalid_base64);
     const raw = decodeInPlace(bytes(one_time_key_message, message_length)) orelse return fail(session, .invalid_base64);
-    return createInbound(session, account, identity_key, raw);
+    return stack.callThenBurn(.curve, createInbound, .{ session, account, identity_key, raw });
 }
 
 export fn olm_session_id_length(_: *const OlmSession) usize {
@@ -544,7 +587,7 @@ const Description = struct {
 
     fn print(d: *Description, comptime fmt: []const u8, args: anytype) error{Full}!void {
         var piece_buffer: [32]u8 = undefined;
-        const piece = std.fmt.bufPrint(&piece_buffer, fmt, args) catch unreachable;
+        const piece = std.mem.print(&piece_buffer, fmt, args) catch unreachable;
         const remaining = d.out.len - d.used;
         // snprintf writes what fits before its terminating zero.
         if (remaining > 0) {
@@ -599,6 +642,19 @@ export fn olm_encrypt(
     msg: ?[*]u8,
     message_length: usize,
 ) usize {
+    return stack.callThenBurn(.curve, encrypt, .{ session, plaintext, plaintext_length, random, random_length, msg, message_length });
+}
+
+/// The work of `olm_encrypt`, which overwrites the stack after it.
+fn encrypt(
+    session: *OlmSession,
+    plaintext: ?[*]const u8,
+    plaintext_length: usize,
+    random: ?[*]u8,
+    random_length: usize,
+    msg: ?[*]u8,
+    message_length: usize,
+) usize {
     const raw_length = session.value.encryptedLength(plaintext_length);
     const out = bytes(msg, message_length);
     if (out.len < base64.encodedLength(raw_length)) return fail(session, .output_buffer_too_small);
@@ -608,7 +664,7 @@ export fn olm_encrypt(
     var seed: [Session.ratchet_seed_length]u8 = @splat(0);
     defer std.crypto.secureZero(u8, &seed);
     if (random_bytes.len >= seed.len) seed = random_bytes[0..seed.len].*;
-    _ = session.value.encryptDeterministic(constBytes(plaintext, plaintext_length), seed, rawSlot(out, raw_length)) catch |err|
+    _ = Session.With(.caller).encryptDeterministic(&session.value, constBytes(plaintext, plaintext_length), seed, rawSlot(out, raw_length)) catch |err|
         return fail(session, switch (err) {
             error.NoSpaceLeft => .output_buffer_too_small,
             error.IdentityElement => .bad_message_key_id,
@@ -747,7 +803,7 @@ export fn olm_unpickle_outbound_group_session(
     pickled: ?[*]u8,
     pickled_length: usize,
 ) usize {
-    return unpickle(session, key, key_length, pickled, pickled_length);
+    return stack.callThenBurn(.symmetric, unpickle, .{ session, key, key_length, pickled, pickled_length });
 }
 
 export fn olm_init_outbound_group_session_random_length(_: *const OlmOutboundGroupSession) usize {
@@ -755,12 +811,17 @@ export fn olm_init_outbound_group_session_random_length(_: *const OlmOutboundGro
 }
 
 export fn olm_init_outbound_group_session(session: *OlmOutboundGroupSession, random: ?[*]u8, random_length: usize) usize {
+    return stack.callThenBurn(.curve, initOutboundGroupSession, .{ session, random, random_length });
+}
+
+/// The work of `olm_init_outbound_group_session`, which overwrites the stack after it.
+fn initOutboundGroupSession(session: *OlmOutboundGroupSession, random: ?[*]u8, random_length: usize) usize {
     const seed = bytes(random, random_length);
     // libolm leaves the random bytes as they were when there are too few.
     if (seed.len < OutboundGroupSession.seed_length) return fail(session, .not_enough_random);
     defer std.crypto.secureZero(u8, seed);
     session.value.deinit();
-    session.value = .generateDeterministic(seed[0..OutboundGroupSession.seed_length].*);
+    session.value = OutboundGroupSession.With(.caller).generateDeterministic(seed[0..OutboundGroupSession.seed_length].*);
     return 0;
 }
 
@@ -802,10 +863,15 @@ export fn olm_outbound_group_session_key_length(_: *const OlmOutboundGroupSessio
 }
 
 export fn olm_outbound_group_session_key(session: *OlmOutboundGroupSession, key: ?[*]u8, key_length: usize) usize {
+    return stack.callThenBurn(.curve, writeOutboundGroupSessionKey, .{ session, key, key_length });
+}
+
+/// The work of `olm_outbound_group_session_key`, which overwrites the stack after it.
+fn writeOutboundGroupSessionKey(session: *OlmOutboundGroupSession, key: ?[*]u8, key_length: usize) usize {
     const out = bytes(key, key_length);
     const raw_length = OutboundGroupSession.session_key_length;
     if (out.len < base64.encodedLength(raw_length)) return fail(session, .output_buffer_too_small);
-    rawSlot(out, raw_length)[0..raw_length].* = session.value.sessionKey();
+    rawSlot(out, raw_length)[0..raw_length].* = OutboundGroupSession.With(.caller).sessionKey(&session.value);
     return encodeInPlace(out, raw_length);
 }
 
@@ -853,7 +919,7 @@ export fn olm_unpickle_inbound_group_session(
     pickled: ?[*]u8,
     pickled_length: usize,
 ) usize {
-    return unpickle(session, key, key_length, pickled, pickled_length);
+    return stack.callThenBurn(.symmetric, unpickle, .{ session, key, key_length, pickled, pickled_length });
 }
 
 /// Decodes a session key or an exported key of `raw_length` bytes.
@@ -866,13 +932,18 @@ fn decodeGroupKey(comptime raw_length: usize, input: []const u8) error{ InvalidB
 }
 
 export fn olm_init_inbound_group_session(session: *OlmInboundGroupSession, session_key: ?[*]const u8, session_key_length: usize) usize {
+    return stack.callThenBurn(.curve, initInboundGroupSession, .{ session, session_key, session_key_length });
+}
+
+/// The work of `olm_init_inbound_group_session`, which overwrites the stack after it.
+fn initInboundGroupSession(session: *OlmInboundGroupSession, session_key: ?[*]const u8, session_key_length: usize) usize {
     var key = decodeGroupKey(InboundGroupSession.session_key_length, constBytes(session_key, session_key_length)) catch |err|
         return fail(session, switch (err) {
             error.InvalidBase64 => .invalid_base64,
             error.BadSessionKey => .bad_session_key,
         });
     defer std.crypto.secureZero(u8, &key);
-    const value = InboundGroupSession.init(&key) catch |err| return fail(session, switch (err) {
+    const value = InboundGroupSession.With(.caller).init(&key) catch |err| return fail(session, switch (err) {
         error.BadSessionKey => .bad_session_key,
         error.SignatureVerificationFailed => .bad_signature,
     });
@@ -882,13 +953,18 @@ export fn olm_init_inbound_group_session(session: *OlmInboundGroupSession, sessi
 }
 
 export fn olm_import_inbound_group_session(session: *OlmInboundGroupSession, session_key: ?[*]const u8, session_key_length: usize) usize {
+    return stack.callThenBurn(.hash, importInboundGroupSession, .{ session, session_key, session_key_length });
+}
+
+/// The work of `olm_import_inbound_group_session`, which overwrites the stack after it.
+fn importInboundGroupSession(session: *OlmInboundGroupSession, session_key: ?[*]const u8, session_key_length: usize) usize {
     var key = decodeGroupKey(InboundGroupSession.export_length, constBytes(session_key, session_key_length)) catch |err|
         return fail(session, switch (err) {
             error.InvalidBase64 => .invalid_base64,
             error.BadSessionKey => .bad_session_key,
         });
     defer std.crypto.secureZero(u8, &key);
-    const value = InboundGroupSession.import(&key) catch return fail(session, .bad_session_key);
+    const value = InboundGroupSession.With(.caller).import(&key) catch return fail(session, .bad_session_key);
     session.value.deinit();
     session.value = value;
     return 0;
@@ -907,6 +983,9 @@ fn groupDecryptErrorCode(err: InboundGroupSession.DecryptError) ErrorCode {
 
 export fn olm_group_decrypt_max_plaintext_length(session: *OlmInboundGroupSession, msg: ?[*]u8, message_length: usize) usize {
     const raw = decodeInPlace(bytes(msg, message_length)) orelse return fail(session, .invalid_base64);
+    // A session of the C API is libolm's, of version 1, and libolm refuses
+    // a message of another version here.
+    if (Version.of(raw) != .v1) return fail(session, .bad_message_version);
     return InboundGroupSession.maxPlaintextLength(raw) catch |err| fail(session, groupDecryptErrorCode(err));
 }
 
@@ -923,7 +1002,7 @@ export fn olm_group_decrypt(
     const raw = decodeInPlace(bytes(msg, message_length)) orelse return fail(session, .invalid_base64);
     if (message_index) |index| {
         const decoded = message.GroupMessage.decode(raw, cipher.mac_length + ed25519.signature_length);
-        if (decoded.version == message.version and decoded.ciphertext != null) {
+        if (decoded.version == message.Version.v1.toByte() and decoded.ciphertext != null) {
             if (decoded.message_index) |i| index.* = i;
         }
     }
@@ -976,7 +1055,7 @@ fn groupDecryptBatch(batch: GroupBatch, sessions: anytype) usize {
             const raw = decodeInPlace(bytes(batch.messages.?[i], batch.message_lengths.?[i])) orelse continue;
             if (batch.message_indexes) |indexes| {
                 const decoded = message.GroupMessage.decode(raw, cipher.mac_length + ed25519.signature_length);
-                if (decoded.version == message.version and decoded.ciphertext != null) {
+                if (decoded.version == message.Version.v1.toByte() and decoded.ciphertext != null) {
                     if (decoded.message_index) |index| indexes[i] = index;
                 }
             }
@@ -1097,10 +1176,20 @@ export fn olm_export_inbound_group_session(
     key_length: usize,
     message_index: u32,
 ) usize {
+    return stack.callThenBurn(.hash, exportInboundGroupSession, .{ session, key, key_length, message_index });
+}
+
+/// The work of `olm_export_inbound_group_session`, which overwrites the stack after it.
+fn exportInboundGroupSession(
+    session: *OlmInboundGroupSession,
+    key: ?[*]u8,
+    key_length: usize,
+    message_index: u32,
+) usize {
     const out = bytes(key, key_length);
     const raw_length = InboundGroupSession.export_length;
     if (out.len < base64.encodedLength(raw_length)) return fail(session, .output_buffer_too_small);
-    var exported = session.value.exportAt(message_index) catch return fail(session, .unknown_message_index);
+    var exported = InboundGroupSession.With(.caller).exportAt(&session.value, message_index) catch return fail(session, .unknown_message_index);
     defer std.crypto.secureZero(u8, &exported);
     rawSlot(out, raw_length)[0..raw_length].* = exported;
     return encodeInPlace(out, raw_length);
@@ -1136,12 +1225,17 @@ export fn olm_create_sas_random_length(_: *const OlmSAS) usize {
 /// Makes the key pair from the random bytes, which it then zeroes, as
 /// libolm's header allows, and forgets their key.
 export fn olm_create_sas(sas_object: *OlmSAS, random: ?[*]u8, random_length: usize) usize {
+    return stack.callThenBurn(.curve, createSas, .{ sas_object, random, random_length });
+}
+
+/// The work of `olm_create_sas`, which overwrites the stack after it.
+fn createSas(sas_object: *OlmSAS, random: ?[*]u8, random_length: usize) usize {
     const seed = bytes(random, random_length);
     if (seed.len < sas.seed_length) return fail(sas_object, .not_enough_random);
     defer std.crypto.secureZero(u8, seed);
     sas_object.key_pair.deinit();
     sas_object.established.deinit();
-    sas_object.key_pair = .generateDeterministic(seed[0..sas.seed_length].*);
+    sas_object.key_pair = sas.KeyPair.With(.caller).generateDeterministic(seed[0..sas.seed_length].*);
     sas_object.their_key_set = false;
     return 0;
 }
@@ -1162,10 +1256,15 @@ export fn olm_sas_get_pubkey(sas_object: *OlmSAS, pubkey: ?[*]u8, pubkey_length:
 /// which leaves the secret known to anyone, fails with
 /// `OLM_BAD_MESSAGE_KEY_ID`.
 export fn olm_sas_set_their_key(sas_object: *OlmSAS, their_key: ?[*]u8, their_key_length: usize) usize {
+    return stack.callThenBurn(.curve, setTheirSasKey, .{ sas_object, their_key, their_key_length });
+}
+
+/// The work of `olm_sas_set_their_key`, which overwrites the stack after it.
+fn setTheirSasKey(sas_object: *OlmSAS, their_key: ?[*]u8, their_key_length: usize) usize {
     const input = bytes(their_key, their_key_length);
     if (input.len < sas.public_base64_length) return fail(sas_object, .input_buffer_too_small);
     const raw = decodeInPlace(input) orelse return fail(sas_object, .invalid_base64);
-    const established = sas_object.key_pair.establish(raw[0..sas.public_length].*) catch
+    const established = sas.KeyPair.With(.caller).establish(&sas_object.key_pair, raw[0..sas.public_length].*) catch
         return fail(sas_object, .bad_message_key_id);
     sas_object.established.deinit();
     sas_object.established = established;
@@ -1320,6 +1419,23 @@ export fn olm_pk_encrypt(
     random: ?[*]const u8,
     random_length: usize,
 ) usize {
+    return stack.callThenBurn(.curve, encryptPk, .{ encryption, plaintext, plaintext_length, ciphertext, ciphertext_length, mac, mac_length, ephemeral_key, ephemeral_key_size, random, random_length });
+}
+
+/// The work of `olm_pk_encrypt`, which overwrites the stack after it.
+fn encryptPk(
+    encryption: *OlmPkEncryption,
+    plaintext: ?[*]const u8,
+    plaintext_length: usize,
+    ciphertext: ?[*]u8,
+    ciphertext_length: usize,
+    mac: ?[*]u8,
+    mac_length: usize,
+    ephemeral_key: ?[*]u8,
+    ephemeral_key_size: usize,
+    random: ?[*]const u8,
+    random_length: usize,
+) usize {
     const raw_length = pk.ciphertextLength(plaintext_length);
     const ciphertext_out = bytes(ciphertext, ciphertext_length);
     const mac_out = bytes(mac, mac_length);
@@ -1331,7 +1447,7 @@ export fn olm_pk_encrypt(
     if (random_bytes.len < pk.seed_length) return fail(encryption, .not_enough_random);
     var seed: [pk.seed_length]u8 = random_bytes[0..pk.seed_length].*;
     defer std.crypto.secureZero(u8, &seed);
-    const sent = encryption.value.encryptDeterministic(constBytes(plaintext, plaintext_length), seed, rawSlot(ciphertext_out, raw_length)) catch |err|
+    const sent = pk.Encryption.With(.caller).encryptDeterministic(&encryption.value, constBytes(plaintext, plaintext_length), seed, rawSlot(ciphertext_out, raw_length)) catch |err|
         return fail(encryption, switch (err) {
             error.IdentityElement => .bad_message_key_id,
             error.NoSpaceLeft => .output_buffer_too_small,
@@ -1382,12 +1498,23 @@ export fn olm_pk_key_from_private(
     privkey: ?[*]const u8,
     privkey_length: usize,
 ) usize {
+    return stack.callThenBurn(.curve, setPkPrivateKey, .{ decryption, pubkey, pubkey_length, privkey, privkey_length });
+}
+
+/// The work of `olm_pk_key_from_private`, which overwrites the stack after it.
+fn setPkPrivateKey(
+    decryption: *OlmPkDecryption,
+    pubkey: ?[*]u8,
+    pubkey_length: usize,
+    privkey: ?[*]const u8,
+    privkey_length: usize,
+) usize {
     const out = bytes(pubkey, pubkey_length);
     if (out.len < base64.encodedLength(pk.public_length)) return fail(decryption, .output_buffer_too_small);
     const secret_key = constBytes(privkey, privkey_length);
     if (secret_key.len < pk.secret_length) return fail(decryption, .input_buffer_too_small);
     decryption.value.deinit();
-    decryption.value = .fromSecretKey(secret_key[0..pk.secret_length].*);
+    decryption.value = pk.Decryption.With(.caller).fromSecretKey(secret_key[0..pk.secret_length].*);
     _ = base64.encode(out, &decryption.value.key_pair.public_key);
     return 0;
 }
@@ -1419,6 +1546,19 @@ export fn olm_pickle_pk_decryption(
 /// Reads the key pair from a pickle, decoding pickled in place, and writes
 /// its public key in base64 when pubkey is not NULL.
 export fn olm_unpickle_pk_decryption(
+    decryption: *OlmPkDecryption,
+    key: ?[*]const u8,
+    key_length: usize,
+    pickled: ?[*]u8,
+    pickled_length: usize,
+    pubkey: ?[*]u8,
+    pubkey_length: usize,
+) usize {
+    return stack.callThenBurn(.symmetric, unpicklePkDecryption, .{ decryption, key, key_length, pickled, pickled_length, pubkey, pubkey_length });
+}
+
+/// The work of `olm_unpickle_pk_decryption`, which overwrites the stack after it.
+fn unpicklePkDecryption(
     decryption: *OlmPkDecryption,
     key: ?[*]const u8,
     key_length: usize,
@@ -1474,6 +1614,11 @@ export fn olm_pk_decrypt(
 }
 
 export fn olm_pk_get_private_key(decryption: *OlmPkDecryption, private_key: ?[*]u8, private_key_length: usize) usize {
+    return stack.callThenBurn(.shallow, writePkPrivateKey, .{ decryption, private_key, private_key_length });
+}
+
+/// The work of `olm_pk_get_private_key`, which overwrites the stack after it.
+fn writePkPrivateKey(decryption: *OlmPkDecryption, private_key: ?[*]u8, private_key_length: usize) usize {
     const out = bytes(private_key, private_key_length);
     if (out.len < pk.secret_length) return fail(decryption, .output_buffer_too_small);
     out[0..pk.secret_length].* = decryption.value.key_pair.secret_key;
@@ -1520,12 +1665,23 @@ export fn olm_pk_signing_key_from_seed(
     seed: ?[*]const u8,
     seed_length: usize,
 ) usize {
+    return stack.callThenBurn(.curve, setPkSigningSeed, .{ signing, pubkey, pubkey_length, seed, seed_length });
+}
+
+/// The work of `olm_pk_signing_key_from_seed`, which overwrites the stack after it.
+fn setPkSigningSeed(
+    signing: *OlmPkSigning,
+    pubkey: ?[*]u8,
+    pubkey_length: usize,
+    seed: ?[*]const u8,
+    seed_length: usize,
+) usize {
     const out = bytes(pubkey, pubkey_length);
     if (out.len < base64.encodedLength(pk.Signing.public_length)) return fail(signing, .output_buffer_too_small);
     const seed_bytes = constBytes(seed, seed_length);
     if (seed_bytes.len < pk.Signing.seed_length) return fail(signing, .input_buffer_too_small);
     signing.value.deinit();
-    signing.value = .fromSeed(seed_bytes[0..pk.Signing.seed_length].*);
+    signing.value = pk.Signing.With(.caller).fromSeed(seed_bytes[0..pk.Signing.seed_length].*);
     _ = base64.encode(out, &signing.value.publicKey());
     return 0;
 }
@@ -1956,4 +2112,304 @@ test "a PK message, a pickle and a signature through the C API, and libolm's err
     var utility_memory: Placed(OlmUtility) = .{};
     const utility = utility_memory.get(olm_utility);
     try testing.expectEqual(0, olm_ed25519_verify(utility, &signing_key, 43, "msg", 3, &signature, 86));
+}
+
+/// The calls of a test that each leave no copy of a secret below their
+/// caller, and the count of those that left one, so that one run names
+/// every call that leaks.
+const Leaks = struct {
+    count: usize = 0,
+
+    fn check(leaks: *Leaks, name: []const u8, secrets: []const []const u8, comptime function: anytype, args: anytype) !void {
+        const copies = try stack.countCopiesLeft(secrets, function, args);
+        if (copies != 0) {
+            std.debug.print("{s} left {d} pieces of its secrets below its caller\n", .{ name, copies });
+            leaks.count += 1;
+        }
+    }
+};
+
+test "each C call that handles a secret leaves no copy of it below its caller" {
+    var prng: std.Random.DefaultPrng = .init(0x0c0f_fee5);
+    const random = prng.random();
+    var leaks: Leaks = .{};
+    const pickle_key = "a key for the pickles";
+
+    // Accounts.
+    var alice_memory: Placed(OlmAccount) = .{};
+    var bob_memory: Placed(OlmAccount) = .{};
+    var carol_memory: Placed(OlmAccount) = .{};
+    const alice = alice_memory.get(olm_account);
+    const bob = bob_memory.get(olm_account);
+    const carol = carol_memory.get(olm_account);
+    var seed: [64]u8 = undefined;
+    random.bytes(&seed);
+    var buffer = seed;
+    try leaks.check("olm_create_account", &.{ &seed, &alice.value.ed25519_key.secret_key, &alice.value.curve25519_key.secret_key }, olm_create_account, .{ alice, &buffer, buffer.len });
+    random.bytes(&seed);
+    buffer = seed;
+    try testing.expectEqual(0, olm_create_account(bob, &buffer, buffer.len));
+    random.bytes(seed[0..32]);
+    buffer = seed;
+    try leaks.check("olm_account_generate_one_time_keys", &.{ seed[0..32], &bob.value.one_time_keys[0].key_pair.secret_key }, olm_account_generate_one_time_keys, .{ bob, 1, &buffer, 32 });
+    random.bytes(seed[0..32]);
+    buffer = seed;
+    try leaks.check("olm_account_generate_fallback_key", &.{ seed[0..32], &bob.value.fallback_key.key_pair.secret_key }, olm_account_generate_fallback_key, .{ bob, &buffer, 32 });
+    const bob_secrets: []const []const u8 = &.{ &bob.value.ed25519_key.secret_key, &bob.value.curve25519_key.secret_key, &bob.value.one_time_keys[0].key_pair.secret_key, &bob.value.fallback_key.key_pair.secret_key };
+    var signature: [128]u8 = undefined;
+    try leaks.check("olm_account_sign", bob_secrets, olm_account_sign, .{ bob, "a message", 9, &signature, signature.len });
+    var pickled: [8 * 1024]u8 = undefined;
+    const account_pickled_length = olm_pickle_account_length(bob);
+    try leaks.check("olm_pickle_account", bob_secrets, olm_pickle_account, .{ bob, pickle_key, pickle_key.len, &pickled, pickled.len });
+    try leaks.check("olm_unpickle_account", bob_secrets, olm_unpickle_account, .{ carol, pickle_key, pickle_key.len, &pickled, account_pickled_length });
+
+    // Olm sessions.
+    var identity_keys: [128]u8 = undefined;
+    _ = olm_account_identity_keys(bob, &identity_keys, identity_keys.len);
+    var one_time_keys: [128]u8 = undefined;
+    _ = olm_account_one_time_keys(bob, &one_time_keys, one_time_keys.len);
+    var session_memory: Placed(OlmSession) = .{};
+    var bob_session_memory: Placed(OlmSession) = .{};
+    var copy_memory: Placed(OlmSession) = .{};
+    const session = session_memory.get(olm_session);
+    const bob_session = bob_session_memory.get(olm_session);
+    const copy = copy_memory.get(olm_session);
+    random.bytes(&seed);
+    buffer = seed;
+    try leaks.check("olm_create_outbound_session", &.{ &seed, &session.value.root_key, &session.value.sender_chain.chain_key.key, &session.value.sender_chain.ratchet_secret_key }, olm_create_outbound_session, .{ session, alice, identity_keys[15..].ptr, 43, one_time_keys[25..].ptr, 43, &buffer, 64 });
+    var chain_key = session.value.sender_chain.chain_key.key;
+    var encrypted: [512]u8 = undefined;
+    const encrypted_length = olm_encrypt_message_length(session, 5);
+    try leaks.check("olm_encrypt", &.{ &chain_key, &session.value.sender_chain.chain_key.key, &session.value.root_key }, olm_encrypt, .{ session, "hello", 5, @as(?[*]u8, null), 0, &encrypted, encrypted.len });
+    var received = encrypted;
+    try leaks.check("olm_create_inbound_session", &.{ &bob_session.value.root_key, &bob_session.value.receiver_chains[0].chain_key.key, &bob.value.one_time_keys[0].key_pair.secret_key }, olm_create_inbound_session, .{ bob_session, bob, &received, encrypted_length });
+    received = encrypted;
+    chain_key = bob_session.value.receiver_chains[0].chain_key.key;
+    var plaintext: [256]u8 = undefined;
+    try leaks.check("olm_decrypt", &.{ &chain_key, &bob_session.value.receiver_chains[0].chain_key.key }, olm_decrypt, .{ bob_session, 0, &received, encrypted_length, &plaintext, plaintext.len });
+    random.bytes(seed[0..32]);
+    buffer = seed;
+    const reply_length = olm_encrypt_message_length(bob_session, 5);
+    try leaks.check("olm_encrypt with a new ratchet key", &.{ seed[0..32], &bob_session.value.root_key, &bob_session.value.sender_chain.chain_key.key, &bob_session.value.sender_chain.ratchet_secret_key }, olm_encrypt, .{ bob_session, "hello", 5, &buffer, 32, &encrypted, encrypted.len });
+    received = encrypted;
+    const root_key = session.value.root_key;
+    const ratchet_key = session.value.sender_chain.ratchet_secret_key;
+    try leaks.check("olm_decrypt with a new ratchet key", &.{ &root_key, &ratchet_key, &session.value.root_key, &session.value.receiver_chains[0].chain_key.key }, olm_decrypt, .{ session, 1, &received, reply_length, &plaintext, plaintext.len });
+    const session_secrets: []const []const u8 = &.{ &bob_session.value.root_key, &bob_session.value.sender_chain.chain_key.key, &bob_session.value.sender_chain.ratchet_secret_key, &bob_session.value.receiver_chains[0].chain_key.key };
+    const session_pickled_length = olm_pickle_session_length(bob_session);
+    try leaks.check("olm_pickle_session", session_secrets, olm_pickle_session, .{ bob_session, pickle_key, pickle_key.len, &pickled, pickled.len });
+    try leaks.check("olm_unpickle_session", session_secrets, olm_unpickle_session, .{ copy, pickle_key, pickle_key.len, &pickled, session_pickled_length });
+
+    // Group sessions.
+    var outbound_memory: Placed(OlmOutboundGroupSession) = .{};
+    var outbound_copy_memory: Placed(OlmOutboundGroupSession) = .{};
+    var inbound_memory: Placed(OlmInboundGroupSession) = .{};
+    var imported_memory: Placed(OlmInboundGroupSession) = .{};
+    var inbound_copy_memory: Placed(OlmInboundGroupSession) = .{};
+    const outbound = outbound_memory.get(olm_outbound_group_session);
+    const outbound_copy = outbound_copy_memory.get(olm_outbound_group_session);
+    const inbound = inbound_memory.get(olm_inbound_group_session);
+    const imported = imported_memory.get(olm_inbound_group_session);
+    const inbound_copy = inbound_copy_memory.get(olm_inbound_group_session);
+    var group_seed: [OutboundGroupSession.seed_length]u8 = undefined;
+    random.bytes(&group_seed);
+    var group_buffer = group_seed;
+    try leaks.check("olm_init_outbound_group_session", &.{ &group_seed, std.mem.asBytes(&outbound.value.ratchet.data), &outbound.value.signing_key.secret_key }, olm_init_outbound_group_session, .{ outbound, &group_buffer, group_buffer.len });
+    const ratchet = outbound.value.ratchet.data;
+    var session_key: [512]u8 = undefined;
+    const session_key_length = olm_outbound_group_session_key_length(outbound);
+    try leaks.check("olm_outbound_group_session_key", &.{std.mem.asBytes(&ratchet)}, olm_outbound_group_session_key, .{ outbound, &session_key, session_key.len });
+    const group_length = olm_group_encrypt_message_length(outbound, 5);
+    try leaks.check("olm_group_encrypt", &.{ std.mem.asBytes(&ratchet), std.mem.asBytes(&outbound.value.ratchet.data), &outbound.value.signing_key.secret_key }, olm_group_encrypt, .{ outbound, "hello", 5, &encrypted, encrypted.len });
+    const outbound_secrets: []const []const u8 = &.{ std.mem.asBytes(&outbound.value.ratchet.data), &outbound.value.signing_key.secret_key };
+    try leaks.check("olm_pickle_outbound_group_session", outbound_secrets, olm_pickle_outbound_group_session, .{ outbound, pickle_key, pickle_key.len, &pickled, pickled.len });
+    try leaks.check("olm_unpickle_outbound_group_session", outbound_secrets, olm_unpickle_outbound_group_session, .{ outbound_copy, pickle_key, pickle_key.len, &pickled, OutboundGroupSession.pickled_length });
+    try leaks.check("olm_init_inbound_group_session", &.{std.mem.asBytes(&ratchet)}, olm_init_inbound_group_session, .{ inbound, &session_key, session_key_length });
+    received = encrypted;
+    try leaks.check("olm_group_decrypt", &.{std.mem.asBytes(&ratchet)}, olm_group_decrypt, .{ inbound, &received, group_length, &plaintext, plaintext.len, @as(?*u32, null) });
+    var exported: [512]u8 = undefined;
+    const exported_length = olm_export_inbound_group_session_length(inbound);
+    try leaks.check("olm_export_inbound_group_session", &.{std.mem.asBytes(&ratchet)}, olm_export_inbound_group_session, .{ inbound, &exported, exported.len, 0 });
+    try leaks.check("olm_import_inbound_group_session", &.{std.mem.asBytes(&ratchet)}, olm_import_inbound_group_session, .{ imported, &exported, exported_length });
+    try leaks.check("olm_pickle_inbound_group_session", &.{std.mem.asBytes(&ratchet)}, olm_pickle_inbound_group_session, .{ inbound, pickle_key, pickle_key.len, &pickled, pickled.len });
+    try leaks.check("olm_unpickle_inbound_group_session", &.{std.mem.asBytes(&ratchet)}, olm_unpickle_inbound_group_session, .{ inbound_copy, pickle_key, pickle_key.len, &pickled, InboundGroupSession.pickled_length });
+
+    // SAS.
+    var sas_memory: Placed(OlmSAS) = .{};
+    var their_sas_memory: Placed(OlmSAS) = .{};
+    const sas_object = sas_memory.get(olm_sas);
+    const their_sas = their_sas_memory.get(olm_sas);
+    random.bytes(seed[0..32]);
+    buffer = seed;
+    try leaks.check("olm_create_sas", &.{ seed[0..32], &sas_object.key_pair.secret_key }, olm_create_sas, .{ sas_object, &buffer, 32 });
+    random.bytes(seed[0..32]);
+    buffer = seed;
+    try testing.expectEqual(0, olm_create_sas(their_sas, &buffer, 32));
+    var their_key: [64]u8 = undefined;
+    _ = olm_sas_get_pubkey(their_sas, &their_key, their_key.len);
+    const prk = sas_object.established.prk.state[0..32];
+    try leaks.check("olm_sas_set_their_key", &.{ &sas_object.key_pair.secret_key, prk }, olm_sas_set_their_key, .{ sas_object, &their_key, 43 });
+    var sas_bytes: [6]u8 = undefined;
+    try leaks.check("olm_sas_generate_bytes", &.{prk}, olm_sas_generate_bytes, .{ sas_object, "info", 4, &sas_bytes, sas_bytes.len });
+    var mac: [64]u8 = undefined;
+    try leaks.check("olm_sas_calculate_mac", &.{prk}, olm_sas_calculate_mac, .{ sas_object, "input", 5, "info", 4, &mac, mac.len });
+
+    // PK.
+    var decryption_memory: Placed(OlmPkDecryption) = .{};
+    var decryption_copy_memory: Placed(OlmPkDecryption) = .{};
+    var encryption_memory: Placed(OlmPkEncryption) = .{};
+    var signing_memory: Placed(OlmPkSigning) = .{};
+    const decryption = decryption_memory.get(olm_pk_decryption);
+    const decryption_copy = decryption_copy_memory.get(olm_pk_decryption);
+    const encryption = encryption_memory.get(olm_pk_encryption);
+    const signing = signing_memory.get(olm_pk_signing);
+    random.bytes(seed[0..32]);
+    var public_key: [64]u8 = undefined;
+    try leaks.check("olm_pk_key_from_private", &.{ seed[0..32], &decryption.value.key_pair.secret_key }, olm_pk_key_from_private, .{ decryption, &public_key, public_key.len, &seed, 32 });
+    try testing.expectEqual(0, olm_pk_encryption_set_recipient_key(encryption, &public_key, 43));
+    var ephemeral_seed: [32]u8 = undefined;
+    random.bytes(&ephemeral_seed);
+    var pk_mac: [64]u8 = undefined;
+    var ephemeral_key: [64]u8 = undefined;
+    const ciphertext_length = olm_pk_ciphertext_length(encryption, 5);
+    try leaks.check("olm_pk_encrypt", &.{&ephemeral_seed}, olm_pk_encrypt, .{ encryption, "hello", 5, &encrypted, encrypted.len, &pk_mac, pk_mac.len, &ephemeral_key, ephemeral_key.len, &ephemeral_seed, 32 });
+    try leaks.check("olm_pk_decrypt", &.{ &decryption.value.key_pair.secret_key, &ephemeral_seed }, olm_pk_decrypt, .{ decryption, &ephemeral_key, 43, &pk_mac, 11, &encrypted, ciphertext_length, &plaintext, plaintext.len });
+    try leaks.check("olm_pickle_pk_decryption", &.{&decryption.value.key_pair.secret_key}, olm_pickle_pk_decryption, .{ decryption, pickle_key, pickle_key.len, &pickled, pickled.len });
+    try leaks.check("olm_unpickle_pk_decryption", &.{&decryption.value.key_pair.secret_key}, olm_unpickle_pk_decryption, .{ decryption_copy, pickle_key, pickle_key.len, &pickled, pk.Decryption.pickled_length, &public_key, public_key.len });
+    try leaks.check("olm_pk_get_private_key", &.{&decryption.value.key_pair.secret_key}, olm_pk_get_private_key, .{ decryption, &public_key, public_key.len });
+    random.bytes(seed[0..32]);
+    try leaks.check("olm_pk_signing_key_from_seed", &.{ seed[0..32], &signing.value.key_pair.secret_key }, olm_pk_signing_key_from_seed, .{ signing, &public_key, public_key.len, &seed, 32 });
+    try leaks.check("olm_pk_sign", &.{&signing.value.key_pair.secret_key}, olm_pk_sign, .{ signing, "a message", 9, &signature, signature.len });
+
+    // The utility and the pickle format.
+    var utility_memory: Placed(OlmUtility) = .{};
+    const utility = utility_memory.get(olm_utility);
+    random.bytes(&seed);
+    var digest: [64]u8 = undefined;
+    try leaks.check("olm_sha256", &.{&seed}, olm_sha256, .{ utility, &seed, seed.len, &digest, digest.len });
+    const raw_length = 48;
+    const sealed_length = _olm_enc_output_length(raw_length);
+    random.bytes(seed[0..raw_length]);
+    @memcpy(_olm_enc_output_pos(&pickled, raw_length)[0..raw_length], seed[0..raw_length]);
+    try leaks.check("_olm_enc_output", &.{seed[0..raw_length]}, _olm_enc_output, .{ pickle_key, pickle_key.len, &pickled, raw_length });
+    try leaks.check("_olm_enc_input", &.{seed[0..raw_length]}, _olm_enc_input, .{ pickle_key, pickle_key.len, &pickled, sealed_length, @as(?*ErrorCode, null) });
+
+    try testing.expectEqual(0, leaks.count);
+}
+
+test "each C call that holds a secret stays within the stack it overwrites" {
+    var prng: std.Random.DefaultPrng = .init(0x5eed_0c0f);
+    const random = prng.random();
+    const pickle_key = "a key for the pickles";
+    var pickled: [8 * 1024]u8 = undefined;
+
+    // Accounts.
+    var accounts: struct { alice: Placed(OlmAccount) = .{}, bob: Placed(OlmAccount) = .{}, random: [64]u8 = undefined } = .{};
+    const alice = accounts.alice.get(olm_account);
+    const bob = accounts.bob.get(olm_account);
+    random.bytes(&accounts.random);
+    try stack.expectWithinRestoring(.curve, createAccount, .{ alice, &accounts.random, accounts.random.len }, &accounts);
+    for ([_]*OlmAccount{ alice, bob }) |account| {
+        random.bytes(&accounts.random);
+        try testing.expectEqual(0, olm_create_account(account, &accounts.random, accounts.random.len));
+    }
+    random.bytes(&accounts.random);
+    try testing.expectEqual(1, olm_account_generate_one_time_keys(bob, 1, &accounts.random, 32));
+    random.bytes(&accounts.random);
+    try stack.expectWithinRestoring(.curve, generateFallbackKey, .{ bob, &accounts.random, 32 }, &accounts);
+    var unpickled: struct { account: Placed(OlmAccount) = .{}, pickled: [8 * 1024]u8 = undefined } = .{};
+    const account_copy = unpickled.account.get(olm_account);
+    const account_pickled_length = olm_pickle_account(bob, pickle_key, pickle_key.len, &unpickled.pickled, unpickled.pickled.len);
+    try stack.expectWithinRestoring(.large, unpickle, .{ account_copy, pickle_key, pickle_key.len, &unpickled.pickled, account_pickled_length }, &unpickled);
+
+    // Olm sessions, through Bob's first reply, which makes a ratchet key.
+    var identity_keys: [128]u8 = undefined;
+    _ = olm_account_identity_keys(bob, &identity_keys, identity_keys.len);
+    var one_time_keys: [128]u8 = undefined;
+    _ = olm_account_one_time_keys(bob, &one_time_keys, one_time_keys.len);
+    var sessions: struct { alice: Placed(OlmSession) = .{}, bob: Placed(OlmSession) = .{}, random: [64]u8 = undefined } = .{};
+    const session = sessions.alice.get(olm_session);
+    const bob_session = sessions.bob.get(olm_session);
+    random.bytes(&sessions.random);
+    const outbound_args = .{ session, alice, identity_keys[15..].ptr, 43, one_time_keys[25..].ptr, 43, &sessions.random, 64 };
+    try stack.expectWithinRestoring(.curve, createOutboundSession, outbound_args, &sessions);
+    try testing.expectEqual(0, @call(.auto, olm_create_outbound_session, outbound_args));
+    var encrypted: [512]u8 = undefined;
+    const encrypted_length = olm_encrypt(session, "hello", 5, null, 0, &encrypted, encrypted.len);
+    var received = encrypted;
+    const raw = decodeInPlace(received[0..encrypted_length]).?;
+    try stack.expectWithinRestoring(.curve, createInbound, .{ bob_session, bob, null, raw }, &sessions);
+    try testing.expectEqual(0, createInbound(bob_session, bob, null, raw));
+    random.bytes(sessions.random[0..32]);
+    try stack.expectWithinRestoring(.curve, encrypt, .{ bob_session, "hello", 5, &sessions.random, 32, &encrypted, encrypted.len }, &sessions);
+    const session_pickled_length = olm_pickle_session(bob_session, pickle_key, pickle_key.len, &pickled, pickled.len);
+    var unpickled_session: struct { session: Placed(OlmSession) = .{}, pickled: [8 * 1024]u8 } = .{ .pickled = pickled };
+    const session_copy = unpickled_session.session.get(olm_session);
+    try stack.expectWithinRestoring(.large, unpickle, .{ session_copy, pickle_key, pickle_key.len, &unpickled_session.pickled, session_pickled_length }, &unpickled_session);
+
+    // Group sessions, with an export far along the ratchet.
+    var groups: struct {
+        outbound: Placed(OlmOutboundGroupSession) = .{},
+        inbound: Placed(OlmInboundGroupSession) = .{},
+        random: [OutboundGroupSession.seed_length]u8 = undefined,
+        pickled: [1024]u8 = undefined,
+    } = .{};
+    const outbound = groups.outbound.get(olm_outbound_group_session);
+    const inbound = groups.inbound.get(olm_inbound_group_session);
+    random.bytes(&groups.random);
+    try stack.expectWithinRestoring(.curve, initOutboundGroupSession, .{ outbound, &groups.random, groups.random.len }, &groups);
+    try testing.expectEqual(0, olm_init_outbound_group_session(outbound, &groups.random, groups.random.len));
+    var session_key: [512]u8 = undefined;
+    try stack.expectWithin(.curve, writeOutboundGroupSessionKey, .{ outbound, &session_key, session_key.len });
+    const session_key_length = olm_outbound_group_session_key(outbound, &session_key, session_key.len);
+    try stack.expectWithinRestoring(.curve, initInboundGroupSession, .{ inbound, &session_key, session_key_length }, &groups);
+    try testing.expectEqual(0, olm_init_inbound_group_session(inbound, &session_key, session_key_length));
+    var exported: [512]u8 = undefined;
+    try stack.expectWithin(.hash, exportInboundGroupSession, .{ inbound, &exported, exported.len, 0x0102_0304 });
+    const exported_length = olm_export_inbound_group_session(inbound, &exported, exported.len, 0);
+    try stack.expectWithinRestoring(.hash, importInboundGroupSession, .{ inbound, &exported, exported_length }, &groups);
+    var pickled_length = olm_pickle_outbound_group_session(outbound, pickle_key, pickle_key.len, &groups.pickled, groups.pickled.len);
+    try stack.expectWithinRestoring(.symmetric, unpickle, .{ outbound, pickle_key, pickle_key.len, &groups.pickled, pickled_length }, &groups);
+    pickled_length = olm_pickle_inbound_group_session(inbound, pickle_key, pickle_key.len, &groups.pickled, groups.pickled.len);
+    try stack.expectWithinRestoring(.symmetric, unpickle, .{ inbound, pickle_key, pickle_key.len, &groups.pickled, pickled_length }, &groups);
+
+    // SAS.
+    var sas_state: struct { ours: Placed(OlmSAS) = .{}, theirs: Placed(OlmSAS) = .{}, random: [32]u8 = undefined, their_key: [64]u8 = undefined } = .{};
+    const ours = sas_state.ours.get(olm_sas);
+    const theirs = sas_state.theirs.get(olm_sas);
+    random.bytes(&sas_state.random);
+    try stack.expectWithinRestoring(.curve, createSas, .{ ours, &sas_state.random, sas_state.random.len }, &sas_state);
+    for ([_]*OlmSAS{ ours, theirs }) |sas_object| {
+        random.bytes(&sas_state.random);
+        try testing.expectEqual(0, olm_create_sas(sas_object, &sas_state.random, sas_state.random.len));
+    }
+    _ = olm_sas_get_pubkey(theirs, &sas_state.their_key, sas_state.their_key.len);
+    try stack.expectWithinRestoring(.curve, setTheirSasKey, .{ ours, &sas_state.their_key, 43 }, &sas_state);
+
+    // PK.
+    var pk_state: struct {
+        decryption: Placed(OlmPkDecryption) = .{},
+        encryption: Placed(OlmPkEncryption) = .{},
+        signing: Placed(OlmPkSigning) = .{},
+        pickled: [256]u8 = undefined,
+    } = .{};
+    const decryption = pk_state.decryption.get(olm_pk_decryption);
+    const encryption = pk_state.encryption.get(olm_pk_encryption);
+    const signing = pk_state.signing.get(olm_pk_signing);
+    var secret_key: [32]u8 = undefined;
+    random.bytes(&secret_key);
+    var public_key: [64]u8 = undefined;
+    try stack.expectWithinRestoring(.curve, setPkPrivateKey, .{ decryption, &public_key, public_key.len, &secret_key, secret_key.len }, &pk_state);
+    try testing.expectEqual(0, olm_pk_key_from_private(decryption, &public_key, public_key.len, &secret_key, secret_key.len));
+    try testing.expectEqual(0, olm_pk_encryption_set_recipient_key(encryption, &public_key, 43));
+    var ephemeral_seed: [32]u8 = undefined;
+    random.bytes(&ephemeral_seed);
+    var mac: [64]u8 = undefined;
+    var ephemeral_key: [64]u8 = undefined;
+    try stack.expectWithin(.curve, encryptPk, .{ encryption, "hello", 5, &encrypted, encrypted.len, &mac, mac.len, &ephemeral_key, ephemeral_key.len, &ephemeral_seed, ephemeral_seed.len });
+    const pk_pickled_length = olm_pickle_pk_decryption(decryption, pickle_key, pickle_key.len, &pk_state.pickled, pk_state.pickled.len);
+    try stack.expectWithinRestoring(.symmetric, unpicklePkDecryption, .{ decryption, pickle_key, pickle_key.len, &pk_state.pickled, pk_pickled_length, &public_key, public_key.len }, &pk_state);
+    try stack.expectWithin(.shallow, writePkPrivateKey, .{ decryption, &secret_key, secret_key.len });
+    random.bytes(&secret_key);
+    try stack.expectWithinRestoring(.curve, setPkSigningSeed, .{ signing, &public_key, public_key.len, &secret_key, secret_key.len }, &pk_state);
 }
