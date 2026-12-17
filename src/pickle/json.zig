@@ -12,8 +12,9 @@
 //!
 //! The pickle is written into the caller's buffer, and parsed with the
 //! caller's allocator, as `std.json.parseFromSliceLeaky` takes one, for the
-//! scanner's nesting and the items of each `List`: a fixed buffer on the
-//! caller's stack, so that nothing is allocated on the heap.
+//! scanner's nesting, the items of each `List` and the entries of each
+//! `IdMap`: a fixed buffer on the caller's stack, so that nothing is
+//! allocated on the heap.
 //!
 //! serde writes each byte of a secret as a decimal number of one to three
 //! digits, so the length of the JSON, and where each byte's digits fall in
@@ -97,8 +98,9 @@ pub const nesting_length = 512;
 
 /// Parses `raw`, the JSON of a pickle, as `T`, as `std.json.parseFromSliceLeaky`
 /// does: `allocator` holds the scanner's nesting, `nesting_length` bytes,
-/// and the items of each `List` in `T`, and the caller frees it all at
-/// once. A fixed buffer too small for them fails as `CorruptedPickle`.
+/// and the items of each `List` and the entries of each `IdMap` in `T`, and
+/// the caller frees it all at once. A fixed buffer too small for them fails
+/// as `CorruptedPickle`.
 pub fn parse(comptime T: type, allocator: std.mem.Allocator, raw: []const u8) Error!T {
     // serde ignores fields it does not know, and so does the parse.
     return std.json.parseFromSliceLeaky(T, allocator, raw, .{
@@ -439,36 +441,52 @@ pub fn List(comptime T: type, comptime capacity: usize) type {
 /// `capacity` entries; parsing keeps those of the highest IDs, so that an
 /// account from vodozemac, which may hold more one-time keys than ours,
 /// keeps its newest.
+///
+/// It keeps its entries in a buffer, as a `List` keeps its items, and for
+/// the same reason: the caller's (`initBuffer`) or, in a parsed map, the
+/// parse's allocator's, which gives it room for `capacity` entries. An
+/// account's two maps of one-time keys, 8 KiB, made the parse 92 KiB deep
+/// when they held their entries.
 pub fn IdMap(comptime V: type, comptime capacity: usize) type {
     return struct {
-        ids: [capacity]u64 = undefined,
-        values: [capacity]V = undefined,
-        len: usize = 0,
+        entries: std.ArrayList(Entry),
 
         const Self = @This();
 
-        pub const empty: Self = .{};
+        pub const Entry = struct {
+            id: u64,
+            value: V,
+        };
+
+        /// An empty map whose entries go in `buffer`, which holds no more
+        /// than `capacity`, as `std.ArrayList.initBuffer` makes a list.
+        /// The map is full when `buffer` is.
+        pub fn initBuffer(buffer: []Entry) Self {
+            std.lang.assert(buffer.len <= capacity);
+            return .{ .entries = .initBuffer(buffer) };
+        }
 
         /// The value of the entry with `id`.
         pub fn get(map: *const Self, id: u64) ?*const V {
-            const i = std.sort.lowerBound(u64, map.ids[0..map.len], id, orderId);
-            if (i == map.len or map.ids[i] != id) return null;
-            return &map.values[i];
+            const entries = map.entries.items;
+            const i = std.sort.lowerBound(Entry, entries, id, orderId);
+            if (i == entries.len or entries[i].id != id) return null;
+            return &entries[i].value;
         }
 
         pub fn jsonStringify(map: Self, jw: *Stringify) Stringify.Error!void {
             try jw.beginObject();
-            for (map.ids[0..map.len], map.values[0..map.len]) |id, value| {
+            for (map.entries.items) |entry| {
                 var digits: [20]u8 = undefined;
-                try jw.objectField(std.mem.print(&digits, "{d}", .{id}) catch unreachable);
-                try jw.write(value);
+                try jw.objectField(std.mem.print(&digits, "{d}", .{entry.id}) catch unreachable);
+                try jw.write(entry.value);
             }
             try jw.endObject();
         }
 
         pub fn jsonParse(allocator: std.mem.Allocator, source: *Scanner, options: ParseOptions) ParseError!Self {
             if (try source.next() != .object_begin) return error.UnexpectedToken;
-            var map: Self = .empty;
+            var map: Self = .initBuffer(try allocator.alloc(Entry, capacity));
             while (true) {
                 const id = switch (try source.next()) {
                     .string => |digits| try parseDigits(u64, digits),
@@ -484,28 +502,24 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
         /// later of two with one ID winning; when the map is full, the
         /// entry of the lowest ID drops out.
         pub fn put(map: *Self, id: u64, value: V) void {
-            var i = std.sort.lowerBound(u64, map.ids[0..map.len], id, orderId);
-            if (i < map.len and map.ids[i] == id) {
-                map.values[i] = value;
+            const entries = &map.entries;
+            const i = std.sort.lowerBound(Entry, entries.items, id, orderId);
+            if (i < entries.items.len and entries.items[i].id == id) {
+                entries.items[i].value = value;
                 return;
             }
-            if (map.len == capacity) {
-                if (i == 0) return;
-                // Drop the lowest, and shift the lower ones down a place.
-                std.mem.copyForwards(u64, map.ids[0 .. i - 1], map.ids[1..i]);
-                std.mem.copyForwards(V, map.values[0 .. i - 1], map.values[1..i]);
-                i -= 1;
-            } else {
-                std.mem.copyBackwards(u64, map.ids[i + 1 .. map.len + 1], map.ids[i..map.len]);
-                std.mem.copyBackwards(V, map.values[i + 1 .. map.len + 1], map.values[i..map.len]);
-                map.len += 1;
+            if (entries.items.len < entries.capacity) {
+                entries.insertAssumeCapacity(i, .{ .id = id, .value = value });
+                return;
             }
-            map.ids[i] = id;
-            map.values[i] = value;
+            if (i == 0) return;
+            // Drop the lowest, and shift the lower ones down a place.
+            std.mem.copyForwards(Entry, entries.items[0 .. i - 1], entries.items[1..i]);
+            entries.items[i - 1] = .{ .id = id, .value = value };
         }
 
-        fn orderId(a: u64, b: u64) std.math.Order {
-            return std.math.order(a, b);
+        fn orderId(id: u64, entry: Entry) std.math.Order {
+            return std.math.order(id, entry.id);
         }
     };
 }
@@ -593,13 +607,28 @@ test "a list is written as an array, and one longer than its capacity is refused
 
 test "a map keeps its entries in rising order, and the highest IDs when full" {
     const Map = IdMap(u8, 3);
-    const parsed = try parse(Map, std.testing.allocator, "{\"7\":7,\"2\":2,\"10\":10,\"5\":5,\"1\":1,\"5\":55}");
-    try std.testing.expectEqualSlices(u64, &.{ 5, 7, 10 }, parsed.ids[0..parsed.len]);
-    try std.testing.expectEqualSlices(u8, &.{ 55, 7, 10 }, parsed.values[0..parsed.len]);
+    var scratch: [nesting_length + @sizeOf([3]Map.Entry)]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    const parsed = try parse(Map, fba.allocator(), "{\"7\":7,\"2\":2,\"10\":10,\"5\":5,\"1\":1,\"5\":55}");
+    try std.testing.expectEqualSlices(Map.Entry, &.{
+        .{ .id = 5, .value = 55 },
+        .{ .id = 7, .value = 7 },
+        .{ .id = 10, .value = 10 },
+    }, parsed.entries.items);
+    try std.testing.expectEqual(55, parsed.get(5).?.*);
+    try std.testing.expectEqual(null, parsed.get(1));
+    try std.testing.expectEqual(null, parsed.get(11));
     var out: [64]u8 = undefined;
     var w: std.Io.Writer = .fixed(&out);
     try write(parsed, &w);
     try std.testing.expectEqualStrings("{\"5\":55,\"7\":7,\"10\":10}", w.buffered());
+
+    // A map in the caller's buffer is full when the buffer is, and takes
+    // its entries in any order.
+    var buffer: [2]Map.Entry = undefined;
+    var map: Map = .initBuffer(&buffer);
+    for ([_]u64{ 9, 4, 6 }) |id| map.put(id, @intCast(id));
+    try std.testing.expectEqualSlices(Map.Entry, &.{ .{ .id = 6, .value = 6 }, .{ .id = 9, .value = 9 } }, map.entries.items);
 }
 
 test "an integer, and a map's key, is read only from digits, as serde reads one" {
@@ -618,9 +647,13 @@ test "an integer, and a map's key, is read only from digits, as serde reads one"
     try std.testing.expectEqualStrings("{\"n\":42}", w.buffered());
 
     const Map = IdMap(u8, 3);
-    try std.testing.expectEqual(1, (try parse(Map, std.testing.allocator, "{\"0\":1}")).len);
-    for ([_][]const u8{ "{\"+5\":1}", "{\"05\":1}", "{\"1_0\":1}", "{\"\":1}", "{\" 5\":1}", "{\"5.0\":1}", "{\"-0\":1}" }) |bad|
-        try std.testing.expectError(error.CorruptedPickle, parse(Map, std.testing.allocator, bad));
+    var scratch: [nesting_length + @sizeOf([3]Map.Entry)]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    try std.testing.expectEqual(1, (try parse(Map, fba.allocator(), "{\"0\":1}")).entries.items.len);
+    for ([_][]const u8{ "{\"+5\":1}", "{\"05\":1}", "{\"1_0\":1}", "{\"\":1}", "{\" 5\":1}", "{\"5.0\":1}", "{\"-0\":1}" }) |bad| {
+        fba.reset();
+        try std.testing.expectError(error.CorruptedPickle, parse(Map, fba.allocator(), bad));
+    }
 }
 
 test "a signing key and a version are written by their variant's name" {

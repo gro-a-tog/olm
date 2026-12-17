@@ -529,7 +529,8 @@ const OneTimeKeysJson = struct {
     ) std.json.ParseError(std.json.Scanner)!OneTimeKeysJson {
         const Field = std.meta.FieldEnum(OneTimeKeysJson);
         if (try source.next() != .object_begin) return error.UnexpectedToken;
-        var keys: OneTimeKeysJson = .{ .next_key_id = 0, .public_keys = .empty, .private_keys = .empty };
+        // Each field is set once before the parse returns, as `seen` shows.
+        var keys: OneTimeKeysJson = undefined;
         var seen: std.EnumSet(Field) = .empty;
         while (true) {
             const name = switch (try source.next()) {
@@ -575,19 +576,32 @@ const FallbackKeyJson = struct {
     }
 };
 
+/// Where an account's mirror (`jsonPickle`) keeps the entries of its maps:
+/// room for the public and the secret half of each one-time key.
+const JsonStorage = struct {
+    public_keys: [max_one_time_keys]OneTimeKeysJson.KeyMap.Entry,
+    private_keys: [max_one_time_keys]OneTimeKeysJson.KeyMap.Entry,
+};
+
+/// The bytes that `unpickleJson` parses vodozemac's pickle with: the
+/// scanner's nesting, and room for both maps of one-time keys, with what
+/// aligning each may cost.
+const json_scratch_length = json.nesting_length + 2 * (@sizeOf([max_one_time_keys]OneTimeKeysJson.KeyMap.Entry) + @alignOf(OneTimeKeysJson.KeyMap.Entry));
+
 /// The account as vodozemac's `Account::from_libolm_pickle` turns
 /// libolm's pickle of it into its own, except that a signing key this
-/// library made keeps its seed. The next ID is one past the last ID the
-/// shared counter gave, for one-time and fallback keys alike, and the next
-/// fallback key's is one past the current one's.
-fn jsonPickle(account: *const Account) JsonPickle {
+/// library made keeps its seed, with the entries of its maps in `storage`.
+/// The next ID is one past the last ID the shared counter gave, for
+/// one-time and fallback keys alike, and the next fallback key's is one
+/// past the current one's.
+fn jsonPickle(account: *const Account, storage: *JsonStorage) JsonPickle {
     var pickled: JsonPickle = .{
         .signing_key = .of(&account.ed25519_key),
         .diffie_hellman_key = .{ .bytes = account.curve25519_key.secret_key },
         .one_time_keys = .{
             .next_key_id = account.next_one_time_key_id +% 1,
-            .public_keys = .empty,
-            .private_keys = .empty,
+            .public_keys = .initBuffer(&storage.public_keys),
+            .private_keys = .initBuffer(&storage.private_keys),
         },
         .fallback_keys = .{
             .key_id = .{ .value = if (account.fallback_key_count >= 1) account.fallback_key.id +% 1 else 0 },
@@ -595,7 +609,11 @@ fn jsonPickle(account: *const Account) JsonPickle {
             .previous_fallback_key = if (account.fallback_key_count >= 2) .of(&account.previous_fallback_key) else null,
         },
     };
-    for (account.one_time_keys[0..account.one_time_key_count]) |*key| {
+    // The oldest first, which rising IDs put at the end of each map.
+    var i = account.one_time_key_count;
+    while (i > 0) {
+        i -= 1;
+        const key = &account.one_time_keys[i];
         pickled.one_time_keys.private_keys.put(key.id, .{ .bytes = key.key_pair.secret_key });
         if (!key.is_published) pickled.one_time_keys.public_keys.put(key.id, .{ .bytes = key.key_pair.public_key });
     }
@@ -609,7 +627,9 @@ pub inline fn pickledJsonLength(account: *const Account) usize {
 }
 
 fn pickledJsonLengthInner(account: *const Account) usize {
-    var pickled = account.jsonPickle();
+    var storage: JsonStorage = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&storage));
+    var pickled = account.jsonPickle(&storage);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
     return json.pickledLength(pickled);
 }
@@ -621,7 +641,9 @@ pub inline fn pickleJson(account: *const Account, key: *const [json.key_length]u
 }
 
 fn pickleJsonInner(account: *const Account, key: *const [json.key_length]u8, out: []u8) error{NoSpaceLeft}![]u8 {
-    var pickled = account.jsonPickle();
+    var storage: JsonStorage = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&storage));
+    var pickled = account.jsonPickle(&storage);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pickled));
     return json.pickle(pickled, key, out);
 }
@@ -638,12 +660,13 @@ pub const UnpickleJsonError = json.UnpickleError || error{
 /// the newest. A fallback key with no current one beside it cannot be
 /// held, and fails as `CorruptedPickle`.
 pub inline fn unpickleJson(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!Account {
-    return stack.callThenBurn(.deep, unpickleJsonInner, .{ key, pickled });
+    return stack.callThenBurn(.large, unpickleJsonInner, .{ key, pickled });
 }
 
 fn unpickleJsonInner(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!Account {
-    var nesting: [json.nesting_length]u8 = undefined;
-    var fba: std.heap.FixedBufferAllocator = .init(&nesting);
+    var scratch: [json_scratch_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
     var p = try json.unpickle(JsonPickle, fba.allocator(), key, pickled);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&p));
     return fromJsonPickle(&p);
@@ -659,14 +682,16 @@ fn fromJsonPickle(p: *const JsonPickle) (json.Error || error{KeyIdOutOfRange})!A
     if (keys.next_key_id > std.math.maxInt(u32)) return error.KeyIdOutOfRange;
     account.next_one_time_key_id = @as(u32, @intCast(keys.next_key_id)) -% 1;
     // The newest first, as libolm orders them.
-    var i = keys.private_keys.len;
+    const private_keys = keys.private_keys.entries.items;
+    var i = private_keys.len;
     while (i > 0) {
         i -= 1;
-        const id = std.math.cast(u32, keys.private_keys.ids[i]) orelse return error.KeyIdOutOfRange;
+        const entry = &private_keys[i];
+        const id = std.math.cast(u32, entry.id) orelse return error.KeyIdOutOfRange;
         account.one_time_keys[account.one_time_key_count] = .{
             .id = id,
             .is_published = keys.public_keys.get(id) == null,
-            .key_pair = x25519.generateDeterministic(keys.private_keys.values[i].bytes),
+            .key_pair = x25519.generateDeterministic(entry.value.bytes),
         };
         account.one_time_key_count += 1;
     }
@@ -950,7 +975,7 @@ test "each call that handles the account's secrets stays within the stack it ove
     try stack.expectWithin(.large, pickledJsonLengthInner, .{&account});
     try stack.expectWithin(.large, pickleJsonInner, .{ &account, &json_key, &pickled_json });
     const sealed_json = try account.pickleJson(&json_key, &pickled_json);
-    try stack.expectWithinRestoring(.deep, unpickleJsonInner, .{ &json_key, sealed_json }, &pickled_json);
+    try stack.expectWithinRestoring(.large, unpickleJsonInner, .{ &json_key, sealed_json }, &pickled_json);
 
     const dehydration_key: [dehydration_key_length]u8 = @splat(9);
     const nonce: [dehydration_nonce_length]u8 = @splat(1);
@@ -1122,10 +1147,15 @@ test "an account vodozemac made reads with the keys it reported, and makes its n
 
 test "an account's pickle in vodozemac's format refuses IDs past 32 bits, and keeps the newest of too many keys" {
     const Pickle = JsonPickle;
+    var storage: JsonStorage = undefined;
     var pickled: Pickle = .{
         .signing_key = .{ .normal = .{ .bytes = @splat(1) } },
         .diffie_hellman_key = .{ .bytes = @splat(2) },
-        .one_time_keys = .{ .next_key_id = 0, .public_keys = .empty, .private_keys = .empty },
+        .one_time_keys = .{
+            .next_key_id = 0,
+            .public_keys = .initBuffer(&storage.public_keys),
+            .private_keys = .initBuffer(&storage.private_keys),
+        },
         .fallback_keys = .{ .key_id = .{ .value = 0 } },
     };
     const key: [json.key_length]u8 = @splat(3);
@@ -1152,7 +1182,9 @@ test "an account's pickle in vodozemac's format refuses IDs past 32 bits, and ke
         try raw.writeAll("]");
     }
     try raw.writeAll("}},\"fallback_keys\":{\"key_id\":0,\"fallback_key\":null,\"previous_fallback_key\":null}}");
-    var parsed = try json.parse(JsonPickle, testing.allocator, raw.buffered());
+    var scratch: [json_scratch_length]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    var parsed = try json.parse(JsonPickle, fba.allocator(), raw.buffered());
     var many = try fromJsonPickle(&parsed);
     defer many.deinit();
     try testing.expectEqual(max_one_time_keys, many.one_time_key_count);
@@ -1162,14 +1194,19 @@ test "an account's pickle in vodozemac's format refuses IDs past 32 bits, and ke
 }
 
 test "an account's one-time keys in vodozemac's format take the older name of the next ID, and refuse a field given twice or left out" {
-    const keys = try json.parse(OneTimeKeysJson, testing.allocator, "{\"key_id\":2,\"other\":[1],\"public_keys\":{},\"private_keys\":{}}");
+    var scratch: [json_scratch_length]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    const keys = try json.parse(OneTimeKeysJson, fba.allocator(), "{\"key_id\":2,\"other\":[1],\"public_keys\":{},\"private_keys\":{}}");
     try testing.expectEqual(2, keys.next_key_id);
     for ([_][]const u8{
         "{\"next_key_id\":1,\"key_id\":2,\"public_keys\":{},\"private_keys\":{}}",
         "{\"next_key_id\":1,\"public_keys\":{},\"public_keys\":{},\"private_keys\":{}}",
         "{\"next_key_id\":1,\"public_keys\":{}}",
         "{\"next_key_id\":1.0,\"public_keys\":{},\"private_keys\":{}}",
-    }) |bad| try testing.expectError(error.CorruptedPickle, json.parse(OneTimeKeysJson, testing.allocator, bad));
+    }) |bad| {
+        fba.reset();
+        try testing.expectError(error.CorruptedPickle, json.parse(OneTimeKeysJson, fba.allocator(), bad));
+    }
 }
 
 test "an account dehydrates as vodozemac dehydrates it, byte for byte, and rehydrates what vodozemac wrote" {
