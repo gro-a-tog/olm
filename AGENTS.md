@@ -61,7 +61,7 @@ Libraries come from the project's repositories at `https://github.com/gro-a-tog`
 
 A change is done when you have run it and seen it work: `zig build test`, `zig build lint`, the interoperation tests against vodozemac, libolm's own tests against our C library, and the benchmark. Evidence goes under `.verify/`, which git ignores.
 
-`zig build lint` runs zlinter and ziglint with zui's rules over every Zig file, then the checks on the repository that no linter makes, since zui's linting and design rules carry over here. `lint/README.md` explains each rule and each check, and why it is on.
+`zig build lint` runs zlinter with zui's rules over every Zig file, then the checks on the repository that no linter makes, since zui's linting and design rules carry over here. `lint/README.md` explains each rule and each check, and why it is on.
 
 ## Commits
 

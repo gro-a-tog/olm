@@ -7,10 +7,6 @@
             .url = "git+https://github.com/gro-a-tog/zlinter#5e32708fac348ed526a93b6b81065af33f92d65f",
             .hash = "zlinter-0.0.1-OjQ08W5rFgBOPLYn0RrtxTi0dU-qsSFK8KTBMQ1LTcFL",
         },
-        .ziglint = .{
-            .url = "git+https://github.com/gro-a-tog/ziglint#236bc6a88bd1becf35cb4335cdb44e19d4517bde",
-            .hash = "ziglint-0.9.0-t0bwLx30CAD5ALn61aBzr5kvwxJsYFeuuUJXQ03k7RR9",
-        },
     },
     .paths = .{
         "build.zig",

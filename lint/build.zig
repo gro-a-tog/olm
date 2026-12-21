@@ -1,22 +1,39 @@
-//! Builds zlinter and ziglint and runs them over olm, one directory up, with
-//! the rules std's own code follows. The linters are a package of their own so
-//! that a `zig build` of olm, or of a project that depends on it, never
-//! compiles their build scripts.
+//! Builds zlinter and runs it over olm, one directory up, with the rules
+//! std's own code follows. The linter is a package of its own so that a
+//! `zig build` of olm, or of a project that depends on it, never compiles its
+//! build script.
 
 const std = @import("std");
 const zlinter = @import("zlinter");
 
-/// The tracked directories, relative to olm's root, that no linter reads.
+/// The tracked directories, relative to olm's root, that the linter does not
+/// read.
 const unlinted: []const []const u8 = &.{
     // Notes and kept evidence, not meant to compile.
     ".audit",
+};
+
+/// The project's own rules, each in `rules/<name>.zig` with its tests, as
+/// zui keeps them. The first three come from tako's lint package. The others
+/// were ziglint's, whose number README.md gives beside each.
+const own_rules = [_][]const u8{
+    "no_name_prefix",
+    "no_c_outside_ffi",
+    "no_unapproved_vtable",
+    "no_duplicate_import",
+    "split_compound_assert",
+    "this_alias",
+    "no_redundant_catch",
+    "prefer_write_all",
+    "specific_testing_assertion",
+    "no_instance_decl_access",
 };
 
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Test the project's own rules");
     const zlinter_dependency = b.dependency("zlinter", .{});
     const zlinter_module = zlinter_dependency.module("zlinter");
-    for ([_][]const u8{ "no_name_prefix", "no_c_outside_ffi", "no_unapproved_vtable" }) |name| {
+    for (own_rules) |name| {
         const rule_tests = b.addTest(.{
             .name = name,
             .root_module = b.createModule(.{
@@ -72,9 +89,15 @@ pub fn build(b: *std.Build) void {
         .c_modules = &[_][]const u8{"libolm"},
     });
     builder.addRule(.{ .custom = .{ .name = "no_unapproved_vtable", .path = "rules/no_unapproved_vtable.zig" } }, .{});
+    builder.addRule(.{ .custom = .{ .name = "no_duplicate_import", .path = "rules/no_duplicate_import.zig" } }, .{});
+    builder.addRule(.{ .custom = .{ .name = "split_compound_assert", .path = "rules/split_compound_assert.zig" } }, .{});
+    builder.addRule(.{ .custom = .{ .name = "this_alias", .path = "rules/this_alias.zig" } }, .{});
+    builder.addRule(.{ .custom = .{ .name = "no_redundant_catch", .path = "rules/no_redundant_catch.zig" } }, .{});
+    builder.addRule(.{ .custom = .{ .name = "prefer_write_all", .path = "rules/prefer_write_all.zig" } }, .{});
+    builder.addRule(.{ .custom = .{ .name = "specific_testing_assertion", .path = "rules/specific_testing_assertion.zig" } }, .{});
+    builder.addRule(.{ .custom = .{ .name = "no_instance_decl_access", .path = "rules/no_instance_decl_access.zig" } }, .{});
 
-    // Both linters read every Zig file that git does not ignore, tracked or
-    // not. `ziglint.sh` asks git the same question.
+    // The linter reads every Zig file that git does not ignore, tracked or not.
     const root = std.mem.trimEnd(u8, b.run(&.{ "git", "rev-parse", "--show-toplevel" }), "\n");
     const listed = b.run(&.{ "git", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.zig" });
     var files = std.mem.tokenizeScalar(u8, listed, '\n');
@@ -92,20 +115,8 @@ pub fn build(b: *std.Build) void {
     run_linter.cast(std.Build.Step.Run).?.setCwd(b.path(".."));
     run_linter.dependOn(test_step);
 
-    // ziglint reads `.ziglint.zon` in olm's root. It cannot exclude a path,
-    // so `ziglint.sh` hands it the files.
-    const ziglint = b.dependency("ziglint", .{ .optimize = .ReleaseFast }).artifact("ziglint");
-    const run_ziglint = b.addSystemCommand(&.{"sh"});
-    run_ziglint.addFileArg(b.path("ziglint.sh"));
-    run_ziglint.addArtifactArg(ziglint);
-    run_ziglint.addArgs(unlinted);
-    run_ziglint.setCwd(b.path(".."));
-    run_ziglint.has_side_effects = true;
-    run_ziglint.expectExitCode(0);
-
     const lint_step = b.step("lint", "Lint olm, after testing the project's own rules");
     lint_step.dependOn(run_linter);
-    lint_step.dependOn(&run_ziglint.step);
 }
 
 /// Whether `path` names something inside `directory`.

@@ -166,16 +166,16 @@ fn addKernelCopy(
     });
 }
 
-/// `zig build lint`: the linters of `lint/`, run as a child build so that
-/// this build never compiles their build scripts, then the checks on the
-/// repository that no linter makes. `lint/README.md` explains each.
+/// `zig build lint`: the linter of `lint/`, run as a child build so that this
+/// build never compiles its build script, then the checks on the repository
+/// that no linter makes. `lint/README.md` explains each.
 fn addLint(b: *std.Build) void {
     const step = b.step("lint", "Check the code against the conventions std follows, and the repository against its own rules");
-    const linters = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "lint", "--" });
-    linters.setCwd(b.path("lint"));
-    linters.addPassthruArgs();
-    linters.has_side_effects = true;
-    step.dependOn(&linters.step);
+    const linter = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "lint", "--" });
+    linter.setCwd(b.path("lint"));
+    linter.addPassthruArgs();
+    linter.has_side_effects = true;
+    step.dependOn(&linter.step);
 
     // Each check is a script that names the file to change when it fails.
     for ([_][]const u8{
