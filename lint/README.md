@@ -109,12 +109,11 @@ the same name, cut to what olm has.
 
 | Check | What it refuses | Why it holds here |
 |---|---|---|
-| `checks/no-rust.sh` | A Rust source, a cargo manifest or lock file, or a toolchain file outside `bench/` and `.audit/probes/`, and a line of `build.zig` or `build.zig.zon` that runs cargo or rustc or fetches a crate. | No Rust goes into what olm ships (AGENTS.md). vodozemac is the rival olm is measured and checked against, and `bench/vodozemac/cargo.sh` builds it for the two steps that need it. `build.zig` ran cargo itself until 2026-12-15, and the check fails on that file. |
+| `checks/no-rust.sh` | A Rust source, a cargo manifest or lock file, or a toolchain file outside `bench/`, and a line of `build.zig` or `build.zig.zon` that runs cargo or rustc or fetches a crate. | No Rust goes into what olm ships (AGENTS.md). vodozemac is the rival olm is measured and checked against, and `bench/vodozemac/cargo.sh` builds it for the two steps that need it. `build.zig` ran cargo itself until 2026-12-15, and the check fails on that file. |
 | `checks/no-pattern-kill.sh` | `pkill` or `killall` in a shell script or a Python file, and in a shell script a `pgrep` that is not by a parent (`-P`). | Agents work on olm in several checkouts at once. In zui on 2026-12-12 an agent's `pkill -f` ended another checkout's test run. |
-| `checks/no-scratch-paths.sh` | A tracked file outside `.audit/`, or a probe under `.audit/probes/`, that names a path in an agent session's scratch directory. | Such a directory is emptied when the session ends, so a document that cites it cites nothing. |
+| `checks/no-scratch-paths.sh` | A tracked file that names a path in an agent session's scratch directory. | Such a directory is emptied when the session ends, so a document that cites it cites nothing. |
 | `checks/no-function-identity.sh` | Zig that compares a function's address. | A release build folds functions whose code is the same into one, so the comparison differs between a debug and a release build. In zui it took a view of one type for another. |
-| `checks/package.sh` | A project that fetches olm and cannot build it, because olm's build reads a file that `.paths` of `build.zig.zon` leaves out. The probe in `.audit/probes/package/` builds such a project from an archive of the index. | matrix-sdk fetches olm by URL, and every other test runs inside the repository, where every file is there. |
+| `checks/package.sh` | A project that fetches olm and cannot build it, because olm's build reads a file that `.paths` of `build.zig.zon` leaves out. The probe in `package/` builds such a project from an archive of the index. | A project that fetches olm by URL gets only those files, and every other test runs inside the repository, where every file is there. |
 
-zui's other checks guard what olm does not have: a verification map and
-its recipes, a baseline of the benchmark's instructions, web-platform-tests,
-and a swarm's scripts.
+zui's other checks guard what olm does not have, such as a baseline of the
+benchmark's instructions and web-platform-tests.

@@ -29,7 +29,7 @@ The bar is to be faster than vodozemac, matrix.org's Rust implementation, by eno
 
 ## Zig master is the only Zig
 
-The project follows Zig master, as zui does. zui's `AGENTS.md` (https://github.com/gro-a-tog/zui/blob/master/AGENTS.md), under "Zig master is the only Zig", lists what remembered Zig gets wrong, and its `docs/research/zig-master.md` has the evidence. The installed std is the source of truth (`zig env` prints `std_dir`). Study it before every write to a Zig file, model your code on the std code that does the same kind of thing, and name that file when you explain a choice.
+The project follows Zig master, as zui does. zui's `AGENTS.md` (https://github.com/gro-a-tog/zui/blob/master/AGENTS.md), under "Zig master is the only Zig", lists what remembered Zig gets wrong. The installed std is the source of truth (`zig env` prints `std_dir`). Study it before every write to a Zig file, model your code on the std code that does the same kind of thing, and name that file when you explain a choice.
 
 ## Name things the way std does
 
@@ -59,10 +59,10 @@ Libraries come from the project's repositories at `https://github.com/gro-a-tog`
 
 ## Proof
 
-A change is done when you have run it and seen it work: `zig build test`, `zig build lint`, the interoperation tests against vodozemac, libolm's own tests against our C library, and the benchmark. Evidence goes under `.verify/`, which git ignores. A finding a later reader needs goes under `.audit/probes/<lane>/`, under the lane (the branch of work) that found it, and is committed.
+A change is done when you have run it and seen it work: `zig build test`, `zig build lint`, the interoperation tests against vodozemac, libolm's own tests against our C library, and the benchmark. Evidence goes under `.verify/`, which git ignores.
 
 `zig build lint` runs zlinter and ziglint with zui's rules over every Zig file, then the checks on the repository that no linter makes, since zui's linting and design rules carry over here. `lint/README.md` explains each rule and each check, and why it is on.
 
 ## Commits
 
-Write the subject in the imperative and the body as whole sentences in active voice, saying why. Leave out AI attribution lines. The hooks in `.githooks/` refuse a message that breaks the last rule, and a branch, a tag or a message that holds a private word of the clone, one that `git config hooks.privateword` lists. Git runs them once `core.hooksPath` points at `.githooks`. The branch is `master`. Never push.
+Write the subject in the imperative and the body as whole sentences in active voice, saying why. Leave out AI attribution lines. The branch is `master`. Never push.

@@ -1,0 +1,9 @@
+.{
+    .name = .consumer,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.18.0-dev.1375+c37d733de",
+    .paths = .{""},
+    .fingerprint = 0x705b3727626012b7,
+    // run.sh adds olm, fetched from an archive of the repository's index.
+    .dependencies = .{},
+}
