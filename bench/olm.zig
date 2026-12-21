@@ -2,38 +2,17 @@
 //!
 //!     bench-olm <measure> <count> <measured>
 //!
-//! Each measure first builds what its operations need, `count` of them where
-//! each operation uses up its input, and then, when `measured` is 1, runs
-//! the operation `count` times and prints the nanoseconds of one. Run with
-//! `measured` 0, it builds the same and stops, so that `bench/run.sh` can
-//! subtract the instructions of the setup from those of the measured run.
-//! `memory` prints the bytes a session keeps instead.
+//! Each measure builds the input for `count` operations and then, when
+//! `measured` is 1, runs them and prints the nanoseconds of one. With
+//! `measured` 0 it only builds, so `bench/run.sh` can subtract the setup's
+//! instructions. `memory` prints the bytes a session keeps instead.
 //!
 //! `megolm-each-<n>` and `megolm-batch-<n>` decrypt `n` messages of one
-//! session in each operation: one by one, or in one call to the batch.
-//!
-//! `sas` is one side of a verification by emoji, from its key pair to both
-//! of the MACs it sends; `pk-encrypt` and `pk-decrypt` are key backup's
-//! encryption of one room key; `pk-sign` is a cross-signing signature.
-//!
-//! A measure that ends in `-v2` is the measure of its name without the
-//! suffix, on sessions of version 2, whose MACs are whole. One that ends in
-//! `-json` pickles in vodozemac's format, as vodozemac's own pickles are:
-//! the account of `pickle-account`, and an outbound and an inbound Megolm
-//! session.
-//! `dehydrate` and `rehydrate` turn that account into a dehydrated device
-//! (MSC3814) and back. `megolm-merge` merges two copies of one session,
-//! `merge_gap` indices apart. The measures that start with `ecies-` and
-//! `hpke-` are the secure channel of a QR login, of MSC4108 and of
-//! MSC4388: `-establish` opens both ends of one, and the others send one
-//! `m.login.secrets` from device S to device G on an open one.
-//!
-//! A program that lacks a measure prints `none` for it, and runs nothing,
-//! so that `bench/run.sh` leaves it out of that row; this one lacks none.
-//!
-//! `bench/c_api.zig` runs the same measures on libolm's C API, and
-//! `bench/vodozemac/src/bin/bench.rs` on vodozemac. Each takes its random
-//! bytes from a CSPRNG in the process, seeded once by the system.
+//! session per operation, one by one or in one batch call. A `-v2` measure
+//! runs on sessions of version 2, and a `-json` one uses vodozemac's pickle
+//! format. `dehydrate` and `rehydrate` are MSC3814. The `ecies-` and `hpke-`
+//! measures are the QR login channels of MSC4108 and MSC4388: `-establish`
+//! opens both ends, and the others send one `m.login.secrets`.
 
 const std = @import("std");
 const Io = std.Io;
@@ -93,8 +72,7 @@ const Many = struct {
     batch: bool,
     messages: usize,
 
-    /// The measure that `name` asks for, `megolm-each-<n>` or
-    /// `megolm-batch-<n>`, or null for a measure of `Measure`.
+    /// Parses `megolm-each-<n>` or `megolm-batch-<n>`, or returns null.
     fn parse(name: []const u8) ?Many {
         for ([_]bool{ false, true }, [_][]const u8{ "megolm-each-", "megolm-batch-" }) |batch, prefix| {
             const n = std.mem.cutPrefix(u8, name, prefix) orelse continue;
@@ -107,9 +85,7 @@ const Many = struct {
 const plaintext: [1024]u8 = @splat('x');
 const pickle_key: [32]u8 = @splat(0x5a);
 
-/// The strings of one side of an m.sas.v1 exchange: the info of the bytes
-/// and of the two MACs, and what the MACs cover, a device key and the list
-/// of key ids.
+/// The strings of one side of an m.sas.v1 exchange.
 const sas_info = "MATRIX_KEY_VERIFICATION_SAS|@alice:example.org|ALICEDEVICE|hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo|@bob:example.org|BOBDEVICE|3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08|txn";
 const sas_key_info = "MATRIX_KEY_VERIFICATION_MAC@alice:example.orgALICEDEVICE@bob:example.orgBOBDEVICEtxned25519:ALICEDEVICE";
 const sas_key_ids_info = "MATRIX_KEY_VERIFICATION_MAC@alice:example.orgALICEDEVICE@bob:example.orgBOBDEVICEtxnKEY_IDS";
@@ -120,7 +96,7 @@ const sas_key_ids = "ed25519:ALICEDEVICE";
 /// with its sender's keys, is 449 bytes.
 const room_key: [449]u8 = @splat('k');
 
-/// What a cross-signing key signs, about the length of a device's keys in
+/// What a cross-signing key signs, about as long as a device's keys in
 /// canonical JSON.
 const signed: [300]u8 = @splat('s');
 
@@ -130,8 +106,8 @@ const dehydration_key: [Account.dehydration_key_length]u8 = @splat(0x3c);
 /// How many indices apart the two copies are that `megolm-merge` merges.
 const merge_gap = 4;
 
-/// The first message of a QR login's secure channel, which device S sends
-/// as it opens its end, and device G's answer, as MSC4108 has them.
+/// The first message of a QR login's secure channel, from device S, and
+/// device G's answer, as MSC4108 has them.
 const login_initiate = "MATRIX_QR_CODE_LOGIN_INITIATE";
 const login_ok = "MATRIX_QR_CODE_LOGIN_OK";
 
@@ -139,7 +115,6 @@ const login_ok = "MATRIX_QR_CODE_LOGIN_OK";
 /// three cross-signing keys and a backup key in compact JSON: 370 bytes.
 const login_secrets: [370]u8 = @splat('q');
 
-/// What every measure gets.
 const Bench = struct {
     io: Io,
     gpa: std.mem.Allocator,
@@ -231,10 +206,8 @@ const Messages = struct {
     }
 };
 
-/// Both ends of `olm.ecies`'s secure channel of a QR login as one
-/// establishment opens them: device G's key pair, whose public key the QR
-/// code shows, device S's end to that key with the first message it sends,
-/// and G's end from that message, which decrypts it.
+/// Both ends of `olm.ecies`'s secure channel as one establishment opens
+/// them: device G's key pair, S's end with its first message, and G's end.
 const EciesChannels = struct {
     s: olm.ecies.Channel,
     g: olm.ecies.Channel,
@@ -259,7 +232,7 @@ const EciesChannels = struct {
     }
 
     /// Fails unless G read S's first message, both ends show one check
-    /// code, and G decrypts `m.login.secrets` from S back.
+    /// code, and G decrypts `m.login.secrets` from S.
     fn check(channels: *EciesChannels) !void {
         if (!std.mem.eql(u8, &channels.initiate, login_initiate)) return error.WrongPlaintext;
         if (!std.meta.eql(channels.s.checkCode(), channels.g.checkCode())) return error.WrongCheckCode;
@@ -270,11 +243,9 @@ const EciesChannels = struct {
     }
 };
 
-/// Both ends of `olm.hpke`'s secure channel of a QR login as one
-/// establishment opens them both ways: device G's key pair, device S's end
-/// to its key with the first message it seals, G's end from that message,
-/// which opens it and seals the answer, and S's acceptance of the answer,
-/// which it opens. No message has associated data.
+/// Both ends of `olm.hpke`'s secure channel as one establishment opens them
+/// both ways: device G's key pair, S's end with its first message, G's end
+/// with its answer, and S's acceptance of the answer.
 const HpkeChannels = struct {
     s: olm.hpke.Channel,
     g: olm.hpke.Channel,
@@ -304,7 +275,7 @@ const HpkeChannels = struct {
     }
 
     /// Fails unless each end read the other's first message, both show one
-    /// check code, and G opens `m.login.secrets` from S back.
+    /// check code, and G opens `m.login.secrets` from S.
     fn check(channels: *HpkeChannels) !void {
         if (!std.mem.eql(u8, &channels.initiate, login_initiate)) return error.WrongPlaintext;
         if (!std.mem.eql(u8, &channels.ok, login_ok)) return error.WrongPlaintext;
@@ -352,9 +323,8 @@ const measures = struct {
         return b.end();
     }
 
-    /// A first message to each of `count` accounts, which each receives:
-    /// it makes the session, decrypts the message and forgets the one-time
-    /// key, as vodozemac's `create_inbound_session` does in one call.
+    /// A first message to each of `count` accounts, which each receives as
+    /// vodozemac's `create_inbound_session` does in one call.
     fn inbound(b: *Bench) !?f64 {
         const alice: Account = .generate(b.io);
         const bobs = try b.gpa.alloc(Account, b.count);
@@ -459,8 +429,8 @@ const measures = struct {
             message_end.* = end;
         }
         var out: [2048]u8 = undefined;
-        // A copy of the session, so that the measured one starts where it
-        // did, decrypts the first message back.
+        // A copy decrypts the first message, so the measured session starts
+        // where it did.
         var copy = session;
         if (!std.mem.eql(u8, (try copy.decrypt(messages.get(0), &out)).plaintext, &plaintext)) return error.WrongPlaintext;
         if (!b.begin()) return null;
@@ -469,8 +439,7 @@ const measures = struct {
     }
 
     /// `count` operations of `many.messages` messages each, all of one
-    /// session, decrypted one by one or each operation's in one call to
-    /// `decryptBatch`, which checks their signatures together.
+    /// session, decrypted one by one or in one call to `decryptBatch`.
     fn decryptMany(b: *Bench, many: Many) !?f64 {
         var outbound_session: OutboundGroupSession = .generate(b.io);
         var session: InboundGroupSession = try .init(&outbound_session.sessionKey());
@@ -505,8 +474,8 @@ const measures = struct {
         return advance(b, 1 << 24);
     }
 
-    /// Imports a session at index 0 and exports it at `index`, so that the
-    /// ratchet advances by `index`; importing checks no signature.
+    /// Imports a session at index 0 and exports it at `index`. Importing
+    /// checks no signature.
     fn advance(b: *Bench, index: u32) !?f64 {
         var outbound_session: OutboundGroupSession = .generate(b.io);
         const exported = try (try InboundGroupSession.init(&outbound_session.sessionKey())).exportAt(0);
@@ -534,7 +503,7 @@ const measures = struct {
         var copy: [4096]u8 = undefined;
         if (!b.begin()) return null;
         for (0..b.count) |_| {
-            // Unpickling decodes in place, so each takes a fresh copy.
+            // Unpickling decodes in place.
             @memcpy(copy[0..pickled.len], pickled);
             var s: Session = try .unpickle(&pickle_key, copy[0..pickled.len]);
             std.mem.doNotOptimizeAway(&s);
@@ -573,10 +542,8 @@ const measures = struct {
         return b.end();
     }
 
-    /// One side of a verification by emoji: its key pair, the secret it
-    /// agrees with the other side's key, the six bytes of the emoji, and
-    /// the MACs of its device key and of the key ids in
-    /// hkdf-hmac-sha256.v2.
+    /// One side of a verification by emoji, from its key pair to the MACs
+    /// of its device key and key ids in hkdf-hmac-sha256.v2.
     fn sas(b: *Bench) !?f64 {
         const peer: olm.sas.KeyPair = .generate(b.io);
         if (!b.begin()) return null;
@@ -675,8 +642,8 @@ const measures = struct {
         return .init(&outbound_session.sessionKey());
     }
 
-    /// Pickles `value` in vodozemac's format `count` times, once it has
-    /// checked that the pickle reads back.
+    /// Pickles `value` in vodozemac's format `count` times, after checking
+    /// that the pickle reads back.
     fn pickleJson(b: *Bench, value: anytype) !?f64 {
         const out = try b.gpa.alloc(u8, value.pickledJsonLength());
         try expectJsonRoundTrip(b.gpa, value);
@@ -685,8 +652,8 @@ const measures = struct {
         return b.end();
     }
 
-    /// Reads `value`'s pickle in vodozemac's format back `count` times, each
-    /// from a fresh copy, since unpickling decrypts in place.
+    /// Reads `value`'s pickle in vodozemac's format `count` times, each from
+    /// a fresh copy, since unpickling decrypts in place.
     fn unpickleJson(b: *Bench, value: anytype) !?f64 {
         const T = @TypeOf(value.*);
         const buffer = try b.gpa.alloc(u8, value.pickledJsonLength());
@@ -756,11 +723,9 @@ const measures = struct {
         return b.end();
     }
 
-    /// Merges a copy of one session from its key at index `merge_gap`,
-    /// verified, with each of `count` copies imported at index 0, which are
-    /// not, so that each merge moves a ratchet on by `merge_gap` to compare
-    /// them and keeps the imported ratchet, now verified. vodozemac's merge
-    /// moves the imported copy's latest ratchet on, so each is merged once.
+    /// Merges a verified session at index `merge_gap` with each of `count`
+    /// unverified copies imported at index 0. Each copy is merged once, since
+    /// vodozemac's merge moves the imported copy's latest ratchet on.
     fn @"megolm-merge"(b: *Bench) !?f64 {
         var outbound_session: OutboundGroupSession = .generate(b.io);
         const exported = try (try InboundGroupSession.init(&outbound_session.sessionKey())).exportAt(0);

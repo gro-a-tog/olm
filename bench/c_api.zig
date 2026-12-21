@@ -1,25 +1,12 @@
-//! Runs one measure of the benchmark on libolm's C API, as `bench/olm.zig`
-//! runs it on this library's Zig API and with the same arguments:
+//! Runs one measure of the benchmark on libolm's C API, with the arguments of
+//! `bench/olm.zig`:
 //!
 //!     bench-libolm <measure> <count> <measured>
 //!
-//! The build links it twice: to libolm 3.2.16 as `bench-libolm`, and to this
-//! library's C library as `bench-olm-c`, so that the two C libraries meet
-//! under the same calls, base64 and all.
-//!
-//! `megolm-each-<n>` and `megolm-batch-<n>` decrypt `n` messages of one
-//! session in each operation: one by one, or in one call to
-//! `olm_group_decrypt_batch`. libolm has no batch call, so its batch is
-//! the `n` calls one by one.
-//!
-//! `sas`, `pk-encrypt`, `pk-decrypt` and `pk-sign` are those of
-//! `bench/olm.zig`, with every key, MAC and message in base64 as libolm's
-//! calls take and give them.
-//!
-//! libolm's C API has no call for the parts of vodozemac that libolm lacks,
-//! and `Lacking` lists their measures in `bench/olm.zig`. Run with one, the
-//! program prints `none` and runs nothing, which `bench/run.sh` reads as a
-//! measure it lacks.
+//! The build links it to libolm 3.2.16 as `bench-libolm` and to this
+//! library's C library as `bench-olm-c`. libolm has no batch call, so there
+//! `megolm-batch-<n>` makes the `n` calls one by one. A measure in `Lacking`
+//! prints `none` and runs nothing.
 
 // zlinter-disable no_c_outside_ffi - calls libolm's C API, whose objects are memory the caller passes untyped
 
@@ -28,8 +15,7 @@ const Io = std.Io;
 const c = @import("libolm");
 const options = @import("options");
 
-/// This library's batch call (`include/olm/inbound_group_session.h`),
-/// which libolm's header lacks.
+/// This library's batch call, which libolm's header lacks.
 extern fn olm_group_decrypt_batch(
     session: *c.OlmInboundGroupSession,
     count: usize,
@@ -64,9 +50,7 @@ const Measure = enum {
     memory,
 };
 
-/// The measures of `bench/olm.zig` that libolm's C API has no call for:
-/// sessions of version 2, vodozemac's pickles, dehydrated devices, merging
-/// group sessions, and the secure channels of a QR login.
+/// The measures of `bench/olm.zig` that libolm's C API has no call for.
 const Lacking = enum {
     @"olm-encrypt-v2",
     @"olm-decrypt-v2",
@@ -97,8 +81,7 @@ const Many = struct {
     batch: bool,
     messages: usize,
 
-    /// The measure that `name` asks for, `megolm-each-<n>` or
-    /// `megolm-batch-<n>`, or null for a measure of `Measure`.
+    /// Parses `megolm-each-<n>` or `megolm-batch-<n>`, or returns null.
     fn parse(name: []const u8) ?Many {
         for ([_]bool{ false, true }, [_][]const u8{ "megolm-each-", "megolm-batch-" }) |batch, prefix| {
             const n = std.mem.cutPrefix(u8, name, prefix) orelse continue;
@@ -120,7 +103,6 @@ const sas_key_ids = "ed25519:ALICEDEVICE";
 const room_key: [449]u8 = @splat('k');
 const signed: [300]u8 = @splat('s');
 
-/// What every measure gets.
 const Bench = struct {
     io: Io,
     gpa: std.mem.Allocator,
@@ -441,15 +423,14 @@ const measures = struct {
         return b.end();
     }
 
-    /// A first message to each of `count` accounts, which each receives:
-    /// it makes the session, decrypts the message and forgets the one-time
-    /// key, as vodozemac's `create_inbound_session` does in one call.
+    /// A first message to each of `count` accounts, which each receives as
+    /// vodozemac's `create_inbound_session` does in one call.
     fn inbound(b: *Bench) !?f64 {
         const alice: Account = try .init(b);
         const alice_key = alice.identityKey();
         const bobs = try b.gpa.alloc(Account, b.count);
         // libolm decodes the message in place both to make the session and
-        // to decrypt, so each takes a copy of its own.
+        // to decrypt.
         const for_session: Messages = try .init(b.gpa, b.count, 512);
         const for_decrypt: Messages = try .init(b.gpa, b.count, 512);
         const sending = Session.init(try b.memory(c.olm_session_size()));
@@ -532,8 +513,8 @@ const measures = struct {
     }
 
     /// `count` operations of `many.messages` messages each, all of one
-    /// session, decrypted one by one or each operation's in one call to
-    /// `olm_group_decrypt_batch`, which checks their signatures together.
+    /// session, decrypted one by one or in one call to
+    /// `olm_group_decrypt_batch`.
     fn decryptMany(b: *Bench, many: Many) !?f64 {
         const outbound_session: OutboundGroupSession = try .init(b);
         const session = c.olm_inbound_group_session((try b.memory(c.olm_inbound_group_session_size())).ptr).?;
@@ -587,8 +568,8 @@ const measures = struct {
         return advance(b, 1 << 24);
     }
 
-    /// Imports a session at index 0 and exports it at `index`, so that the
-    /// ratchet advances by `index`; importing checks no signature.
+    /// Imports a session at index 0 and exports it at `index`. Importing
+    /// checks no signature.
     fn advance(b: *Bench, index: u32) !?f64 {
         const outbound_session: OutboundGroupSession = try .init(b);
         const memory = try b.memory(c.olm_inbound_group_session_size());
@@ -629,7 +610,7 @@ const measures = struct {
         var copy: [8192]u8 = undefined;
         if (!b.begin()) return null;
         for (0..b.count) |_| {
-            // Unpickling decodes in place, so each takes a fresh copy.
+            // Unpickling decodes in place.
             @memcpy(copy[0..pickled.len], pickled);
             const s = c.olm_session(memory.ptr).?;
             _ = check(c.olm_unpickle_session(s, &pickle_key, pickle_key.len, &copy, pickled.len), c.olm_session_last_error(s));
@@ -693,7 +674,7 @@ const measures = struct {
             _ = check(c.olm_create_sas(s, &random, random.len), c.olm_sas_last_error(s));
             _ = check(c.olm_sas_get_pubkey(s, &public_key, public_key.len), c.olm_sas_last_error(s));
             std.mem.doNotOptimizeAway(&public_key);
-            // Setting the key decodes it in place, so each takes a copy.
+            // Setting the key decodes it in place.
             their_key = peer_key;
             _ = check(c.olm_sas_set_their_key(s, &their_key, their_key.len), c.olm_sas_last_error(s));
             _ = check(c.olm_sas_generate_bytes(s, sas_info, sas_info.len, &emoji, emoji.len), c.olm_sas_last_error(s));
