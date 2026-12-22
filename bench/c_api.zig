@@ -1,12 +1,8 @@
 //! Runs one measure of the benchmark on libolm's C API, with the arguments of
-//! `bench/olm.zig`:
-//!
-//!     bench-libolm <measure> <count> <measured>
-//!
-//! The build links it to libolm 3.2.16 as `bench-libolm` and to this
-//! library's C library as `bench-olm-c`. libolm has no batch call, so there
-//! `megolm-batch-<n>` makes the `n` calls one by one. A measure in `Lacking`
-//! prints `none` and runs nothing.
+//! `bench/olm.zig`. The build links it to libolm 3.2.16 as `bench-libolm` and
+//! to this library's C library as `bench-olm-c`. libolm has no batch call, so
+//! there `megolm-batch-<n>` makes the `n` calls one by one. A measure in
+//! `Lacking` prints `none` and runs nothing.
 
 // zlinter-disable no_c_outside_ffi - calls libolm's C API, whose objects are memory the caller passes untyped
 

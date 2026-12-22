@@ -2,17 +2,14 @@
 //!
 //!     bench-olm <measure> <count> <measured>
 //!
-//! Each measure builds the input for `count` operations and then, when
-//! `measured` is 1, runs them and prints the nanoseconds of one. With
-//! `measured` 0 it only builds, so `bench/run.sh` can subtract the setup's
-//! instructions. `memory` prints the bytes a session keeps instead.
-//!
-//! `megolm-each-<n>` and `megolm-batch-<n>` decrypt `n` messages of one
-//! session per operation, one by one or in one batch call. A `-v2` measure
-//! runs on sessions of version 2, and a `-json` one uses vodozemac's pickle
-//! format. `dehydrate` and `rehydrate` are MSC3814. The `ecies-` and `hpke-`
-//! measures are the QR login channels of MSC4108 and MSC4388: `-establish`
-//! opens both ends, and the others send one `m.login.secrets`.
+//! Each measure builds the input for `count` operations and, when `measured` is
+//! 1, runs them and prints the nanoseconds of one; with 0 it only builds, so
+//! `bench/run.sh` can subtract the setup's instructions. `memory` prints the
+//! bytes a session keeps. `megolm-each-<n>` and `megolm-batch-<n>` decrypt `n`
+//! messages per operation, one by one or in one batch call. `-v2` measures use
+//! sessions of version 2, `-json` ones vodozemac's pickles, `dehydrate` and
+//! `rehydrate` MSC3814, and `ecies-` and `hpke-` the QR login channels of
+//! MSC4108 and MSC4388.
 
 const std = @import("std");
 const Io = std.Io;

@@ -1,10 +1,7 @@
 //! Builds zlinter and ziglint and runs them over olm, one directory up, with
-//! the rules std's own code follows.
-//!
-//! The linters are a package of their own because every `zig build` of olm,
-//! and of each project that depends on it, compiles the `build` function of
-//! each dependency in olm's `build.zig.zon`. Here a linter that lags a newer
-//! Zig fails only `zig build lint`.
+//! the rules std's own code follows. The linters are a package of their own so
+//! that a `zig build` of olm, or of a project that depends on it, never
+//! compiles their build scripts.
 
 const std = @import("std");
 const zlinter = @import("zlinter");
