@@ -346,20 +346,23 @@ fn verifyItems(session: *InboundSession, comptime Item: type, items: []Item, con
 
 /// Moves the session on to `index` for good, so that it can no longer decrypt
 /// the messages before it. Does nothing when it already starts at or after it.
+/// Indexes compare modulo 2^32, as in `decrypt`.
 pub inline fn advanceTo(session: *InboundSession, index: u32) void {
     stack.callThenBurn(.hash, advanceToInner, .{ session, index });
 }
 
 fn advanceToInner(session: *InboundSession, index: u32) void {
-    if (session.initial_ratchet.counter >= index) return;
-    steps.advanceTo(&session.initial_ratchet, index);
-    if (session.latest_ratchet.counter < index) session.latest_ratchet = session.initial_ratchet;
+    var ratchet = session.ratchetAt(index) catch return;
+    defer ratchet.deinit();
+    session.initial_ratchet = ratchet;
+    if (index -% session.latest_ratchet.counter < 1 << 31) session.latest_ratchet = ratchet;
 }
 
 /// Orders two copies of one session by the first index each can decrypt:
 /// `.lt` means `lhs` decrypts more than `rhs`. Null when they are not copies:
 /// another version, another signing key, or a ratchet the earlier one's does
-/// not reach. The ratchets compare in constant time.
+/// not reach. Indexes compare modulo 2^32, as in `decrypt`, and the ratchets in
+/// constant time.
 pub inline fn order(lhs: *const InboundSession, rhs: *const InboundSession) ?std.math.Order {
     return stack.callThenBurn(.hash, orderInner, .{ lhs, rhs });
 }
@@ -367,10 +370,13 @@ pub inline fn order(lhs: *const InboundSession, rhs: *const InboundSession) ?std
 fn orderInner(lhs: *const InboundSession, rhs: *const InboundSession) ?std.math.Order {
     if (lhs.version != rhs.version) return null;
     if (!std.mem.eql(u8, &lhs.signing_key, &rhs.signing_key)) return null;
-    const result = std.math.order(lhs.firstKnownIndex(), rhs.firstKnownIndex());
+    const distance = rhs.firstKnownIndex() -% lhs.firstKnownIndex();
+    const result: std.math.Order = if (distance == 0) .eq else if (distance < 1 << 31) .lt else .gt;
     const earlier, const later = if (result == .gt) .{ rhs, lhs } else .{ lhs, rhs };
+    const first = earlier.firstKnownIndex();
     const index = later.firstKnownIndex();
-    var ratchet = if (earlier.latest_ratchet.counter <= index) earlier.latest_ratchet else earlier.initial_ratchet;
+    // The latest ratchet when it lies on the way to `index`.
+    var ratchet = if (earlier.latest_ratchet.counter -% first <= index -% first) earlier.latest_ratchet else earlier.initial_ratchet;
     defer ratchet.deinit();
     steps.advanceTo(&ratchet, index);
     var is_same = std.crypto.timing_safe.eql([Ratchet.length]u8, ratchet.bytes().*, later.initial_ratchet.bytes().*);

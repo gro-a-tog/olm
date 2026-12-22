@@ -459,6 +459,48 @@ test "a session advanced to an index no longer decrypts what came before it" {
     try expectReceived(&inbound, &sent[2], 2, "message");
 }
 
+test "a session whose index wraps past 2^32 still advances, orders and merges" {
+    var outbound: OutboundSession = .generateDeterministic(@splat(13));
+    defer outbound.deinit();
+    outbound.ratchet.counter = 0xffff_fffe;
+    var full: InboundSession = try .init(&outbound.sessionKey());
+    defer full.deinit();
+    var sent: [5]Sent = undefined;
+    for (&sent) |*s| s.* = try send(&outbound, "message");
+    var before_wrap: InboundSession = try .import(&(try full.exportAt(0xffff_ffff)));
+    defer before_wrap.deinit();
+    var after_wrap: InboundSession = try .import(&(try full.exportAt(1)));
+    defer after_wrap.deinit();
+
+    // With the latest ratchet at the start, then past the wrap.
+    for (0..2) |_| {
+        for ([_]*const InboundSession{ &before_wrap, &after_wrap }) |later| {
+            try testing.expectEqual(.lt, full.order(later));
+            try testing.expectEqual(.gt, later.order(&full));
+            var merged = later.merge(&full).?;
+            defer merged.deinit();
+            try testing.expectEqual(0xffff_fffe, merged.firstKnownIndex());
+        }
+        try testing.expectEqual(.eq, full.order(&full));
+        try expectReceived(&full, &sent[4], 2, "message");
+    }
+
+    // Before the wrap, the latest ratchet past it stays.
+    full.advanceTo(0xffff_ffff);
+    try testing.expectEqual(0xffff_ffff, full.firstKnownIndex());
+    try testing.expectEqual(2, full.latest_ratchet.counter);
+    // Past the wrap, the messages before it are out of reach.
+    full.advanceTo(1);
+    try testing.expectEqual(1, full.firstKnownIndex());
+    var out: [256]u8 = undefined;
+    for (sent[0..3]) |*s| try testing.expectError(error.UnknownMessageIndex, full.decrypt(s.bytes(), &out));
+    try expectReceived(&full, &sent[3], 1, "message");
+    // An index from before the wrap is an earlier one.
+    full.advanceTo(0xffff_ffff);
+    try testing.expectEqual(1, full.firstKnownIndex());
+    try expectReceived(&full, &sent[3], 1, "message");
+}
+
 test "group sessions pickle in vodozemac's format as vodozemac does, byte for byte, and read its pickles" {
     var seed: [OutboundSession.seed_length]u8 = undefined;
     for (&seed, 0..) |*byte, i| byte.* = @truncate(i * 7 + 3);
