@@ -1,47 +1,8 @@
-//! The constant-time check, by the ctgrind method: under valgrind's
-//! memcheck, `std.crypto.timing_safe.classify` marks a secret's bytes
-//! undefined, memcheck reports each branch and each address computed from
-//! them, and `declassify` marks an output defined once it is meant to be
-//! public. `zig build ctgrind` builds this program as a release is built,
-//! for the baseline processor and for x86-64-v3 with AES-NI, and runs each
-//! under valgrind, which fails on any report.
-//!
-//! It checks the kernel's builds directly, the target's, x86-64-v2 with
-//! AES-NI and x86-64-v3, whichever the processor would choose, and the
-//! library's API above them: Ed25519 key generation and
-//! signing, X25519 key generation and shared secrets, base64 of a secret
-//! both ways, HMAC-SHA-256 and HKDF, AES-256-CBC of a message long enough
-//! for the wide decryption of every build and of a wrong padding, the
-//! cipher's MAC check of a right MAC and of a wrong one, the Megolm ratchet
-//! and a group message's decryption, whose MAC check passes and fails, the
-//! short authentication string from key pair to MACs and their checks of
-//! right and wrong MACs, and PK encryption, decryption, pickling and
-//! signing. Of what vodozemac adds, it checks the whole MAC of version 2
-//! and its check, the ordering and merging of group session copies, a
-//! dehydrated device sealed under a marked key from an account of marked
-//! keys, ECIES's and HPKE's channels opened from marked keys, and their
-//! messages, and a byte array in vodozemac's JSON pickles, written from
-//! marked bytes and read back from its marked digits. Each case computes
-//! its result from inputs that are not marked, then again from marked
-//! ones, and compares the two.
-//!
-//! What ChaCha20-Poly1305 decrypts is not checked: std's `decrypt`
-//! (`std/crypto/chacha20.zig`) branches on whether the tag matched without
-//! declassifying it, which memcheck reports, though the caller learns it
-//! anyway. Of a JSON pickle, only its byte arrays are checked: the format
-//! writes each secret byte as decimal digits, whose count shows in the
-//! output, and the rest of the JSON is the pickle's shape, which std's
-//! scanner reads (`src/pickle/json.zig`).
-//!
-//! valgrind cannot run the SHA extensions, so the kernel's build for them
-//! is not checked here, and the program says so; it is the build for
-//! x86-64-v3 with std's SHA-256 in the processor's instructions. On a
-//! processor with them, the dispatch's agreement test
-//! (`src/crypto/dispatch.zig`) and the review's vectors
-//! (`.audit/probes/crypto-review/symmetric/`) check that it gives the
-//! results the other builds give. A build without AES-NI computes AES in
-//! software, bitsliced, and sets its key up without a table
-//! (`src/crypto/kernel/aes_soft.zig`), so AES is checked on every build.
+//! The constant-time check: under valgrind's memcheck, `classify` marks secrets
+//! undefined and memcheck reports each branch and address computed from them.
+//! Each case compares its result from marked inputs with that from unmarked
+//! ones. Not checked: ChaCha20-Poly1305's decryption, whose tag check std
+//! leaves classified, a JSON pickle's shape, and SHA-NI, which valgrind lacks.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -61,9 +22,8 @@ pub fn main(init: std.process.Init) !void {
 
     try checkKernel(portable, "the target's kernel", out);
     if (x86_64_v2_aes != portable) {
-        // valgrind's processor runs x86-64-v2 with AES-NI and PCLMUL when
-        // the library chose a build at least that high, or the target has
-        // them already.
+        // valgrind runs x86-64-v2 with AES-NI when the library chose a build
+        // at least that high, or the target has it.
         const target_has_v2_aes = std.Target.x86.featureSetHasAll(builtin.cpu.features, .{ .aes, .pclmul, .sse4_2, .popcnt });
         if (target_has_v2_aes or !std.mem.eql(u8, olm.kernelBuildName(), "the target's")) {
             try checkKernel(x86_64_v2_aes, "the x86-64-v2 kernel with AES-NI", out);
@@ -72,8 +32,8 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (x86_64_v3 != portable) {
-        // valgrind's processor runs x86-64-v3 with AES-NI when the library
-        // chose a build at least that high, or the target has it already.
+        // valgrind runs x86-64-v3 with AES-NI when the library chose a build
+        // at least that high, or the target has it.
         const target_has_v3 = std.Target.x86.featureSetHasAll(builtin.cpu.features, .{ .aes, .avx2, .bmi2, .fma, .movbe });
         if (target_has_v3 or !std.mem.eql(u8, olm.kernelBuildName(), "the target's")) {
             try checkKernel(x86_64_v3, "the x86-64-v3 kernel", out);
@@ -99,7 +59,6 @@ fn checkKernel(comptime Kernel: type, comptime name: []const u8, out: *std.Io.Wr
     const random = prng.random();
     const msg = "a message to sign";
     for (0..4) |_| {
-        // Ed25519: a public key and a signature from an expanded secret.
         var expanded: [64]u8 = undefined;
         random.bytes(&expanded);
         std.crypto.ecc.Edwards25519.scalar.clamp(expanded[0..32]);
@@ -114,8 +73,7 @@ fn checkKernel(comptime Kernel: type, comptime name: []const u8, out: *std.Io.Wr
         declassify(&marked_signature);
         expect(std.mem.eql(u8, &signature, &marked_signature), "ed25519.sign");
 
-        // X25519: a public key and a shared secret, and a point of small
-        // order, whose error is public.
+        // The error of a point of small order is public.
         var secret: [32]u8 = undefined;
         random.bytes(&secret);
         var peer_secret: [32]u8 = undefined;
@@ -133,7 +91,6 @@ fn checkKernel(comptime Kernel: type, comptime name: []const u8, out: *std.Io.Wr
         const small_order: [32]u8 = @splat(0);
         expect(Kernel.x25519.scalarmult(marked_secret, small_order) == error.IdentityElement, "x25519.scalarmult of a small order");
 
-        // base64 of a secret, and back, strict and lax.
         var encoded: [Kernel.base64.encodedLength(expanded.len)]u8 = undefined;
         Kernel.base64.encode(&encoded, &expanded);
         var marked_encoded: [encoded.len]u8 = undefined;
@@ -148,7 +105,6 @@ fn checkKernel(comptime Kernel: type, comptime name: []const u8, out: *std.Io.Wr
         declassify(&marked_encoded);
         expect(std.mem.eql(u8, &encoded, &marked_encoded), "base64.encode");
 
-        // HMAC-SHA-256 and HKDF under a secret key.
         var mac: [32]u8 = undefined;
         Kernel.hmac.HmacSha256.create(&mac, msg, &secret);
         var marked_mac: [32]u8 = undefined;
@@ -163,7 +119,6 @@ fn checkKernel(comptime Kernel: type, comptime name: []const u8, out: *std.Io.Wr
         declassify(&revealed_okm);
         expect(std.mem.eql(u8, &okm, &revealed_okm), "hmac.HkdfSha256.derive");
 
-        // AES-256-CBC under the derived key, of a secret plaintext.
         var ciphertext: [Kernel.aes_cbc.paddedLength(expanded.len)]u8 = undefined;
         Kernel.aes_cbc.aes256.encrypt(okm[0..32].*, &ciphertext, &expanded, okm[64..80].*);
         var marked_ciphertext: [ciphertext.len]u8 = undefined;
@@ -176,15 +131,13 @@ fn checkKernel(comptime Kernel: type, comptime name: []const u8, out: *std.Io.Wr
         declassify(&plaintext);
         expect(std.mem.eql(u8, &expanded, plaintext[0..length]), "aes_cbc.aes256.decrypt");
 
-        // A ciphertext whose padding is wrong: a flipped bit in the block
-        // before the last makes the last byte 17.
+        // A flipped bit in the block before the last makes the last byte 17.
         var spoiled = ciphertext;
         spoiled[spoiled.len - 17] ^= 0x01;
         expect(Kernel.aes_cbc.aes256.decrypt(marked_okm[0..32].*, &plaintext, &spoiled, marked_okm[64..80].*) == error.InvalidPadding, "aes_cbc.aes256.decrypt of a wrong padding");
 
-        // A secret plaintext long enough that decryption runs the wide
-        // path of every build: groups of 16 blocks in software and of 8
-        // with AES-NI.
+        // Long enough for the wide decryption of every build: groups of 16
+        // blocks in software and of 8 with AES-NI.
         var long: [300]u8 = undefined;
         random.bytes(&long);
         var marked_long = long;
@@ -212,7 +165,6 @@ fn checkLibrary(out: *std.Io.Writer) !void {
     var seed: [32]u8 = @splat(0x5e);
     seed[0] = 0x01;
 
-    // Ed25519 key generation from a seed, and a signature.
     const key_pair = olm.ed25519.KeyPair.generateDeterministic(seed);
     const signature = key_pair.sign(msg);
     var marked_seed = seed;
@@ -224,7 +176,6 @@ fn checkLibrary(out: *std.Io.Writer) !void {
     declassify(&marked_signature);
     expect(std.mem.eql(u8, &signature, &marked_signature), "ed25519.KeyPair.sign");
 
-    // X25519 key generation, and a shared secret.
     const peer = olm.x25519.generateDeterministic(@splat(0x77));
     const x_pair = olm.x25519.generateDeterministic(seed);
     var marked_x_pair = olm.x25519.generateDeterministic(marked_seed);
@@ -235,7 +186,6 @@ fn checkLibrary(out: *std.Io.Writer) !void {
     declassify(&marked_shared);
     expect(std.mem.eql(u8, &shared, &marked_shared), "x25519.scalarmult");
 
-    // base64 of a secret key, as the C API and pickles carry it.
     var encoded: [olm.base64.encodedLength(seed.len)]u8 = undefined;
     _ = olm.base64.encode(&encoded, &seed);
     var marked_encoded: [encoded.len]u8 = undefined;
@@ -250,7 +200,6 @@ fn checkLibrary(out: *std.Io.Writer) !void {
     declassify(&marked_encoded);
     expect(std.mem.eql(u8, &encoded, &marked_encoded), "base64.encode");
 
-    // The cipher: HKDF, AES-256-CBC, HMAC-SHA-256 and the MAC check.
     const plaintext = "the plaintext of a message, longer than one block";
     var marked_plaintext = plaintext.*;
     classify(&marked_plaintext);
@@ -282,7 +231,7 @@ fn checkLibrary(out: *std.Io.Writer) !void {
     keys.deinit();
     marked_keys.deinit();
 
-    // The Megolm ratchet, whose counter is public and whose parts are not.
+    // The ratchet's counter is public; its parts are not.
     var parts: [olm.megolm.Ratchet.length]u8 = undefined;
     for (&parts, 0..) |*b, i| b.* = @truncate(i *% 13);
     var ratchet: olm.megolm.Ratchet = .init(&parts, 0x00fe_fffe);
@@ -296,10 +245,8 @@ fn checkLibrary(out: *std.Io.Writer) !void {
     declassify(marked_ratchet.bytes());
     expect(std.mem.eql(u8, ratchet.bytes(), marked_ratchet.bytes()), "megolm.Ratchet.advanceTo");
 
-    // A group message of 300 bytes, which AES decrypts in wide groups,
-    // opened by a session whose ratchet is marked, and by one whose
-    // ratchet is wrong under the right signing key, so that the signature
-    // holds and the MAC check fails.
+    // 300 bytes, which AES decrypts in wide groups. A wrong ratchet under
+    // the right signing key passes the signature and fails the MAC check.
     var group: olm.megolm.OutboundSession = .generateDeterministic(@splat(0x21));
     defer group.deinit();
     var group_inbound = try olm.megolm.InboundSession.init(&group.sessionKey());
@@ -331,8 +278,6 @@ fn checkSasAndPk(out: *std.Io.Writer) !void {
     classify(&marked_seed);
     const peer = olm.sas.KeyPair.generateDeterministic(@splat(0x99));
 
-    // SAS: the key pair, the agreed secret, its bytes, each form of MAC
-    // and their checks.
     const pair = olm.sas.KeyPair.generateDeterministic(seed);
     var marked_pair = olm.sas.KeyPair.generateDeterministic(marked_seed);
     declassify(&marked_pair.public_key);
@@ -370,9 +315,6 @@ fn checkSasAndPk(out: *std.Io.Writer) !void {
     marked_established.deinit();
     std.crypto.secureZero(u8, &raw_mac);
 
-    // PK: a recipient's key pair from a marked secret key, an encryption
-    // from a marked ephemeral key and plaintext, its decryption, a pickle
-    // and its reading, and a signature from a marked seed.
     const decryption = olm.pk.Decryption.fromSecretKey(seed);
     var marked_decryption = olm.pk.Decryption.fromSecretKey(marked_seed);
     var marked_public = marked_decryption.key_pair.public_key;
@@ -406,10 +348,8 @@ fn checkSasAndPk(out: *std.Io.Writer) !void {
     const marked_pickled = try marked_decryption.pickle("pickle key", &marked_pickle_buffer);
     declassify(&marked_pickle_buffer);
     expect(std.mem.eql(u8, pickled, marked_pickled), "pk.Decryption.pickle");
-    // The raw pickle is read with its secret key marked. Its version and
-    // public key are no secret, and neither is whether a sealed pickle
-    // opens, which src/pickle.zig decides for every pickle alike; so the
-    // sealed pickle is opened under an unmarked key.
+    // A pickle's version and public key are public, and so is whether a
+    // sealed pickle opens, so that one is opened under an unmarked key.
     var marked_raw: [olm.pk.Decryption.raw_pickle_length]u8 = undefined;
     var raw_writer: olm.pickle.Writer = .fixed(&marked_raw);
     marked_decryption.writePickle(&raw_writer);
@@ -443,7 +383,6 @@ fn checkVodozemacParts(out: *std.Io.Writer) !void {
     var marked_seed = seed;
     classify(&marked_seed);
 
-    // The whole MAC of version 2, and the check of either length.
     const data = "a message of version 2";
     var keys = olm.cipher.Keys.derive(&seed, olm.cipher.info.megolm);
     defer keys.deinit();
@@ -464,8 +403,6 @@ fn checkVodozemacParts(out: *std.Io.Writer) !void {
         expect(!is_authentic, "cipher.Keys.isAuthenticOfLength of a wrong MAC");
     }
 
-    // Two copies of a group session, whose ratchets are secret: ordered,
-    // merged, and one moved on.
     var parts: [olm.megolm.Ratchet.length]u8 = undefined;
     for (&parts, 0..) |*b, i| b.* = @truncate(i *% 29);
     classify(&parts);
@@ -487,8 +424,6 @@ fn checkVodozemacParts(out: *std.Io.Writer) !void {
     later.deinit();
     std.crypto.secureZero(u8, &parts);
 
-    // A dehydrated device: an account of marked keys, sealed under a
-    // marked key.
     var account_seed: [olm.Account.seed_length]u8 = @splat(0x42);
     const key_seeds = [_][olm.Account.key_seed_length]u8{ @splat(1), @splat(2) };
     var account: olm.Account = .generateDeterministic(account_seed);
@@ -515,9 +450,6 @@ fn checkVodozemacParts(out: *std.Io.Writer) !void {
     declassify(&marked_buffer);
     expect(std.mem.eql(u8, dehydrated.ciphertext, marked_dehydrated.ciphertext), "Account.dehydrateDeterministic");
 
-    // ECIES: the side that scans opens a channel from a marked ephemeral
-    // key, and the side that shows its key from a marked key pair; each
-    // gives the check code and encrypts a message.
     const plaintext = "a message over the secure channel";
     const shown = olm.ecies.KeyPair.generateDeterministic(@splat(0x55));
     var outbound = try olm.ecies.Channel.initOutboundDeterministic(seed, shown.public_key, .{});
@@ -543,8 +475,6 @@ fn checkVodozemacParts(out: *std.Io.Writer) !void {
     declassify(&marked_buffer);
     expect(std.mem.eql(u8, reply, marked_reply), "ecies.Channel.initInbound");
 
-    // HPKE: the sender's channel from a marked seed, and the recipient's
-    // from a marked key pair; each seals a message.
     const recipient = olm.hpke.KeyPair.generateDeterministic(@splat(0x66));
     var sender = try olm.hpke.Channel.initSenderDeterministic(seed, recipient.public_key, .{});
     defer sender.deinit();
@@ -570,9 +500,7 @@ fn checkVodozemacParts(out: *std.Io.Writer) !void {
     declassify(&marked_buffer);
     expect(std.mem.eql(u8, answer, marked_answer), "hpke.Channel.seal");
 
-    // A ratchet in vodozemac's JSON pickle, written from marked bytes and
-    // read back from that JSON, whose digits stay marked. How many digits
-    // each byte has is no secret: the JSON's length shows it.
+    // How many digits each byte has is public: the JSON's length shows it.
     for (&parts, 0..) |*b, i| b.* = @truncate(i *% 29);
     var marked_parts = parts;
     classify(&marked_parts);
