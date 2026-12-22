@@ -1,22 +1,8 @@
-//! Unpadded standard base64 on vectors, in constant time, strict and as
-//! lax as libolm's decoder.
-//!
-//! std's constant-time codec (std/crypto/codecs/base64_hex_ct.zig) maps
-//! one character at a time with masks, about 60 instructions a byte, and
-//! its decoder stops at the first character outside the alphabet. This
-//! one maps a vector of characters at a time with the same comparisons
-//! and selections: as wide as `std.simd.suggestVectorLengthForCpu` says
-//! the vectors of the processor this build of the kernel is for are, 16
-//! bytes on baseline x86-64 and 32 with AVX2. It asks for the kernel's own
-//! processor, since `std.simd.suggestVectorLength` asks for the root
-//! module's, which a library built for the baseline processor sets for
-//! every build of the kernel in it.
-//! It reads and writes every byte whatever the input, and gathers what is
-//! wrong with the input into a mask that it tests once, at the end. A tail
-//! shorter than a vector goes through the same code from a copy padded
-//! with 'A', which stands for zero.
-//!
-//! The callers in `src/base64.zig` check the lengths first.
+//! Unpadded standard base64 in constant time, a vector of characters at a time,
+//! strict and as lax as libolm's decoder. It reads and writes every byte
+//! whatever the input and tests a mask of errors once, at the end. The width
+//! comes from `std.simd.suggestVectorLengthForCpu` for this build's processor.
+//! Callers check the lengths first.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -58,9 +44,8 @@ pub fn encode(dst: []u8, src: []const u8) void {
     }) {
         dst[o..][0..lanes].* = encodeBlock(src[i..][0..lanes].*);
     }
-    // The rest, fewer than a vector of bytes, from a copy padded with
-    // zeros, which encode as the bits after the last byte should: in two
-    // steps at most, since a step takes three quarters of a vector.
+    // The rest from a copy padded with zeros, which encode as the bits past
+    // the last byte should.
     var tail: [2 * lanes]u8 = @splat(0);
     const rest = src.len - i;
     @memcpy(tail[0..rest], src[i..]);
@@ -153,8 +138,7 @@ fn decodeAny(dst: []u8, src: []const u8, comptime mode: Mode) u8 {
         const bytes = decodeBlock(src[i..][0..lanes].*, mode, &bad);
         @memcpy(dst[o..][0..block], bytes[0..block]);
     }
-    // The rest, fewer than a vector of characters, from a copy padded
-    // with 'A', so that the padding decodes to zero and is valid.
+    // The rest from a copy padded with 'A', which decodes to zero.
     var tail: [lanes]u8 = @splat('A');
     const rest = src.len - i;
     @memcpy(tail[0..rest], src[i..]);
@@ -162,9 +146,8 @@ fn decodeAny(dst: []u8, src: []const u8, comptime mode: Mode) u8 {
     @memcpy(dst[o..len], bytes[0 .. len - o]);
     var result = @reduce(.Or, bad);
     if (mode == .strict) {
-        // The bits of the last character that fall past the last byte:
-        // 4 of a pair, 2 of a triple. A padded tail is all 'A', which
-        // has none, so this reads the copy wherever the input ends.
+        // The bits of the last character past the last byte: 4 of a pair,
+        // 2 of a triple. The copy's padding 'A' has none.
         const last = tail[if (rest == 0) 0 else rest - 1];
         const sextet = sextetFromChar(last);
         const stray: u8 = switch (src.len % 4) {
@@ -235,7 +218,6 @@ test "encode matches std's at every length, in place too" {
         const len = encodedLength(n);
         encode(out[0..len], raw[0..n]);
         try testing.expectEqualStrings(want, out[0..len]);
-        // The bytes at the end of the buffer they are encoded into.
         @memcpy(out[len - n .. len], raw[0..n]);
         encode(out[0..len], out[len - n .. len]);
         try testing.expectEqualStrings(want, out[0..len]);

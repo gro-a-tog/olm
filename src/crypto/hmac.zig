@@ -1,15 +1,7 @@
-//! HMAC-SHA-256 that keeps the states of both padded keys, and HKDF-SHA-256
-//! built on it, from the kernel (`kernel/hmac.zig`) by way of
-//! `dispatch.zig`, so that a processor with the SHA extensions computes
-//! them with those even in a build for the baseline processor. The names
-//! and the shape of the API are std's (std/crypto/hmac.zig and
-//! std/crypto/hkdf.zig); `kernel/hmac.zig` says why the keyed state is kept.
-//!
-//! Each is generic over who overwrites the stack after a call
-//! (`stack.Clearing`). olm exports `HmacSha256` and `HkdfSha256`, whose
-//! calls each overwrite it, and its own code calls `Hmac(.caller)` and
-//! `Hkdf(.caller)`, whose calls leave that to the public call that makes
-//! them: a ratchet's steps make a MAC each.
+//! HMAC-SHA-256 that keeps the states of both padded keys, and HKDF-SHA-256 on
+//! it, with std's API on the kernel's code. `HmacSha256` and `HkdfSha256`
+//! overwrite the stack after each call; `Hmac(.caller)` and `Hkdf(.caller)`
+//! leave that to the public call of olm that makes them.
 
 const std = @import("std");
 const dispatch = @import("dispatch.zig");
@@ -20,8 +12,8 @@ pub const HmacSha256 = Hmac(.callee);
 /// HKDF-SHA-256 as olm exports it.
 pub const HkdfSha256 = Hkdf(.callee);
 
-/// HMAC-SHA-256 (RFC 2104). Its calls are inline, so that with `.callee`
-/// no frame of theirs holds a state or a MAC above the stack they clear.
+/// HMAC-SHA-256 (RFC 2104). The calls are inline so that with `.callee` no
+/// frame of theirs holds a state or a MAC above the stack they clear.
 pub fn Hmac(comptime clearing: stack.Clearing) type {
     return struct {
         const Self = @This();
@@ -33,7 +25,7 @@ pub fn Hmac(comptime clearing: stack.Clearing) type {
         pub const key_length = mac_length;
 
         /// Computes the MAC of `msg` under `key` into `out`, which may be
-        /// `key`, and overwrites the states after.
+        /// `key`.
         pub inline fn create(out: *[mac_length]u8, msg: []const u8, key: []const u8) void {
             stack.call(clearing, .hash, dispatch.hmacCreate, .{ out, msg, key });
         }
@@ -60,8 +52,7 @@ pub fn Hmac(comptime clearing: stack.Clearing) type {
             return result;
         }
 
-        /// The MAC of `msg` under the key `ctx` was made with. `ctx` is
-        /// left as it was, ready for another message.
+        /// The MAC of `msg` under the key of `ctx`. Leaves `ctx` as it was.
         pub inline fn mac(ctx: *const Self, msg: []const u8) [mac_length]u8 {
             return stack.call(clearing, .hash, dispatch.hmacMac, .{ &ctx.state, msg });
         }
@@ -84,15 +75,11 @@ pub fn Hkdf(comptime clearing: stack.Clearing) type {
             return stack.call(clearing, .hash, dispatch.hkdfExtract, .{ salt, ikm });
         }
 
-        /// The longest output of an expansion: 255 blocks, since RFC 5869
-        /// counts them in a byte.
+        /// The longest output of an expansion: 255 blocks (RFC 5869).
         pub const max_length = 255 * prk_length;
 
         /// Fills `out` with key material derived from `prk` and the context
-        /// `ctx`. The output's length is a parameter of its own, as in
-        /// `std.leb128.writeUnsignedFixed`, so that a length over
-        /// `max_length` fails to compile, where std's `Hkdf.expand` asserts
-        /// at run time.
+        /// `ctx`. A `length` over `max_length` fails to compile.
         pub inline fn expand(comptime length: usize, out: *[length]u8, ctx: []const u8, prk: [prk_length]u8) void {
             stack.call(clearing, .hash, Sized(length).expand, .{ out, ctx, prk });
         }
@@ -102,9 +89,8 @@ pub fn Hkdf(comptime clearing: stack.Clearing) type {
             stack.call(clearing, .hash, Sized(length).derive, .{ out, salt, ikm, ctx });
         }
 
-        /// The kernel's calls for one output length, with no parameter
-        /// known only at compile time, so that `stack.call` can pass their
-        /// arguments on.
+        /// The kernel's calls for one output length, with no comptime
+        /// parameter, so that `stack.call` can pass their arguments on.
         fn Sized(comptime length: usize) type {
             return struct {
                 fn expand(out: *[length]u8, ctx: []const u8, prk: [prk_length]u8) void {
@@ -133,7 +119,7 @@ test HmacSha256 {
     HmacSha256.create(&out, "what do ya want for nothing?", "Jefe");
     try testing.expectEqualSlices(u8, &hexToBytes("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"), &out);
 
-    // A copy starts a new MAC under the same key, as std's `Hmac` does.
+    // A copy starts a new MAC under the same key.
     const keyed: HmacSha256 = .init("Jefe");
     var std_out: [32]u8 = undefined;
     for ([_][]const u8{ "a", "what do ya want for nothing?", "" }) |msg| {
@@ -158,8 +144,7 @@ test HkdfSha256 {
 }
 
 test "each call stays within the stack it overwrites" {
-    // A key longer than a block, which is hashed first, and messages that
-    // cross blocks.
+    // A key longer than a block, and messages that cross blocks.
     const key: [131]u8 = @splat(0xaa);
     const msg: [200]u8 = @splat('m');
     var out: [32]u8 = undefined;

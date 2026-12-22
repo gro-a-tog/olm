@@ -1,30 +1,8 @@
-//! The calls into the kernel (`src/crypto/kernel/`), each to the build of
-//! it that suits the processor.
-//!
-//! The build compiles the kernel for the target, as the module `kernel`,
-//! and on x86-64 three times more, each from a copy of its sources: for
-//! x86-64-v2 with AES-NI and PCLMUL, as `kernel_x86_64_v2_aes`, which every
-//! x86-64 with AES-NI has, from Westmere, Sandy Bridge and Ivy Bridge to
-//! the Atom cores, and whose AES the kernel's AES (`kernel/aes.zig`) then
-//! uses; for x86-64-v3 with AES-NI, as `kernel_x86_64_v3`, the AVX2, BMI2,
-//! FMA, MOVBE and AES of every Haswell and Zen, which the kernel's vectors,
-//! 64-bit products and AES use; and for that with the SHA extensions, as
-//! `kernel_x86_64_v3_sha`, which Zen and Intel's cores from Ice Lake have
-//! and the kernel's SHA-256 (`kernel/sha256.zig`) uses.
-//! std's own AES and SHA-256 follow the program's root module, so the
-//! kernel holds copies of them that follow its build. One library then
-//! runs on every x86-64 and takes the fastest code the processor can run.
-//! Which one is decided once, from CPUID, read as std's detection of the
-//! native processor reads it (std/zig/system/x86.zig, whose functions are
-//! private and need an `io` that these calls have not), and kept. A build
-//! that is never faster than the target's is never called: a target with
-//! x86-64-v3, AES and SHA, as `-Dcpu=native` gives on such a processor,
-//! decides nothing at run time. On other architectures the target's build
-//! is all there is.
-//!
-//! The builds offer the same functions over arrays, slices and errors,
-//! which mean the same in each. The state of a MAC is kept as bytes, and
-//! stays with the build that made it, since the choice never changes.
+//! The calls into the kernel, each to the build that suits the processor. On
+//! x86-64 these are the target's build and those for x86-64-v2 with AES-NI, for
+//! x86-64-v3 with AES-NI, and for that with SHA; the level is read once from
+//! CPUID, as std/zig/system/x86.zig reads it. A MAC's state is kept as bytes
+//! and stays with the build that made it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -35,10 +13,8 @@ const x86_64_v3 = if (is_x86_64) @import("kernel_x86_64_v3") else portable;
 const x86_64_v3_sha = if (is_x86_64) @import("kernel_x86_64_v3_sha") else portable;
 
 /// The builds, each needing more of the processor than the one before.
-/// With four of them, each call's switch on the level is a jump through a
-/// table, so the levels count from 0 and fill a word: the table is then
-/// indexed by the level as it was loaded, with no subtraction and no
-/// widening, and a call costs no more than it did with three levels.
+/// The levels count from 0 and fill a word so that each call's switch indexes
+/// its jump table by the loaded level, with no subtraction or widening.
 pub const Level = enum(usize) {
     target = 0,
     x86_64_v2_aes = 1,
@@ -54,12 +30,9 @@ const v2_aes_features = .{ .aes, .cx16, .pclmul, .popcnt, .sahf, .sse3, .sse4_1,
 /// of x86-64-v2 and the baseline, and AES.
 const v3_features = .{ .aes, .avx, .avx2, .bmi, .bmi2, .cx16, .f16c, .fma, .lzcnt, .movbe, .popcnt, .sahf, .sse3, .sse4_1, .sse4_2, .ssse3, .xsave };
 
-/// The highest level whose features the target has already, so that its
-/// build is at least as fast as that level's. On other architectures it
-/// is the highest, so that no call leaves the target's build. A target
-/// with x86-64-v3 but not PCLMUL counts as having the v2 build's level,
-/// since its own build is faster than that one in all but PCLMUL, which
-/// nothing here uses.
+/// The highest level whose features the target has already. On other
+/// architectures it is the highest, so that no call leaves the target's build.
+/// PCLMUL is not required for x86-64-v3, since nothing here uses it.
 const target_level: Level = if (!is_x86_64)
     .x86_64_v3_sha
 else if (std.Target.x86.featureSetHasAll(builtin.cpu.features, v3_features))
@@ -69,9 +42,8 @@ else if (std.Target.x86.featureSetHasAll(builtin.cpu.features, v2_aes_features))
 else
     .target;
 
-/// Whether every build of the kernel that may run computes AES with the
-/// processor's instructions: the target's does when the target has them,
-/// and the builds above it all do.
+/// Whether every build that may run computes AES with the processor's
+/// instructions.
 pub const has_hardware_aes = portable.aes_cbc.aes256.has_hardware_support;
 
 /// The build that serves `wanted`: the target's for every level the target
@@ -87,15 +59,13 @@ fn Kernel(comptime wanted: Level) type {
 }
 
 /// `unknown` until the processor has been asked, then its `Level`.
-/// Threads that ask at once write the same answer.
+/// Threads that race write the same answer.
 var detected: std.atomic.Value(usize) = .init(unknown);
 
-/// What `detected` holds before the processor has been asked, which no
-/// `Level` is.
 const unknown = std.math.maxInt(usize);
 
 /// The level the calls take. Inline, so that a target with every level
-/// already compiles no detection and calls only its own build.
+/// compiles no detection.
 inline fn level() Level {
     if (target_level == .x86_64_v3_sha) return .x86_64_v3_sha;
     const known = detected.load(.monotonic);
@@ -112,10 +82,8 @@ fn detect() Level {
 /// Room for every level, for `testedLevels`.
 pub const LevelBuffer = [@typeInfo(Level).@"enum".field_names.len]Level;
 
-/// For tests that must hold on each build of the kernel, as the depth of
-/// each public call must (`stack.expectWithin`): the levels whose builds
-/// the processor runs, lowest first. The target's own build serves every
-/// level the target has, so it comes once, as the target's level.
+/// For tests: the levels whose builds the processor runs, lowest first. The
+/// target's build comes once, as the target's level.
 pub fn testedLevels(buffer: *LevelBuffer) []const Level {
     if (!builtin.is_test) @compileError("not testing");
     buffer[0] = target_level;
@@ -137,9 +105,9 @@ pub fn useLevel(wanted: ?Level) void {
     detected.store(@backingInt(chosen), .monotonic);
 }
 
-/// The highest level whose features the processor has, and whose vector
+/// The highest level whose features the processor has and whose vector
 /// registers the operating system saves, by the bits that std's
-/// `detectNativeFeatures` reads for them.
+/// `detectNativeFeatures` reads.
 fn processorLevel() Level {
     const max_leaf = cpuid(0, 0).eax;
     if (max_leaf < 1) return .target;
@@ -154,8 +122,7 @@ fn processorLevel() Level {
     // FMA 12, MOVBE 22, XSAVE 26, OSXSAVE 27, AVX 28 and F16C 29.
     const leaf1: u32 = mask(&.{ 12, 22, 26, 27, 28, 29 });
     if (leaf1_ecx & leaf1 != leaf1) return .x86_64_v2_aes;
-    // The SSE and AVX state in XCR0, which XGETBV may read now that
-    // OSXSAVE is known.
+    // SSE and AVX state in XCR0. XGETBV is safe once OSXSAVE is known.
     if (getXcr0() & 0b110 != 0b110) return .x86_64_v2_aes;
     // BMI 3, AVX2 5 and BMI2 8.
     const leaf7: u32 = mask(&.{ 3, 5, 8 });
@@ -214,7 +181,7 @@ pub const IdentityElementError = std.crypto.errors.IdentityElementError;
 pub const VerifyError = error{SignatureVerificationFailed};
 pub const DecodeError = error{InvalidCharacter};
 
-/// The Ed25519 public key of a clamped or reduced scalar, which comes by
+/// The Ed25519 public key of a clamped or reduced scalar. The scalar comes by
 /// pointer so that no frame here holds a copy of it.
 pub fn ed25519PublicKey(secret_scalar: *const [32]u8) [32]u8 {
     return switch (level()) {
@@ -403,10 +370,8 @@ pub fn aes256CbcDecrypt(key: [32]u8, dst: []u8, src: []const u8, iv: [16]u8) Aes
 }
 
 test "each build the processor can run agrees with the target's" {
-    // The builds themselves, not `Kernel`'s choice among them, which is the
-    // target's own build for each level the target has: on a target with
-    // the SHA extensions that would compare the target's build with
-    // itself. Other architectures have only the target's build.
+    // Compares the builds themselves: `Kernel` would pick the target's build
+    // for each level the target has.
     if (!is_x86_64) return error.SkipZigTest;
     const runnable = processorLevel();
     var compared: usize = 0;
@@ -420,7 +385,6 @@ test "each build the processor can run agrees with the target's" {
             compared += 1;
         }
     }
-    // A processor without AES-NI runs no build but the target's.
     if (compared == 0) return error.SkipZigTest;
 }
 
@@ -463,8 +427,8 @@ fn expectSameAsTarget(comptime Candidate: type) !void {
         Candidate.hmac.HkdfSha256.derive(okm_b.len, &okm_b, "", &secret, "OLM_KEYS");
         try testing.expectEqual(okm_a, okm_b);
 
-        // Long enough for the wide decryption of every build: groups of 16
-        // blocks in software and of 8 with AES-NI.
+        // Long enough for the wide decryption of every build: 16 blocks in
+        // software and 8 with AES-NI.
         var long: [300]u8 = undefined;
         random.bytes(&long);
         var cipher_a: [portable.aes_cbc.paddedLength(long.len)]u8 = undefined;
