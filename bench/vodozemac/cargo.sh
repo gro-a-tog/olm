@@ -31,8 +31,8 @@ bench)
     # is built twice: for the native processor, as .cargo/config.toml sets,
     # and for a generic x86-64 into target/generic, since the native build
     # stalls in SHA-256 on some processors, which makes its times unfair to
-    # it (.audit/probes/bench-vodozemac-parts/README.md). RUSTFLAGS takes
-    # the place of the file's flags; --config would add to them.
+    # it. RUSTFLAGS takes the place of the file's flags; --config would add
+    # to them.
     cd "$(dirname "$0")"
     cargo build --quiet --release --locked --bin bench
     cargo build --quiet --release --locked --features session-v2 --bin bench-v2

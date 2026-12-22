@@ -5,15 +5,13 @@
 //! Zeroing what the source owns does not reach them. They are register
 //! spills, copies passed or returned by value, and locals that a frame
 //! frees without zeroing, which the compiler places in the frames below
-//! the caller: `.audit/probes/crypto-review/symmetric/README.md`, finding
-//! 2, and the Megolm ratchet that `InboundSession.ratchetAt` returned by
-//! value, which `.verify/rust-residue/` found whole after every decryption.
-//! So a public call does its work in a frame of its own, never inlined,
-//! and then calls `burn`, whose frame starts where that one started and
-//! reaches as deep as the work did, as libgcrypt's `_gcry_burn_stack` does.
-//! The public call is itself inline, so that no frame of its own lies
-//! between its caller's and the work's, and its result goes straight to
-//! the place its caller gave it.
+//! the caller, as it did the Megolm ratchet that `InboundSession.ratchetAt`
+//! returned by value. So a public call does its work in a frame of its own,
+//! never inlined, and then calls `burn`, whose frame starts where that one
+//! started and reaches as deep as the work did, as libgcrypt's
+//! `_gcry_burn_stack` does. The public call is itself inline, so that no
+//! frame of its own lies between its caller's and the work's, and its result
+//! goes straight to the place its caller gave it.
 //!
 //! A public call overwrites the stack once, for all the work below it. The
 //! calls that olm makes within it, of its symmetric primitives above all,
