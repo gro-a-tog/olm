@@ -1,29 +1,8 @@
-//! libolm's PK encryption and PK signing, which Matrix builds on: server-side
-//! key backup, `m.megolm_backup.v1.curve25519-aes-sha2`, encrypts each room
-//! key with `Encryption` to the public key of a `Decryption`, and
-//! cross-signing signs with the Ed25519 key of a `Signing` made from a
-//! seed.
-//!
-//! A message is encrypted to a fresh ephemeral X25519 key: HKDF-SHA-256 of
-//! the shared secret, with an empty salt and empty info, gives the AES-256
-//! key, the IV and the MAC key of the cipher in `cipher.zig`. The MAC is
-//! libolm's, and it authenticates nothing: libolm computes HMAC-SHA-256
-//! over an empty message rather than the ciphertext, and keeps its first
-//! eight bytes. vodozemac reproduces the flaw for libolm's sake, and so does
-//! this library, since every backup already stored carries such a MAC; the
-//! ciphertext's integrity rests only on its padding. A `Decryption`'s
-//! pickle is libolm's, version 1.
-//!
-//! Every type has a fixed size and allocates nothing. Each one that holds
-//! a secret overwrites it in `deinit`. It refuses an ephemeral or a
-//! recipient key of small order, as vodozemac does; libolm accepts one.
-//!
-//! Each call that handles a secret overwrites the stack after it
-//! (`crypto/stack.zig`): it is inline, and does its work in a function of
-//! the same name ending in `Inner`, which the other calls here call.
-//! `Signing`'s calls are `ed25519.KeyPair`'s, which overwrite it
-//! themselves. The C functions call the forms in each type's
-//! `With(.caller)`, which leave that to them.
+//! libolm's PK encryption and signing, for key backup
+//! (`m.megolm_backup.v1.curve25519-aes-sha2`) and cross-signing. A message is
+//! encrypted with `cipher.zig` under HKDF-SHA-256 of an ephemeral X25519
+//! secret. Its MAC is libolm's, of the empty message, which guards nothing but
+//! is in every stored backup. Keys of small order are refused.
 
 const std = @import("std");
 const stack = @import("crypto/stack.zig");
@@ -39,7 +18,6 @@ pub const seed_length = x25519.seed_length;
 /// The length of a message's MAC, which libolm truncates to eight bytes.
 pub const mac_length = cipher.mac_length;
 
-/// The HKDF info of the PK cipher, which is empty.
 const kdf_info = "";
 
 pub const IdentityElementError = std.crypto.errors.IdentityElementError;
@@ -61,8 +39,7 @@ pub fn maxPlaintextLength(ciphertext_length: usize) usize {
     return cipher.maxPlaintextLength(ciphertext_length);
 }
 
-/// The keys of the cipher for one message, and its MAC, which covers the
-/// empty message, as libolm computes it.
+/// The keys of the cipher for one message, as libolm derives them.
 fn messageKeys(shared: *const [x25519.shared_length]u8) cipher.Keys {
     return .derive(shared, kdf_info);
 }
@@ -91,8 +68,7 @@ pub const Encryption = struct {
     }
 
     /// `encrypt` with the ephemeral secret key given, as libolm's
-    /// `olm_pk_encrypt` takes it from its random bytes. Fails for a
-    /// recipient key of small order.
+    /// `olm_pk_encrypt` takes it. Fails for a recipient key of small order.
     pub inline fn encryptDeterministic(encryption: *const Encryption, plaintext: []const u8, seed: [seed_length]u8, ciphertext: []u8) EncryptError!Message {
         return With(.callee).encryptDeterministic(encryption, plaintext, seed, ciphertext);
     }
@@ -114,11 +90,8 @@ pub const Encryption = struct {
         };
     }
 
-    /// The calls of an encryption that libolm's C functions make, with
-    /// `clearing` (`stack.Clearing`). `With(.callee)`'s are the calls here
-    /// of the same names. A C function that holds random bytes in its own
-    /// frame (`c.zig`) calls `With(.caller)`'s, which leave the stack to it,
-    /// and overwrites the stack once, below its own frame and theirs.
+    /// The calls that libolm's C functions make, with `clearing`.
+    /// `With(.caller)` leaves overwriting the stack to the C function.
     pub fn With(comptime clearing: stack.Clearing) type {
         return struct {
             pub inline fn encryptDeterministic(encryption: *const Encryption, plaintext: []const u8, seed: [seed_length]u8, ciphertext: []u8) EncryptError!Message {
@@ -137,8 +110,7 @@ pub const Decryption = struct {
     pub const empty: Decryption = std.mem.zeroes(Decryption);
 
     /// The decryption whose secret key is `secret_key`, as libolm's
-    /// `olm_pk_key_from_private` makes it from a key that
-    /// `olm_pk_get_private_key` gave.
+    /// `olm_pk_key_from_private` makes it.
     pub inline fn fromSecretKey(secret_key: [secret_length]u8) Decryption {
         return With(.callee).fromSecretKey(secret_key);
     }
@@ -163,11 +135,8 @@ pub const Decryption = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(decryption));
     }
 
-    /// The calls of a decryption that libolm's C functions make, with
-    /// `clearing` (`stack.Clearing`). `With(.callee)`'s are the calls here
-    /// of the same names. A C function that holds a secret key in its own
-    /// frame (`c.zig`) calls `With(.caller)`'s, which leave the stack to it,
-    /// and overwrites the stack once, below its own frame and theirs.
+    /// The calls that libolm's C functions make, with `clearing`.
+    /// `With(.caller)` leaves overwriting the stack to the C function.
     pub fn With(comptime clearing: stack.Clearing) type {
         return struct {
             pub inline fn fromSecretKey(secret_key: [secret_length]u8) Decryption {
@@ -189,9 +158,8 @@ pub const Decryption = struct {
 
     /// Decrypts `msg` into `out`, which holds at least
     /// `maxPlaintextLength(msg.ciphertext.len)` bytes, and returns the
-    /// plaintext. The MAC is compared in constant time and the padding is
-    /// checked without a branch on its bytes. Fails for an ephemeral key of
-    /// small order.
+    /// plaintext. The MAC and padding are checked in constant time. Fails for
+    /// an ephemeral key of small order.
     pub inline fn decrypt(decryption: *const Decryption, msg: Message, out: []u8) DecryptError![]u8 {
         return stack.callThenBurn(.curve, decryptInner, .{ decryption, msg, out });
     }
@@ -226,8 +194,8 @@ pub const Decryption = struct {
         w.writeBytes(&decryption.key_pair.secret_key);
     }
 
-    /// Reads the key pair as libolm stores it, the public key beside the
-    /// secret one, as libolm also reads it back.
+    /// Reads the key pair as libolm stores it, taking the stored public key
+    /// as libolm does.
     pub inline fn readPickle(r: *pickling.Reader) pickling.Error!Decryption {
         return stack.callThenBurn(.shallow, readPickleInner, .{r});
     }
@@ -277,9 +245,8 @@ pub const Decryption = struct {
     }
 };
 
-/// An Ed25519 key made from a seed, as cross-signing keeps its keys. libolm
-/// keeps only the seed's expansion. This keeps the seed beside it, in
-/// `key_pair.seed`, and `deinit` overwrites both.
+/// An Ed25519 key made from a seed, as cross-signing keeps its keys. Unlike
+/// libolm it keeps the seed too, and `deinit` overwrites both.
 pub const Signing = struct {
     key_pair: ed25519.KeyPair,
 
@@ -310,11 +277,8 @@ pub const Signing = struct {
         signing.key_pair.deinit();
     }
 
-    /// The calls of a signing key that libolm's C functions make, with
-    /// `clearing` (`stack.Clearing`). `With(.callee)`'s are the calls here
-    /// of the same names. A C function that holds a seed in its own
-    /// frame (`c.zig`) calls `With(.caller)`'s, which leave the stack to it,
-    /// and overwrites the stack once, below its own frame and theirs.
+    /// The calls that libolm's C functions make, with `clearing`.
+    /// `With(.caller)` leaves overwriting the stack to the C function.
     pub fn With(comptime clearing: stack.Clearing) type {
         return struct {
             pub inline fn fromSeed(seed: [Signing.seed_length]u8) Signing {
@@ -375,8 +339,7 @@ test "a message encrypts and decrypts as libolm's own test has it" {
     var ciphertext: [ciphertextLength(14)]u8 = undefined;
     const msg = try encryption.encryptDeterministic("This is a test", bob_private, &ciphertext);
     try testing.expectEqualStrings("3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08", base64.encode(&encoded, &msg.ephemeral_key));
-    // libolm's pickling test decrypts this ciphertext and MAC for the same
-    // keys, so they are what libolm writes.
+    // libolm's pickling test decrypts this ciphertext and MAC.
     try testing.expectEqualStrings("ntk49j/KozVFtSqJXhCejg", base64.encode(&encoded, msg.ciphertext));
     try testing.expectEqualStrings("zpzU6BkZcNI", base64.encode(&encoded, &msg.mac));
     var out: [16]u8 = undefined;
@@ -397,9 +360,7 @@ test "a wrong MAC is refused, and the MAC does not cover the ciphertext, as libo
         changed.mac[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
         try testing.expectError(error.AuthenticationFailed, decryption.decrypt(changed, &out));
     }
-    // A change in the first block garbles the plaintext but passes, since
-    // the padding in the last block stays good; one in the last block
-    // breaks the padding.
+    // Only the padding in the last block catches a change.
     var tampered = ciphertext;
     tampered[0] ^= 1;
     var changed = msg;

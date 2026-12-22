@@ -1,22 +1,8 @@
-//! Edwards25519's group, on `field.zig`'s arithmetic.
-//!
-//! std's `Edwards25519` (std/crypto/25519/edwards25519.zig) keeps every
-//! point in extended coordinates, so each doubling computes a T that the
-//! next doubling throws away, and its verification doubles 252 times with
-//! a window of 4 bits on both scalars. This file has the point forms that
-//! curve25519-dalek uses for vodozemac, after Hisil, Wong, Carter and
-//! Dawson: a doubling reads a projective point and leaves a completed one,
-//! which becomes projective in 3 multiplications, or extended, for an
-//! addition, in 4. Additions read their second point cached, as Y + X,
-//! Y − X, Z and 2d·T, or, for a point of a table, in affine form, with Z
-//! one.
-//!
-//! `mulBase` multiplies the base point by a secret in constant time, with
-//! a table of its multiples. `mulDoubleBaseVartime` computes [a]A + [b]B
-//! for a signature's public scalars in variable time, with a scalar in
-//! non-adjacent form of width 5 against a table of A's odd multiples and
-//! one of width 8 against the base point's, computed when the library
-//! compiles.
+//! Edwards25519's group on `field.zig`, in the point forms of Hisil, Wong,
+//! Carter and Dawson that curve25519-dalek uses, so that no doubling computes a
+//! T the next one throws away. `mulBase` multiplies the base point by a secret
+//! in constant time; `mulDoubleBaseVartime` and `mulDoubleBaseComb` serve
+//! verification, on public scalars, in variable time.
 
 const std = @import("std");
 const Fe = @import("field.zig").Fe;
@@ -149,15 +135,14 @@ pub const Projective = struct {
         return .{ .x = x_plus_y_sq.sub(yy_plus_xx), .y = yy_plus_xx, .z = yy_minus_xx, .t = zz2.sub(yy_minus_xx) };
     }
 
-    /// Encode the point, as std's `Edwards25519.toBytes` does, in
-    /// constant time: for a point a secret made, whose coordinates tell of
-    /// the secret though its encoding is public.
+    /// Encode the point, as std's `Edwards25519.toBytes` does, in constant
+    /// time: the coordinates of a point a secret made reveal the secret.
     pub fn toBytes(p: Projective) [32]u8 {
         return p.encode(p.z.invert());
     }
 
-    /// `toBytes` *IN VARIABLE TIME*, for a point that public values made,
-    /// as a verification computes from a signature and a public key.
+    /// `toBytes` *IN VARIABLE TIME*, for a point that only public values
+    /// made.
     pub fn toBytesPublic(p: Projective) [32]u8 {
         return p.encode(p.z.invertPublic());
     }
@@ -194,8 +179,8 @@ pub const Cached = struct {
 };
 
 /// A point in affine form as an addition reads it: y + x, y − x and
-/// 2d·x·y. Its layout is fixed, so that a `Comb` crosses between the
-/// kernel's builds as bytes.
+/// 2d·x·y. Its layout is fixed so that a `Comb` crosses between the kernel's
+/// builds as bytes.
 pub const Precomputed = extern struct {
     y_plus_x: Fe,
     y_minus_x: Fe,
@@ -238,11 +223,8 @@ pub const Precomputed = extern struct {
         return result;
     }
 
-    /// `fromPoints` for public points at run time: the affine forms of
-    /// `points` into `out`, with `products` as scratch, and one inversion
-    /// *IN VARIABLE TIME* for all of them. `out` may be the memory of
-    /// `points`: each point is read before its affine form is written,
-    /// and no point after it is read again.
+    /// `fromPoints` for public points, *IN VARIABLE TIME*, into `out`, with
+    /// `products` as scratch. `out` may alias `points`.
     fn fromPublicPoints(points: []const Projective, products: []Fe, out: []Precomputed) void {
         std.lang.assert(points.len == out.len);
         std.lang.assert(points.len == products.len);
@@ -320,9 +302,7 @@ fn radix16(s: [32]u8) [64]i8 {
 }
 
 /// `s`·B in constant time, for a scalar below 2^255: a clamped one, or one
-/// reduced modulo the group's order. The odd digits are added from their
-/// rows, the sum is multiplied by 16, and the even digits are added: 64
-/// additions and 4 doublings.
+/// reduced modulo the group's order. 64 additions and 4 doublings.
 pub fn mulBase(s: [32]u8) Edwards25519 {
     std.lang.assert(s[31] & 0x80 == 0);
     var e = radix16(s);
@@ -422,12 +402,9 @@ pub fn mulDoubleBaseVartime(a: [32]u8, big_a: Edwards25519, b: [32]u8) Projectiv
     return r;
 }
 
-/// The table that `mulBase` keeps for the base point, kept for any public
-/// point P: for each of 32 rows i, the multiples 1 to 8 of 16^(2i)·P in
-/// affine form. With it, a multiple of P costs 64 additions and 4
-/// doublings where a window over the scalar's bits costs 253 doublings.
-/// Its layout is fixed, so that it crosses between the kernel's builds as
-/// bytes.
+/// `base_table` for any public point P: for each of 32 rows i, the multiples
+/// 1 to 8 of 16^(2i)·P in affine form. Its layout is fixed so that it crosses
+/// between the kernel's builds as bytes.
 pub const Comb = extern struct {
     entries: [rows * row_length]Precomputed,
 
@@ -436,11 +413,8 @@ pub const Comb = extern struct {
         return comb.entries[i * row_length ..][0..row_length];
     }
 
-    /// Fills `comb` with the comb of `p` *IN VARIABLE TIME*, for a public
-    /// point: per row a doubling, six additions and five doublings to the
-    /// next, and one inversion for the 256 points. It works in place, as
-    /// the comb is 24 KiB: each multiple is written in projective form
-    /// where its affine form then goes, which is as big.
+    /// Fills `comb` with the comb of the public point `p`, *IN VARIABLE
+    /// TIME*. It works in place, since the comb is 24 KiB.
     pub fn init(comb: *Comb, p: Edwards25519) void {
         const points = std.mem.bytesAsValue([rows * row_length]Projective, std.mem.asBytes(&comb.entries));
         var row_base = p;
@@ -473,13 +447,9 @@ fn addDigit(q: Edwards25519, row: *const [row_length]Precomputed, digit: i8) Edw
     return q;
 }
 
-/// [a]A + [b]B *IN VARIABLE TIME*, for public scalars below 2^255, with
-/// A's comb and the base point's table: the digits of both in radix 16,
-/// the odd ones added first, then four doublings, then the even ones, as
-/// `mulBase` adds them. A batch of signatures under one key computes the
-/// comb once, and each signature then costs 128 additions and 4
-/// doublings, where `mulDoubleBaseVartime` costs 253 doublings and about
-/// 70 additions.
+/// [a]A + [b]B *IN VARIABLE TIME*, for public scalars below 2^255, with A's
+/// comb and the base point's table. It costs 128 additions and 4 doublings,
+/// where `mulDoubleBaseVartime` costs 253 doublings and about 70 additions.
 pub fn mulDoubleBaseComb(a: [32]u8, comb: *const Comb, b: [32]u8) Edwards25519 {
     const a_digits = radix16(a);
     const b_digits = radix16(b);
@@ -552,8 +522,7 @@ test "mulDoubleBaseVartime gives std's double-base products" {
         random.bytes(&a);
         random.bytes(&b);
         random.bytes(&k);
-        // Reduced scalars, as a signature has, and now and then the
-        // largest digits and the top bits.
+        // Reduced scalars, as a signature has.
         a = StdEdwards25519.scalar.reduce(a);
         b = StdEdwards25519.scalar.reduce(b);
         if (round == 0) a = @splat(0);

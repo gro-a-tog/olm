@@ -1,25 +1,8 @@
-//! AES-256 for this build of the kernel: std's AES-NI code
-//! (std/crypto/aes/aesni.zig), cut to AES-256, when this build's processor
-//! has AES; std's AES (std/crypto/aes.zig) when std computes it with the
-//! processor's instructions, as on AArch64 with its AES; and otherwise the
-//! kernel's copy of std's software AES (`aes_soft.zig`), which sets a key
-//! up in constant time where std's does not.
-//!
-//! std chooses its AES once for the whole program, by the target of the
-//! program's root module, so a library built for the baseline processor
-//! gets std's software AES in every module, this kernel's builds for newer
-//! processors included. Those builds need the AES-NI code in their own
-//! module, where `builtin` is their own processor. The names and the shape
-//! of the API are std's, and the code is std's but for AES-128 and the
-//! encryption of several blocks, which nothing here uses.
-//!
-//! std's AES-NI code is written in the VEX encoding, which needs AVX, and
-//! std takes it only when the processor has AVX. Westmere, and the Atom
-//! cores from Silvermont to Tremont, have AES-NI without AVX, as the
-//! kernel's build for x86-64-v2 does; for them each instruction is also
-//! written in its older SSE encoding, which reads the same and overwrites
-//! its first operand. This departs from std, which leaves those processors
-//! to software AES.
+//! AES-256 for this build of the kernel: std's AES-NI code, cut to AES-256 and
+//! carried here since std picks its AES by the root module's target; std's AES
+//! when std computes it in hardware; otherwise `aes_soft.zig`, whose key setup
+//! is constant time. Unlike std, the AES-NI code also has SSE encodings, for
+//! processors with AES-NI but no AVX.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -31,12 +14,11 @@ pub const has_hardware_support = has_aesni or std.crypto.core.aes.has_hardware_s
 const has_aesni = builtin.cpu.arch == .x86_64 and builtin.zig_backend != .stage2_c and
     builtin.cpu.has(.x86, .aes);
 
-/// Whether this build writes AES-NI in the VEX encoding, as std does, or
-/// in the SSE one.
+/// Whether to write AES-NI in std's VEX encoding rather than the SSE one.
 const has_avx = builtin.cpu.has(.x86, .avx);
 
-/// The AES of the other builds: std's when std's is in hardware, and the
-/// kernel's constant-time copy of std's software AES otherwise.
+/// The AES without AES-NI: std's when it is in hardware, else the
+/// constant-time `aes_soft.zig`.
 const fallback = if (std.crypto.core.aes.has_hardware_support) std.crypto.core.aes else soft;
 
 // zlinter-disable-next-line declaration_naming - a type that comptime chooses, which the rule takes for a value

@@ -1,33 +1,21 @@
-//! The binary formats of Olm and Megolm messages, before base64.
-//!
-//! Each is a version byte and then fields in the encoding of Protocol
-//! Buffers: a one-byte tag, then a varint or a length and that many bytes.
-//! The specification fixes the tags. Decoding follows libolm's
-//! `message.cpp` exactly, since a drop-in must reject and accept the same
-//! bytes: a field may come in any order or more than once (the last wins),
-//! an unknown field of type 0 or 2 is skipped, any other type ends the
-//! parse, and a length that runs past the end drops the field.
-//!
-//! A decoded message holds slices of its input; nothing here copies.
+//! Olm and Megolm messages before base64: a version byte, then Protocol Buffers
+//! fields with the specification's tags. Decoding accepts what libolm's
+//! `message.cpp` does: fields in any order, the last of a repeat, unknown
+//! fields of type 0 or 2, and a length past the end, which drops the field;
+//! another type ends the parse. A decoded message holds slices of its input.
 
 const std = @import("std");
 
-/// The version of Olm or Megolm that a session speaks, which sets the
-/// first byte of each of its messages and the length of the MAC that ends
-/// them. `v1` is libolm's: a MAC of HMAC-SHA-256 cut to 8 bytes, in
-/// messages that start with 3. `v2` keeps the whole MAC, in messages that
-/// start with 4, as vodozemac's `version_2` session configurations do. A
-/// pre-key message starts with 3 under either, around a message of the
-/// session's version. Both use AES-256-CBC, and Megolm's session keys are
-/// the same under both.
+/// The version of Olm or Megolm that a session speaks. `v1` is libolm's: an
+/// 8-byte MAC, in messages that start with 3. `v2` is vodozemac's
+/// `version_2`: the whole 32-byte MAC, in messages that start with 4. A
+/// pre-key message starts with 3 under either.
 ///
-/// The zero value is `v1`, so a session that `std.mem.zeroes` makes, or
-/// that `deinit` leaves, is libolm's.
+/// The zero value is `v1`, so a zeroed session is libolm's.
 pub const Version = enum {
     v1,
     v2,
 
-    /// The byte that starts each message of the version.
     pub fn toByte(v: Version) u8 {
         return switch (v) {
             .v1 => 3,
@@ -35,7 +23,6 @@ pub const Version = enum {
         };
     }
 
-    /// The version whose messages start with `byte`, if any.
     pub fn fromByte(byte: u8) ?Version {
         return switch (byte) {
             3 => .v1,
@@ -44,13 +31,12 @@ pub const Version = enum {
         };
     }
 
-    /// The version a message says it is of, by its first byte.
+    /// The version of a message, by its first byte.
     pub fn of(bytes: []const u8) ?Version {
         if (bytes.len == 0) return null;
         return fromByte(bytes[0]);
     }
 
-    /// The length of the MAC that ends each message of the version.
     pub fn macLength(v: Version) usize {
         return switch (v) {
             .v1 => 8,
@@ -59,31 +45,29 @@ pub const Version = enum {
     }
 };
 
-/// An Olm message: the ratchet key and counter of its chain and the
-/// ciphertext, then a MAC over all that precedes it.
+/// An Olm message: the ratchet key, the chain's counter and the ciphertext,
+/// then a MAC over all that precedes it.
 pub const Message = struct {
     version: u8 = 0,
     ratchet_key: ?[]const u8 = null,
     counter: ?u32 = null,
     ciphertext: ?[]const u8 = null,
-    /// The bytes the MAC covers: the message without its MAC.
+    /// The message without its MAC.
     authenticated: []const u8 = &.{},
-    /// The MAC, when the input was long enough to hold one.
+    /// Null when the input is too short to hold a MAC.
     mac: ?[]const u8 = null,
 
     const ratchet_key_tag = 0o12;
     const counter_tag = 0o20;
     const ciphertext_tag = 0o42;
 
-    /// The length of a message whose fields have these lengths.
     pub fn encodedLength(counter: u32, ratchet_key_length: usize, ciphertext_length: usize, mac_length: usize) usize {
         return 1 + 1 + varstringLength(ratchet_key_length) + 1 + varintLength(counter) +
             1 + varstringLength(ciphertext_length) + mac_length;
     }
 
-    /// Writes `message_version`, the ratchet key and the counter, and the
-    /// tag and length of a ciphertext of `ciphertext_length` bytes, into
-    /// `out`. Returns where the ciphertext goes; the MAC goes after it.
+    /// Writes all but the ciphertext and the MAC into `out`. Returns where the
+    /// ciphertext goes; the MAC goes after it.
     pub fn encode(out: []u8, message_version: u8, counter: u32, ratchet_key: []const u8, ciphertext_length: usize) []u8 {
         var pos: usize = 0;
         out[pos] = message_version;
@@ -115,8 +99,8 @@ pub const Message = struct {
     }
 };
 
-/// A pre-key message: the keys that begin an Olm session, around the
-/// session's first message.
+/// A pre-key message: the keys that begin an Olm session, around its first
+/// message.
 pub const PreKeyMessage = struct {
     version: u8 = 0,
     one_time_key: ?[]const u8 = null,
@@ -133,8 +117,7 @@ pub const PreKeyMessage = struct {
         return 1 + 3 * (1 + varstringLength(key_length)) + 1 + varstringLength(message_length);
     }
 
-    /// Writes the version, the three keys, and the tag and length of a
-    /// message of `message_length` bytes. Returns where the message goes.
+    /// Writes all but the inner message into `out`. Returns where it goes.
     pub fn encode(
         out: []u8,
         one_time_key: []const u8,
@@ -184,8 +167,8 @@ pub const GroupMessage = struct {
             mac_length + signature_length;
     }
 
-    /// Writes `message_version`, the index, and the tag and length of the
-    /// ciphertext. Returns where the ciphertext goes.
+    /// Writes all but the ciphertext, MAC and signature into `out`. Returns
+    /// where the ciphertext goes.
     pub fn encode(out: []u8, message_version: u8, message_index: u32, ciphertext_length: usize) []u8 {
         var pos: usize = 0;
         out[pos] = message_version;
@@ -195,8 +178,7 @@ pub const GroupMessage = struct {
         return out[pos..][0..ciphertext_length];
     }
 
-    /// Reads a message that ends in `trailer_length` bytes of MAC and
-    /// signature.
+    /// Reads a message that ends in `trailer_length` bytes of MAC and signature.
     pub fn decode(input: []const u8, trailer_length: usize) GroupMessage {
         var m: GroupMessage = .{};
         if (input.len < trailer_length) return m;
@@ -257,7 +239,7 @@ const FieldReader = struct {
     bytes: []const u8,
     pos: usize,
 
-    /// Moves past a varint, or to the end if it never ends.
+    /// Moves past a varint, or to the end if it does not end.
     fn skipVarint(r: *FieldReader) void {
         while (r.pos != r.bytes.len) {
             const b = r.bytes[r.pos];
@@ -266,7 +248,7 @@ const FieldReader = struct {
         }
     }
 
-    /// The value of the varint in `bytes`, wrapping as libolm's does.
+    /// The value of the varint in `bytes`, wrapping as in libolm.
     fn varintValue(comptime T: type, bytes: []const u8) T {
         var value: T = 0;
         var i = bytes.len;
@@ -337,14 +319,12 @@ test Message {
     try testing.expectEqualSlices(u8, &ratchet_key, m.ratchet_key.?);
     try testing.expectEqualSlices(u8, ciphertext, m.ciphertext.?);
     try testing.expectEqual(buffer.len - 8, m.authenticated.len);
-    // The counter 300 takes two bytes of varint.
     try testing.expectEqual(1 + 34 + 3 + 42 + 8, buffer.len);
 }
 
 test "decoding skips unknown fields and drops one that runs past the end" {
-    // Version, an unknown varint field 0x08 01, an unknown bytes field
-    // 0x1a 02 xx xx, the counter, then a ciphertext field that claims more
-    // bytes than remain.
+    // An unknown varint field, an unknown bytes field, the counter, then a
+    // ciphertext that claims more bytes than remain.
     const input = [_]u8{ 3, 0x08, 0x01, 0x1a, 0x02, 0xee, 0xee, 0x10, 0x05, 0x22, 0x09, 0x01 };
     const m = Message.decode(&input, 0);
     try testing.expectEqual(5, m.counter.?);

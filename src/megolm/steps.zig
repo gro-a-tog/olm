@@ -1,8 +1,5 @@
-//! The steps that advance the Megolm ratchet (`Ratchet.zig`), for the
-//! sessions, whose calls overwrite the stack once for all their work
-//! (`crypto/stack.zig`): the steps leave that to them. `Ratchet.advance`
-//! and `Ratchet.advanceTo` take these steps for callers outside olm, and
-//! overwrite the stack after them.
+//! The steps that advance the Megolm ratchet. They leave clearing the stack to
+//! their callers.
 
 const std = @import("std");
 const Ratchet = @import("Ratchet.zig");
@@ -34,24 +31,21 @@ pub fn advance(ratchet: *Ratchet) void {
     rehash(ratchet, @min(h, Ratchet.part_count - 1), @min(h, Ratchet.part_count - 1));
 }
 
-/// Advances the ratchet to `index`, which wraps around past 2^32 as the
-/// counter does, as libolm's `megolm_advance_to` does.
+/// Advances the ratchet to `index`, wrapping past 2^32 as the counter does,
+/// as libolm's `megolm_advance_to` does.
 pub fn advanceTo(ratchet: *Ratchet, index: u32) void {
     for (0..Ratchet.part_count) |j| {
         const shift: u5 = @intCast((Ratchet.part_count - j - 1) * 8);
         const mask: u32 = @as(u32, std.math.maxInt(u32)) << shift;
-        // How many times R(j) must be rehashed; the mask handles wrapping.
         var steps: u32 = ((index >> shift) -% (ratchet.counter >> shift)) & 0xff;
         if (steps == 0) {
-            // Only R(0) can see this: the index wrapped around past the
-            // counter, and R(0) goes round all 256 times.
+            // Only R(0) gets here: the index wrapped past the counter.
             if (index < ratchet.counter) steps = 0x100 else continue;
         }
-        // All but the last step touch R(j) alone.
         while (steps > 1) : (steps -= 1) {
             HmacSha256.create(&ratchet.data[j], &.{@intCast(j)}, &ratchet.data[j]);
         }
-        // The last also resets the parts after it.
+        // The last step also resets the parts after R(j).
         rehash(ratchet, j, j);
         ratchet.counter = index & mask;
     }

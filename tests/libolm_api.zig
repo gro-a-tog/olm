@@ -1,13 +1,8 @@
-//! libolm 3.2.16's C API, declared for Zig: `olm/olm.h`, the group
-//! sessions, `olm/sas.h`, `olm/pk.h` and `olm/error.h`, which the
-//! interoperation test and the benchmark call.
-//!
-//! Zig master took C translation out of its toolchain (pull request 37912),
-//! and the package that now holds it would be a dependency of every
-//! project that builds olm, since `build.zig` would import it. These
-//! declarations stand in for the translated headers, as `std/c.zig`
-//! declares libc's functions by hand. The build links them to libolm or to
-//! this library's C library, which export the same names.
+//! libolm 3.2.16's C API declared for Zig, for the interoperation test and the
+//! benchmark, which link it to libolm or to this library's C library. Zig has
+//! no C translation, and its package would be a dependency of every project
+//! that builds olm, so these declarations stand in, as `std/c.zig` does for
+//! libc.
 
 // zlinter-disable declaration_naming field_naming no_name_prefix no_c_outside_ffi - libolm's C declarations, under the names of its headers
 

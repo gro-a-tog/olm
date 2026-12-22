@@ -1,36 +1,8 @@
-//! An Olm session: an encrypted channel between two devices, kept fresh by
-//! the double ratchet.
-//!
-//! Alice starts a session from Bob's identity key and one of his one-time
-//! keys (`createOutbound`); her messages are pre-key messages until she
-//! receives a reply. Bob starts his side from her first pre-key message
-//! (`createInbound`). Both then encrypt and decrypt as the specification's
-//! `olm.md` says, and libolm and vodozemac do.
-//!
-//! The receiving side keeps up to `max_receiver_chains` chains, refuses to
-//! skip more than `max_message_gap` messages at once, and keeps the keys of
-//! up to `max_skipped_message_keys` messages that have not arrived. The
-//! chains and the gap are vodozemac's bounds, and so is deriving only the
-//! skipped keys it will keep, where libolm derives each one. The skipped
-//! keys are libolm's bound, 40 for all chains together: vodozemac keeps 40
-//! for each chain in a list that grows on the heap, and a session here has
-//! a fixed size, so that the C API can place it in its caller's memory.
-//! Room for 200 keys made a session of 7796 bytes, where libolm's has 3352.
-//!
-//! A session pickles in libolm's format, version 1 (`pickle`), and in
-//! vodozemac's (`pickleJson`). vodozemac's keeps what libolm's lacks: how
-//! many times the root key has advanced, and the other side's ratchet key
-//! that the sender chain grew from. The session keeps both, as vodozemac
-//! keeps them, for that pickle alone, and keeps where vodozemac's order of
-//! the chains and the skipped keys differs from its own.
-//!
-//! A session has a fixed size and allocates nothing.
-//!
-//! Each call that handles the session's secrets overwrites the stack after
-//! it (`crypto/stack.zig`): it is inline, and does its work in a function
-//! of the same name ending in `Inner`, which the other calls here call.
-//! The C functions call the forms in `With(.caller)`, which leave that to
-//! them.
+//! An Olm session between two devices, kept fresh by the double ratchet of the
+//! specification's `olm.md`. Alice starts one with `createOutbound`, Bob with
+//! `createInbound` from her first pre-key message. A session has a fixed size
+//! and keeps `max_skipped_message_keys` skipped keys for all chains together,
+//! as libolm does: room for 200 made it 7796 bytes, against libolm's 3352.
 
 const std = @import("std");
 const stack = @import("crypto/stack.zig");
@@ -56,36 +28,31 @@ alice_identity_key: [32]u8,
 alice_base_key: [32]u8,
 bob_one_time_key: [32]u8,
 root_key: [32]u8,
-/// How many times the root key has advanced, as vodozemac counts them:
-/// zero in a new session, and one more each time the sender chain or a
-/// receiver chain begins. Null when it is not known, in a session from
-/// libolm's pickle, which keeps no count, as vodozemac's
-/// `from_libolm_pickle` leaves it. Only vodozemac's pickle reads it.
+/// How many times the root key has advanced, as vodozemac counts: one more
+/// each time a sender or receiver chain begins. Null after libolm's pickle,
+/// which keeps no count. Only vodozemac's pickle reads it.
 ratchet_count: ?u64,
 has_sender_chain: bool,
 sender_chain: SenderChain,
-/// The other side's ratchet key that the sender chain grew from, which is
-/// the ratchet key of the newest receiver chain, kept apart because
-/// vodozemac's pickle keeps it. Null while there is no sender chain, for
-/// the first chain of a session that ours started, and for a sender chain
-/// from libolm's pickle, which does not record it.
+/// The other side's ratchet key that the sender chain grew from, kept for
+/// vodozemac's pickle. Null without a sender chain, for the first chain of
+/// an outbound session, and after libolm's pickle.
 parent_ratchet_key: ?[32]u8,
 receiver_chain_count: u8,
 /// The newest first.
 receiver_chains: [max_receiver_chains]ReceiverChain,
 /// How many of the oldest receiver chains, the last in `receiver_chains`,
-/// came from libolm's pickle. vodozemac's `from_libolm_pickle` keeps those
-/// in libolm's order, the newest first, and puts each later chain after
-/// them, so its pickle lists these in our order and then the rest, the
-/// oldest first. Only vodozemac's pickle reads it.
+/// came from libolm's pickle. vodozemac keeps those in libolm's order, the
+/// newest first, and later chains after them, the oldest first. Only
+/// vodozemac's pickle reads it.
 libolm_chain_count: u8,
 skipped_count: u8,
 /// Keys of messages skipped on any chain, the oldest first.
 skipped: [max_skipped_message_keys]SkippedKey,
 /// How many of the oldest skipped keys, the first in `skipped`, came from
 /// libolm's pickle. vodozemac keeps those of each chain in libolm's order,
-/// the newest first, and puts each later key of the chain after them. Only
-/// vodozemac's pickle reads it.
+/// the newest first, and later keys after them. Only vodozemac's pickle
+/// reads it.
 libolm_skipped_count: u8,
 
 pub const max_receiver_chains = 5;
@@ -136,10 +103,8 @@ pub const MessageKey = struct {
 
 pub const SenderChain = struct {
     ratchet_secret_key: [32]u8,
-    /// The public half of the ratchet key. vodozemac's pickle keeps only
-    /// the secret half, and a session read from it leaves this null until
-    /// `encrypt` derives it, so that a session that only decrypts never
-    /// does.
+    /// The public half of the ratchet key. Null after vodozemac's pickle,
+    /// which keeps only the secret half, until `encrypt` needs it.
     ratchet_public_key: ?[32]u8,
     chain_key: ChainKey,
 };
@@ -153,8 +118,8 @@ fn isMissingRatchetPublicKey(session: *const Session) bool {
 pub const ReceiverChain = struct {
     ratchet_key: [32]u8,
     chain_key: ChainKey,
-    /// The session's `ratchet_count` once the chain began, which
-    /// vodozemac's pickle keeps for each chain; null when it is not known.
+    /// The session's `ratchet_count` when the chain began, for vodozemac's
+    /// pickle; null when it is not known.
     ratchet_count: ?u64,
 };
 
@@ -193,11 +158,9 @@ pub fn deinit(session: *Session) void {
     std.crypto.secureZero(u8, std.mem.asBytes(session));
 }
 
-/// The calls of a session that libolm's C functions make, with `clearing`
-/// (`stack.Clearing`). `With(.callee)`'s are the calls here of the same
-/// names. A C function that holds a session or random bytes in its own
-/// frame (`c.zig`) calls `With(.caller)`'s, which leave the stack to it,
-/// and overwrites the stack once, below its own frame and theirs.
+/// The calls that libolm's C functions make, with `clearing`.
+/// `With(.callee)`'s are the calls here of the same names; `c.zig` calls
+/// `With(.caller)`'s and overwrites the stack itself.
 pub fn With(comptime clearing: stack.Clearing) type {
     return struct {
         pub inline fn createOutboundDeterministic(
@@ -366,12 +329,10 @@ pub inline fn createInbound(
 }
 
 /// `createInbound` for a session of `version`. A pre-key message of the
-/// other version fails in one of two ways. If the message inside it is too
-/// short to hold a ratchet key once `version`'s MAC is cut from its end, as
-/// a short message of version 1 read as version 2 is, this returns
-/// `error.BadMessageFormat`. Otherwise it makes a session that cannot
-/// decrypt the message, and `decrypt` returns `error.BadMessageVersion`.
-/// Either way, a caller that removes the one-time key only once the message
+/// other version returns `error.BadMessageFormat` when its message is too
+/// short to hold a ratchet key once `version`'s MAC is cut off, and otherwise
+/// makes a session whose `decrypt` returns `error.BadMessageVersion`. Either
+/// way, a caller that removes the one-time key only once the message
 /// decrypts keeps the key.
 pub inline fn createInboundWithVersion(
     account: *const Account,
@@ -612,8 +573,7 @@ pub inline fn decrypt(session: *Session, message_type: MessageType, bytes: []con
 
 fn decryptInner(session: *Session, message_type: MessageType, bytes: []const u8, out: []u8) DecryptError![]u8 {
     const body = try messageBody(message_type, bytes);
-    // A message of the other version fails as a bad version, as libolm
-    // fails a message of a version it does not know.
+    // As in libolm, a message of another version fails as a bad version.
     const m = message.Message.decode(body, session.version.macLength());
     if (m.version != session.version.toByte()) return error.BadMessageVersion;
     const counter = m.counter orelse return error.BadMessageFormat;
@@ -716,9 +676,9 @@ fn decryptOnNewChain(session: *Session, their_ratchet_key: [32]u8, counter: u32,
     defer found.deinit();
     const n = try sealed.open(&found.message_key.key, out);
 
-    // The new chain goes first; the oldest goes, with its skipped keys,
+    // The new chain goes first, and the oldest goes with its skipped keys
     // when there are too many. vodozemac drops the first in its order,
-    // which is the oldest unless the chains came from libolm's pickle.
+    // which is not the oldest for chains from libolm's pickle.
     if (session.receiver_chain_count == max_receiver_chains) {
         const oldest = max_receiver_chains - 1;
         var i: usize = session.skipped_count;
@@ -748,7 +708,7 @@ fn decryptOnNewChain(session: *Session, their_ratchet_key: [32]u8, counter: u32,
 // Pickling, in libolm's format.
 
 const pickle_version = 1;
-/// A version libolm briefly wrote, with a chain index after the ratchet.
+/// A version of libolm's pickle with a chain index after the ratchet.
 const pickle_version_with_chain_index = 0x80000001;
 
 pub fn rawPickleLength(session: *const Session) usize {
@@ -845,9 +805,8 @@ fn readPickleInner(r: *pickling.Reader) pickling.Error!Session {
     while (count > 0 and !r.isAtEnd()) : (count -= 1) {
         const ratchet_key = try r.readArray(32);
         const key: MessageKey = .{ .key = try r.readArray(32), .index = try r.readU32() };
-        // libolm uses a skipped key only through a chain it still has, so
-        // the key of a dropped chain is dropped. The list is the newest
-        // first, and libolm keeps the first 40 of a longer one.
+        // libolm uses a skipped key only through a chain it still has. The
+        // list is the newest first, and libolm keeps the first 40.
         const position = for (chains, 0..) |*chain, i| {
             if (std.mem.eql(u8, &chain.ratchet_key, &ratchet_key)) break i;
         } else continue;
@@ -857,9 +816,8 @@ fn readPickleInner(r: *pickling.Reader) pickling.Error!Session {
     }
     std.mem.reverse(SkippedKey, session.skipped[0..session.skipped_count]);
     if (has_chain_index) _ = try r.readU32();
-    // libolm's pickle keeps no ratchet count and no parent ratchet key, and
-    // `.empty` leaves them null; vodozemac keeps its chains and their keys
-    // in libolm's order.
+    // vodozemac keeps the chains and keys of libolm's pickle in libolm's
+    // order.
     session.libolm_chain_count = session.receiver_chain_count;
     session.libolm_skipped_count = session.skipped_count;
     return session;
@@ -1031,12 +989,10 @@ const RatchetJson = union(enum) {
         try jw.endObject();
     }
 
-    /// Parses the fields of both states, as `std.json` parses a struct,
-    /// since serde finds `type` wherever it falls in the object, and then
-    /// takes those of the state that `type` names. No field name is in
-    /// both states. A field the state lacks is missing, but for those serde
-    /// gives a default; a field of the other state is checked, where serde
-    /// would skip it.
+    /// Parses the fields of both states, since serde finds `type` anywhere
+    /// in the object, and takes those of the state `type` names. No field
+    /// name is in both states. A field of the other state is checked, where
+    /// serde would skip it.
     pub fn jsonParse(
         allocator: std.mem.Allocator,
         source: *std.json.Scanner,
@@ -1077,28 +1033,22 @@ const ReceiverChainJson = struct {
     ratchet_count: RatchetCountJson = .unknown,
 };
 
-/// Where a session's mirror (`jsonPickle`) keeps the items of its lists:
-/// room for its chains, and for its skipped keys, of which it keeps forty
-/// in all.
+/// The items of the lists of `jsonPickle`'s result.
 const JsonStorage = struct {
     chains: [max_receiver_chains]ReceiverChainJson,
     keys: [max_skipped_message_keys]IndexedKeyJson,
 };
 
-/// The bytes that `unpickleJson` parses vodozemac's pickle with: the
-/// scanner's nesting, and room for as many chains as vodozemac's pickle
-/// holds and for forty skipped keys on each, with what aligning each list
-/// may cost.
+/// The bytes `unpickleJson` parses with: the scanner's nesting, and room for
+/// vodozemac's chains with forty skipped keys on each, aligned.
 const json_scratch_length = json.nesting_length +
     max_receiver_chains * (@sizeOf(ReceiverChainJson) + max_skipped_message_keys * @sizeOf(IndexedKeyJson)) +
     (1 + max_receiver_chains) * @alignOf(ReceiverChainJson);
 
 /// The session as vodozemac's pickle holds it, with the items of its lists
-/// in `storage`. vodozemac's order of the receiver chains is ours turned
-/// round, the oldest first, but for those from libolm's pickle
-/// (`libolm_chain_count`), which come first and in our order. A session
-/// with no chain at all writes an inactive ratchet on a ratchet key of
-/// zeros, which `pickleJson` refuses.
+/// in `storage`. vodozemac lists the receiver chains the oldest first, but
+/// for those from libolm's pickle, which come first and in our order. A
+/// session with no chain gives an inactive ratchet on a key of zeros.
 fn jsonPickle(session: *const Session, storage: *JsonStorage) JsonPickle {
     var pickled: JsonPickle = .{
         .session_keys = .{
@@ -1133,9 +1083,8 @@ fn jsonPickle(session: *const Session, storage: *JsonStorage) JsonPickle {
 }
 
 /// The receiver chain at `position`, with its skipped keys in vodozemac's
-/// order: those from libolm's pickle (`libolm_skipped_count`), the newest
-/// first, then the rest, the oldest first. They go at the start of `keys`,
-/// which moves past them, in a list with room for them alone.
+/// order: those from libolm's pickle, the newest first, then the rest, the
+/// oldest first. They take the start of `keys`, which moves past them.
 fn receiverChainJson(session: *const Session, position: u8, keys: *[]IndexedKeyJson) ReceiverChainJson {
     const chain = &session.receiver_chains[position];
     var count: usize = 0;
@@ -1177,9 +1126,8 @@ fn pickledJsonLengthInner(session: *const Session) usize {
 
 pub const PickleJsonError = error{
     NoSpaceLeft,
-    /// The session has neither a sender chain nor a receiver chain, as a
-    /// session from libolm's pickle may. vodozemac's pickle has no form for
-    /// it, and its `from_libolm_pickle` refuses such a session.
+    /// The session has no chain, as one from libolm's pickle may.
+    /// vodozemac's pickle has no form for it.
     NoChain,
 };
 
@@ -1199,20 +1147,15 @@ fn pickleJsonInner(session: *const Session, key: *const [json.key_length]u8, out
 }
 
 pub const UnpickleJsonError = json.UnpickleError || error{
-    /// A chain's index, or a skipped key's, needs more than the 32 bits
-    /// that this session, as libolm's, keeps. vodozemac keeps 64.
+    /// An index needs more than the 32 bits this session keeps, as libolm
+    /// does; vodozemac keeps 64.
     IndexOutOfRange,
 };
 
 /// Reads a session from a pickle in vodozemac's format, sealed under
-/// `key`, decrypting `pickled` in place.
-///
-/// vodozemac keeps up to 40 skipped keys for each chain, and this session
-/// 40 in all, as libolm does: of more, it keeps the newest, taking the
-/// chains from the oldest to the newest and each chain's keys in order. An
-/// inactive ratchet whose ratchet key is not the newest chain's, which
-/// vodozemac does not write, cannot be held, and fails as
-/// `CorruptedPickle`.
+/// `key`, decrypting `pickled` in place. Of more than 40 skipped keys in
+/// all, it keeps the newest. An inactive ratchet whose ratchet key is not
+/// the newest chain's fails as `CorruptedPickle`.
 pub inline fn unpickleJson(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!Session {
     return stack.callThenBurn(.large, unpickleJsonInner, .{ key, pickled });
 }
@@ -1259,11 +1202,9 @@ fn fromJsonPickle(p: *const JsonPickle) (json.Error || error{IndexOutOfRange})!S
         },
     }
 
-    // vodozemac holds the chains the oldest first, but for a session from
-    // libolm's pickle, whose chains it holds in libolm's order, the newest
-    // first, until the next chain begins. Those show by a ratchet that
-    // stands on the first of several chains, or by an active one with no
-    // parent beside chains, which only libolm's pickle gives.
+    // vodozemac holds the chains the oldest first, but those from libolm's
+    // pickle the newest first. Those show by a ratchet on the first of
+    // several chains, or by an active one with no parent beside chains.
     const chains = p.receiving_chains.inner.list.items;
     const n = chains.len;
     const is_libolm_order = if (parent) |key| n > 1 and std.mem.eql(u8, &chains[0].ratchet_key.bytes, &key) else n > 0;
@@ -1433,14 +1374,12 @@ test "each call that handles the session's secrets stays within the stack it ove
     try testing.expect(bob_json.isMissingRatchetPublicKey());
 }
 
-/// Encrypts through `encryptDeterministic`, in a frame of its own, as a
-/// caller of olm's does.
+/// Calls `encryptDeterministic` from a frame of its own, as olm's callers do.
 fn encryptFromCaller(session: *Session, plaintext: []const u8, seed: [ratchet_seed_length]u8, out: []u8) EncryptError!Encrypted {
     return session.encryptDeterministic(plaintext, seed, out);
 }
 
-/// Decrypts through `decrypt`, in a frame of its own, as a caller of
-/// olm's does.
+/// Calls `decrypt` from a frame of its own, as olm's callers do.
 fn decryptFromCaller(session: *Session, message_type: MessageType, bytes: []const u8, out: []u8) DecryptError![]u8 {
     return session.decrypt(message_type, bytes, out);
 }
@@ -1464,12 +1403,9 @@ test "a reply and its decryption leave no copy of the keys they derive below the
     defer bob.deinit();
     try expectReceived(&bob, &first, "the first message");
 
-    // What Bob's first reply derives and Alice's decryption derives again:
-    // the exchange of his new ratchet key with hers, the root key after
-    // the old one, the first chain key and the one after it, the message
-    // key, and the keys of AES and the MAC. His new ratchet key's secret
-    // is `bob_seed`, which his caller holds, so only her decryption is
-    // searched for hers.
+    // What Bob's first reply derives and Alice's decryption derives again.
+    // His caller holds his new ratchet secret, so only her decryption is
+    // searched for her ratchet secret.
     const alice_ratchet_secret = alice.sender_chain.ratchet_secret_key;
     const alice_ratchet_key = alice.sender_chain.ratchet_public_key.?;
     const old_root_key = bob.root_key;
@@ -1485,7 +1421,6 @@ test "a reply and its decryption leave no copy of the keys they derive below the
 
     var reply: [512]u8 = undefined;
     try stack.expectNoCopyLeft(secrets[0 .. secrets.len - 1], encryptFromCaller, .{ &bob, plaintext, bob_seed, &reply });
-    // The call did its work: Bob holds the keys searched for.
     try testing.expectEqualSlices(u8, &root_key, &bob.root_key);
     try testing.expectEqualSlices(u8, &chain_key.key, &bob.sender_chain.chain_key.key);
 
@@ -1496,8 +1431,7 @@ test "a reply and its decryption leave no copy of the keys they derive below the
     try testing.expectEqualSlices(u8, &root_key, &alice.root_key);
 }
 
-/// Pickles through `pickle`, in a frame of its own, as a caller of olm's
-/// does.
+/// Calls `pickle` from a frame of its own, as olm's callers do.
 fn pickleFromCaller(session: *const Session, key: []const u8, out: []u8) PickleError![]u8 {
     return session.pickle(key, out);
 }
@@ -1552,7 +1486,6 @@ test "a session carries messages both ways, pre-key messages until the first rep
     try expectReceived(&bob, &first, "Hello, Bob");
     try testing.expect(pair.bob.removeOneTimeKey(one_time_key) != null);
 
-    // Alice keeps sending pre-key messages until Bob answers.
     const second = try send(alice, "Are you there?", 0);
     try testing.expectEqual(.pre_key, second.message_type);
     try expectReceived(&bob, &second, "Are you there?");
@@ -1819,14 +1752,12 @@ test "a pre-key message of version 1 makes no session of version 2 when it is sh
     try testing.expectError(error.BadMessageVersion, bob_session.decrypt(long.message_type, long.bytes(), &out));
 }
 
-/// The exchange that the pickler of vodozemac's vectors also runs
-/// (`.audit/probes/olm-vodozemac/pickler`): Alice sends a0 to a2, and Bob's
-/// session starts from a2; Bob sends b0 to b2, and Alice reads b2 and b0;
-/// Alice sends c0 to c4, and Bob reads c4 and c1; Bob sends d0 to d2, and
-/// Alice reads d2. Each side is left with two receiver chains, each with
-/// keys skipped, Alice with no sender chain and Bob with one. The three
-/// new chains take their ratchet keys from `seeds`, Bob's, Alice's and
-/// Bob's again.
+/// The exchange that made vodozemac's vectors: Alice sends a0 to a2, and
+/// Bob's session starts from a2; Bob sends b0 to b2, and Alice reads b2 and
+/// b0; Alice sends c0 to c4, and Bob reads c4 and c1; Bob sends d0 to d2, and
+/// Alice reads d2. Each side is left with two receiver chains with keys
+/// skipped, Alice with no sender chain and Bob with one. The three new chains
+/// take their ratchet keys from `seeds`, Bob's, Alice's and Bob's again.
 const Exchange = struct {
     alice_account: Account,
     bob_account: Account,
@@ -1954,8 +1885,6 @@ test "sessions pickle in vodozemac's format as vodozemac does, byte for byte, af
         defer bob.deinit();
         try testing.expectEqual(version, alice.version);
 
-        // The sessions read back decrypt what was not read, and go on as
-        // the originals do.
         try exchange.expectWithheldReceived(&alice, &bob);
         const ours = try send(&exchange.bob, "e0", 0);
         const theirs = try send(&bob, "e0", 0);
@@ -1987,9 +1916,8 @@ test "a session from libolm's pickle pickles in vodozemac's format as vodozemac'
     var bob = try expectPickleJson(&bob_from_libolm, vodozemac.exchange_v1_bob_from_libolm);
     defer bob.deinit();
 
-    // Read back, Alice's ratchet stands on the first of the chains, the
-    // newest: she reads what was not read and starts her next chain from
-    // the right one.
+    // Read back, Alice's ratchet stands on the first chain, the newest, and
+    // her next chain grows from it.
     try testing.expectEqual(2, alice.libolm_chain_count);
     try testing.expectEqualSlices(u8, &alice_from_libolm.receiver_chains[0].ratchet_key, &alice.receiver_chains[0].ratchet_key);
     try exchange.expectWithheldReceived(&alice, &bob);
@@ -2011,7 +1939,6 @@ test "vodozemac's pickle keeps libolm's chains first as new chains come, and thi
     const a1 = bob.receiver_chains[0].ratchet_key;
     const a0 = bob.receiver_chains[1].ratchet_key;
 
-    // Three new chains of Alice's, each after a reply of Bob's.
     var new_chains: [4][32]u8 = undefined;
     for (&new_chains, 0..) |*key, round| {
         const reply = try send(&bob, "reply", @intCast(20 + round));
@@ -2181,8 +2108,8 @@ test "a pickle in vodozemac's format reads serde's defaults, and refuses what se
     try testing.expectError(error.CorruptedPickle, parseJson(doubleList(full, "\"receiving_chains\":{\"inner\":[", "]},\"config\"", &doubled)));
     try testing.expectError(error.CorruptedPickle, parseJson(doubleList(full, "\"skipped_message_keys\":{\"inner\":[", "]},\"ratchet_count\"", &doubled)));
 
-    // Indexes past 32 bits. A change to an item of a list changes every
-    // copy of the mirror, so each starts from a mirror of its own.
+    // Indexes past 32 bits. Copies of a mirror share their lists' items, so
+    // each case starts from a mirror of its own.
     p = try roomyJsonPickle(&exchange.bob, &scratch);
     p.receiving_chains.inner.list.items[1].hkdf_ratchet.index = .{ .value = 1 << 32 };
     try testing.expectError(error.IndexOutOfRange, fromJsonPickle(&p));
@@ -2204,7 +2131,6 @@ test "a pickle in vodozemac's format reads serde's defaults, and refuses what se
     p.receiving_chains.inner.list.items[2].ratchet_key = .{ .bytes = @splat(8) };
     try testing.expectError(error.CorruptedPickle, fromJsonPickle(&p));
 
-    // A session with no chain at all has no form in vodozemac's pickle.
     var buffer: [8192]u8 = undefined;
     try testing.expectError(error.NoChain, empty.pickleJson(&vodozemac.key, &buffer));
     try testing.expectError(error.NoSpaceLeft, exchange.bob.pickleJson(&vodozemac.key, buffer[0 .. exchange.bob.pickledJsonLength() - 1]));

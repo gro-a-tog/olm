@@ -1,18 +1,8 @@
-//! The field of Curve25519, the integers modulo p = 2^255 − 19, in four
-//! limbs of 64 bits.
-//!
-//! The API is std's `Fe` (std/crypto/25519/field.zig): the same names, the
-//! same constants and the same results. The representation is not. std
-//! keeps five limbs of 51 bits and multiplies them as 128-bit values, which
-//! compiles to 230 instructions a product on x86-64; four saturated limbs,
-//! each product a 64 × 64 → 128-bit multiplication and each carry an
-//! addition with carry, compile to 102 with BMI2's `mulx` and 150 without.
-//! A value is any 256-bit integer, congruent modulo p to the element it
-//! stands for; `toBytes` reduces it fully.
-//!
-//! Nothing here branches on a value or indexes a table with one. Carries
-//! and selections are arithmetic on masks, so the instructions and the
-//! addresses are the same for every value.
+//! The field of Curve25519, the integers modulo 2^255 − 19, with std's `Fe` API
+//! in four saturated 64-bit limbs. A product takes 102 instructions on x86-64
+//! with BMI2 and 150 without, where std's five 51-bit limbs take 230. A value
+//! is any 256-bit integer congruent to its element; `toBytes` reduces it fully.
+//! Only `invertPublic` branches on a value or indexes a table with one.
 
 const std = @import("std");
 const StdFe = std.crypto.ecc.Edwards25519.Fe;
@@ -69,11 +59,8 @@ pub const Fe = extern struct {
     }
 
     /// Return true if the field element is zero. The limbs meet behind
-    /// `std.crypto.timing_safe.isZero`'s barrier, so that a caller that
-    /// branches on the answer, as X25519 does once it has declassified
-    /// it, branches once on the whole value. Compared plainly, the limbs
-    /// are compared one at a time in a release-fast build, a branch for
-    /// each, so that the time told which limbs of a secret were zero.
+    /// `std.crypto.timing_safe.isZero`'s barrier, since a plain comparison
+    /// compiles to a branch on each limb in release-fast builds.
     pub fn isZero(fe: Fe) bool {
         return std.crypto.timing_safe.isZero([4]u64, fe.reduce().limbs);
     }
@@ -226,12 +213,9 @@ pub const Fe = extern struct {
         return fe;
     }
 
-    /// Return the inverse of a field element, or 0 if a=0, in constant
-    /// time: an exponentiation by p − 2, whose steps are the same for every
-    /// value. Use it wherever the value, or the point it belongs to, is
-    /// secret or comes from a secret's computation: a public key's
-    /// projective coordinates depend on the secret scalar that made them,
-    /// though the key they encode is public.
+    /// Return the inverse of a field element, or 0 if a=0, in constant time.
+    /// Use it wherever the value derives from a secret, including a public
+    /// key's projective coordinates, which depend on the secret scalar.
     pub fn invert(a: Fe) Fe {
         // Each inlined product unrolls its loops while this is analysed.
         @setEvalBranchQuota(10_000);
@@ -248,10 +232,8 @@ pub const Fe = extern struct {
     }
 
     /// Return the inverse of a field element, or 0 if a=0, *IN VARIABLE
-    /// TIME*: its branches and its count of steps follow the value. Use it
-    /// only where every input is public, as the coordinates of a point
-    /// that a signature's verification computed from the signature, the
-    /// message and the public key. Elsewhere use `invert`.
+    /// TIME*. Use it only where every input is public, as in a signature's
+    /// verification. Elsewhere use `invert`.
     pub fn invertPublic(a: Fe) Fe {
         return safegcd.invert(a);
     }
@@ -341,20 +323,14 @@ inline fn mulAdd(a: u64, b: u64, c: u64, d: u64) struct { u64, u64 } {
 }
 
 /// Inversion modulo p *IN VARIABLE TIME*, by the "safegcd" divsteps of
-/// Bernstein and Yang (2019), in the variable-time form that Pieter
-/// Wuille wrote for libsecp256k1 (`src/modinv64_impl.h`,
-/// `secp256k1_modinv64_var`), whose steps and comments this follows. std
-/// inverts only by exponentiation, in constant time, so this is our own.
+/// Bernstein and Yang (2019), following libsecp256k1's
+/// `secp256k1_modinv64_var` (`src/modinv64_impl.h`).
 ///
-/// f starts as p and g as x, and the coefficients d and e as 0 and 1,
-/// which follow them so that f ≡ d·x and g ≡ e·x modulo p, up to a power
-/// of 2^62 that the updates remove. Values are in five signed limbs of 62
-/// bits. Each round runs 62 divsteps on the bottom 64 bits of f and g
-/// alone, which yields a 2×2 matrix scaled by 2^62, then applies the
-/// matrix to the whole of f and g and, modulo p, to d and e. When g
-/// reaches 0, f is ±1 and d is ±x⁻¹. About ten rounds suffice; each takes
-/// a run of zeros at the bottom of g at once, which is where the time
-/// depends on the value.
+/// f starts as p and g as x, d as 0 and e as 1, so that f ≡ d·x and g ≡ e·x
+/// modulo p, up to a power of 2^62. Values are five signed 62-bit limbs. Each
+/// round runs 62 divsteps on the bottom 64 bits of f and g, then applies the
+/// resulting matrix to f and g and, modulo p, to d and e. When g reaches 0,
+/// f is ±1 and d is ±x⁻¹.
 const safegcd = struct {
     const Signed62 = [5]i64;
     const m62: u64 = std.math.maxInt(u64) >> 2;
@@ -362,8 +338,7 @@ const safegcd = struct {
     /// p = 2^255 − 19 in five limbs of 62 bits.
     const modulus: Signed62 = .{ @as(i64, 1 << 62) - 19, (1 << 62) - 1, (1 << 62) - 1, (1 << 62) - 1, 127 };
 
-    /// p⁻¹ modulo 2^62, by Newton's iteration, each step doubling the
-    /// bits that are right.
+    /// p⁻¹ modulo 2^62, by Newton's iteration.
     const modulus_inv62: u64 = compute: {
         const m: u64 = @bitCast(modulus[0]);
         var inv: u64 = m; // right to 3 bits, as for every odd m
@@ -393,7 +368,6 @@ const safegcd = struct {
             const t, eta = divsteps62(eta, @bitCast(f[0]), @bitCast(g[0]));
             updateDe(&d, &e, t);
             updateFg(len, &f, &g, t);
-            // When the bottom limb of g is zero, g may be.
             if (g[0] == 0) {
                 var any: i64 = 0;
                 for (g[1..len]) |limb| any |= limb;
@@ -412,8 +386,7 @@ const safegcd = struct {
                 len -= 1;
             }
         }
-        // g is 0, so f is ±1, the greatest common divisor of p and a when
-        // a is not 0. d takes f's sign, then lies in [0, p).
+        // f is ±1, the greatest common divisor of p and a nonzero a.
         normalize(&d, f[len - 1]);
         const v: [5]u64 = .{ @bitCast(d[0]), @bitCast(d[1]), @bitCast(d[2]), @bitCast(d[3]), @bitCast(d[4]) };
         return .{ .limbs = .{
@@ -425,8 +398,7 @@ const safegcd = struct {
     }
 
     /// 62 divsteps on the bottom 64 bits of f and g, from `eta`; returns
-    /// their matrix and the new eta. Runs of zeros at the bottom of g are
-    /// taken at once, and each other step cancels up to six bits of g.
+    /// their matrix and the new eta.
     fn divsteps62(eta_in: i64, f0: u64, g0: u64) struct { Transition, i64 } {
         var eta = eta_in;
         var u: u64 = 1;
@@ -630,7 +602,7 @@ test "invertPublic gives invert's inverse, at the edges and at random" {
     for (values[edges.len..], 0..) |*v, i| {
         v.* = random.int(u256);
         // Short values and values just under p, where rounds end early or
-        // limbs drop, now and then.
+        // limbs drop.
         if (i % 7 == 0) v.* >>= random.uintLessThan(u9, 256);
         if (i % 11 == 0) v.* = p - (v.* >> 200);
     }
@@ -638,7 +610,6 @@ test "invertPublic gives invert's inverse, at the edges and at random" {
         const a = fromInt(x);
         const inverse = a.invertPublic();
         try testing.expectEqualSlices(u8, &a.invert().toBytes(), &inverse.toBytes());
-        // Fully reduced, as `invert`'s need not be.
         try testing.expect(toInt(inverse) < p);
     }
 }

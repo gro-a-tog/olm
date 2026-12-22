@@ -1,31 +1,8 @@
-//! The short authentication string of Matrix's device verification,
-//! `m.sas.v1`, as libolm's `olm_sas_*` and vodozemac's `sas` module compute
-//! it.
-//!
-//! Each side makes a `KeyPair` and sends its public key. With the other's
-//! key it `establish`es a shared secret by X25519, from which HKDF-SHA-256
-//! with an empty salt derives the bytes that both show as emoji or numbers
-//! (`generateBytes`) and the keys of the MACs that each sends over its own
-//! keys (`calculateMac`). Matrix names the MAC methods by how the MAC is put
-//! in base64 (`MacMethod`): `hkdf-hmac-sha256.v2` in standard base64, and
-//! `hkdf-hmac-sha256` in libolm's, which encodes the MAC in the buffer that
-//! holds it, from the start, and so reads back characters it has written.
-//!
-//! An `Established` keeps HMAC-SHA-256 keyed with HKDF's pseudorandom key,
-//! where libolm keeps the shared secret and vodozemac extracts again at
-//! each call: every derivation then starts at the expansion. The shapes are
-//! std's: `KeyPair` as `std.crypto.dh.X25519.KeyPair`
-//! (std/crypto/25519/x25519.zig), and the expansion as `Hkdf.expand`
-//! (std/crypto/hkdf.zig).
-//!
-//! It refuses a public key of small order, which would make the shared
-//! secret known to anyone, as vodozemac does; libolm accepts one.
-//!
-//! Each call that handles a secret overwrites the stack after it
-//! (`crypto/stack.zig`): it is inline, and does its work in a function of
-//! the same name ending in `Inner`, which the other calls here call. The C
-//! functions call the forms in `KeyPair.With(.caller)`, which leave that to
-//! them.
+//! The short authentication string of device verification, `m.sas.v1`, as
+//! libolm and vodozemac compute it: X25519 between the two sides' key pairs,
+//! then HKDF-SHA-256 with an empty salt for the emoji or number bytes and the
+//! MAC keys. Unlike libolm, it refuses a public key of small order.
+//! `KeyPair.With(.caller)` leaves clearing the stack to its caller.
 
 const std = @import("std");
 const stack = @import("crypto/stack.zig");
@@ -52,7 +29,7 @@ pub const KeyPair = struct {
     secret_key: [x25519.secret_length]u8,
 
     /// The key pair whose secret key is `seed`, as libolm's
-    /// `olm_create_sas` makes it from its random bytes.
+    /// `olm_create_sas` makes it.
     pub inline fn generateDeterministic(seed: [seed_length]u8) KeyPair {
         return With(.callee).generateDeterministic(seed);
     }
@@ -92,12 +69,8 @@ pub const KeyPair = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(pair));
     }
 
-    /// The calls of a key pair that libolm's C functions make, with
-    /// `clearing` (`stack.Clearing`). `With(.callee)`'s are the calls here
-    /// of the same names. A C function that holds random bytes or a secret
-    /// in its own frame (`c.zig`) calls `With(.caller)`'s, which leave the
-    /// stack to it, and overwrites the stack once, below its own frame and
-    /// theirs.
+    /// The calls that libolm's C functions make, with `clearing`.
+    /// `With(.caller)` leaves overwriting the stack to the C function.
     pub fn With(comptime clearing: stack.Clearing) type {
         return struct {
             pub inline fn generateDeterministic(seed: [seed_length]u8) KeyPair {
@@ -115,28 +88,23 @@ pub const KeyPair = struct {
 pub const MacMethod = enum {
     /// `hkdf-hmac-sha256.v2`: standard unpadded base64.
     hkdf_hmac_sha256_v2,
-    /// `hkdf-hmac-sha256`: libolm's `olm_sas_calculate_mac`, which writes
-    /// the MAC into the caller's buffer and then encodes that buffer into
-    /// itself from its start, so that each group of three bytes after the
-    /// first reads characters that earlier groups wrote. Six of the MAC's
-    /// 32 bytes survive, and the rest of the string follows from them.
+    /// `hkdf-hmac-sha256`: libolm's `olm_sas_calculate_mac`, which encodes
+    /// the MAC in place, so later groups read characters that earlier ones
+    /// wrote. Six of the MAC's 32 bytes survive.
     hkdf_hmac_sha256,
-    /// libolm's `olm_sas_calculate_mac_long_kdf`, kept for an old version of
-    /// Riot: HKDF expands 256 bytes, all of which key the MAC, and the MAC
-    /// goes into base64 as `hkdf_hmac_sha256` puts it.
+    /// libolm's `olm_sas_calculate_mac_long_kdf`, for an old version of Riot:
+    /// a 256-byte key, and base64 as `hkdf_hmac_sha256` writes it.
     long_kdf,
 };
 
 /// The secret both sides agreed.
 pub const Established = struct {
-    /// HMAC-SHA-256 keyed with HKDF's pseudorandom key of the shared
-    /// secret, from which each expansion starts.
+    /// HMAC-SHA-256 keyed with HKDF's pseudorandom key of the shared secret.
     prk: HmacSha256,
 
-    /// Fills `out` with HKDF's expansion of the secret under `info`: the
-    /// bytes of the short authentication string, six for emoji and five
-    /// for numbers. Past 255 blocks the counter wraps, as libolm's does,
-    /// where std's `Hkdf.expand` asserts that it stops.
+    /// Fills `out` with HKDF's expansion of the secret under `info`. Past 255
+    /// blocks the counter wraps, as libolm's does, where std's `Hkdf.expand`
+    /// asserts.
     pub inline fn generateBytes(established: *const Established, info: []const u8, out: []u8) void {
         return stack.callThenBurn(.hash, generateBytesInner, .{ established, info, out });
     }
@@ -193,8 +161,7 @@ pub const Established = struct {
         };
     }
 
-    /// Checks the other side's MAC of `input` under `info`, in constant
-    /// time.
+    /// Checks the other side's MAC of `input` under `info` in constant time.
     pub inline fn verifyMac(established: *const Established, input: []const u8, info: []const u8, mac: [mac_length]u8) AuthenticationError!void {
         return stack.callThenBurn(.hash, verifyMacInner, .{ established, input, info, mac });
     }
@@ -207,8 +174,7 @@ pub const Established = struct {
     }
 
     /// Checks the other side's MAC in base64 as `method` writes it, in
-    /// constant time. libolm's form cannot be decoded back to the MAC, so
-    /// the strings are compared.
+    /// constant time. libolm's form cannot be decoded, so strings are compared.
     pub inline fn verifyMacBase64(established: *const Established, input: []const u8, info: []const u8, method: MacMethod, mac: []const u8) AuthenticationError!void {
         return stack.callThenBurn(.hash, verifyMacBase64Inner, .{ established, input, info, method, mac });
     }
@@ -234,11 +200,8 @@ pub fn encodeMac(mac: [mac_length]u8) [mac_base64_length]u8 {
     return out;
 }
 
-/// A MAC in libolm's base64, as `hkdf-hmac-sha256` sends it: the MAC sits
-/// at the start of the buffer, and each group of three bytes is read before
-/// its four characters are written over it and what follows, as libolm's
-/// `encode_base64` reads and writes when its input and output are one
-/// buffer.
+/// A MAC in libolm's base64, as `hkdf-hmac-sha256` sends it: libolm's
+/// `encode_base64` run with the MAC at the start of its own output.
 pub fn encodeMacInPlace(mac: [mac_length]u8) [mac_base64_length]u8 {
     var buffer: [mac_base64_length]u8 = undefined;
     buffer[0..mac_length].* = mac;
@@ -278,7 +241,7 @@ fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
     return bytes;
 }
 
-/// The private keys of libolm's own SAS tests, and their public keys.
+/// The private keys of libolm's own SAS tests.
 const alice_seed = hexToBytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
 const bob_seed = hexToBytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
 
@@ -291,7 +254,7 @@ test "each call that handles a secret stays within the stack it overwrites" {
     var established = try alice.establish(bob.public_key);
     defer established.deinit();
 
-    // Past one block, so that each block feeds the next.
+    // More than one block, so that each block feeds the next.
     var bytes: [100]u8 = undefined;
     try stack.expectWithin(.hash, Established.generateBytesInner, .{ &established, "info", &bytes });
     try stack.expectWithin(.hash, Established.macUnder, .{ &established, 256, "input", "info" });
@@ -353,8 +316,7 @@ test "the bytes are HKDF-SHA-256 of the shared secret with an empty salt, as std
     try testing.expectEqualSlices(u8, &mac, &established.calculateMacLongKdf("input", "MAC"));
 }
 
-/// libolm's `encode_base64` as it runs when its input is the start of its
-/// output: a byte at a time, with its table, for the test to compare with.
+/// libolm's `encode_base64`, run with its input at the start of its output.
 fn encodeLikeLibolm(buffer: *[mac_base64_length]u8) void {
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     var pos: usize = 0;
@@ -398,17 +360,12 @@ test "libolm's base64 of a MAC is what its encoder writes over its own input, an
         try testing.expectEqualStrings(&legacy, &encodeMacInPlace(changed));
         changed[8] ^= 1;
         try testing.expect(!std.mem.eql(u8, &legacy, &encodeMacInPlace(changed)));
-        // Its first four characters are the standard encoding's.
         try testing.expectEqualStrings(encodeMac(mac)[0..4], legacy[0..4]);
     }
 }
 
 test "the bytes and MACs are libolm 3.2.16's for the keys of its own tests" {
-    // Alice's side, with Bob's key: six bytes under the info "SAS", and the
-    // MAC of "Hello world!" under the info "MAC" in each form. The test
-    // "sas: libolm's bytes and MACs for the keys of its own tests are those
-    // src/sas.zig pins" in `tests/interop/libolm.zig` gets the same from
-    // libolm itself.
+    // `tests/interop/libolm.zig` gets the same values from libolm itself.
     const alice: KeyPair = .generateDeterministic(alice_seed);
     const established = try alice.establish(KeyPair.generateDeterministic(bob_seed).public_key);
     var bytes: [6]u8 = undefined;

@@ -1,15 +1,8 @@
-//! SHA-256 for this build of the kernel: std's code (std/crypto/sha2.zig)
-//! with the SHA extensions when this build's processor has them and AVX2,
-//! and std's `Sha256` otherwise.
-//!
-//! std chooses how to compress once for the whole program, by the target of
-//! the program's root module, so a library built for the baseline processor
-//! compresses in software in every module, this kernel's build for the SHA
-//! extensions included. That build needs the code in its own module, where
-//! `builtin` is its own processor. The names, the fields and the shape of
-//! the API are std's `Sha2x32` cut to SHA-256, and so is the compression
-//! with the extensions; the one in plain arithmetic runs only while
-//! compiling, as when HKDF hashes its empty salt.
+//! SHA-256 for this build of the kernel: std's `Sha2x32` (std/crypto/sha2.zig)
+//! cut to SHA-256, with the SHA extensions when the processor has them and
+//! AVX2, and std's `Sha256` otherwise. std picks its compression by the root
+//! module's target, so the kernel's build for the SHA extensions carries its
+//! own. The compression in plain arithmetic runs only at compile time.
 
 const std = @import("std");
 const builtin = @import("builtin");
