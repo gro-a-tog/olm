@@ -38,6 +38,10 @@ Namespaces group (`olm.megolm.InboundSession`), and a prefix on a name is a defe
 - Use std's interfaces where they fit: `std.Io` for randomness and time, a `format` method that takes `*std.Io.Writer`, `std.json` for JSON.
 - Pass context. olm has no global `io` and no mutable default.
 
+## Comments
+
+Comments follow std's. A doc comment states the contract in one to three lines: what the declaration does or returns, who owns memory, what its errors mean. An inline comment says why when the code cannot: a specification section, a constraint of a platform or library, an invariant. History, dates, incidents and the paths of notes outside the code belong in commit messages, since a reader of the code cannot use them.
+
 ## Shaped as Zig, not as vodozemac
 
 The owner said on 2026-12-15 that olm is an idiomatic Zig library and need not take the shape of vodozemac's API. It does what vodozemac does, and its formats match vodozemac's byte for byte, but its types, names and calls follow std: fixed-size values the caller owns, results in the caller's buffers, an error set for each call, and a `Deterministic` form that takes its random bytes beside each call that draws them from `io`. A name of vodozemac's stays only where it is also the Zig name.
