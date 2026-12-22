@@ -1,55 +1,34 @@
-//! Unpadded standard base64, the encoding of every key, message and pickle
-//! that Olm hands to a caller.
-//!
-//! Some of what passes through it is secret, such as a Megolm session key,
-//! so every function here runs without a branch or a table index on the
-//! bytes. One codec serves every caller, the kernel's
-//! (`crypto/kernel/base64.zig`, by way of `crypto/dispatch.zig`), which
-//! maps a vector of characters at a time with comparisons and masks: about
-//! a fortieth of the instructions of std's constant-time codec
-//! (std/crypto/codecs/base64_hex_ct.zig), whose interface it keeps.
-//! Strict decoding rejects a character outside the alphabet and stray low
-//! bits, as std's and vodozemac's decoders do.
-//!
-//! `decodeLax` decodes as libolm does, for the C API: libolm never rejects a
-//! character, it ORs the 0xff its table holds for one into the bits it
-//! assembles, and a program built on libolm may depend on the error that
-//! garbage then produces further on, as libolm's own tests do.
-//!
-//! The calls are generic over who overwrites the stack after them
-//! (`crypto/stack.zig`'s `Clearing`): olm exports `With(.callee)`, whose
-//! calls each overwrite it, and its own code calls `With(.caller)`, whose
-//! calls leave that to the public call that makes them.
+//! Unpadded standard base64, the encoding of every key, message and pickle Olm
+//! hands a caller. Some of it is secret, so no branch or table index depends on
+//! a byte. Strict decoding rejects characters outside the alphabet and stray
+//! low bits, as std and vodozemac do; `decodeLax` decodes as libolm does, for
+//! the C API. `With(.caller)` leaves clearing the stack to its caller.
 
 const std = @import("std");
 const dispatch = @import("crypto/dispatch.zig");
 const stack = @import("crypto/stack.zig");
 
-/// The codec with `clearing`. Its calls are inline, so that with `.callee`
-/// no frame of theirs lies above the stack they clear.
+/// The codec with `clearing`. The calls are inline so that with `.callee` no
+/// frame of theirs lies above the stack they clear.
 pub fn With(comptime clearing: stack.Clearing) type {
     return struct {
-        /// The length of the encoding of `raw_length` bytes.
         pub fn encodedLength(raw_length: usize) usize {
             return std.crypto.codecs.base64.encodedLen(raw_length, .standard_nopad);
         }
 
         pub const LengthError = error{
-            /// No unpadded encoding has this length: it leaves one character
-            /// over.
+            /// The length leaves one character over.
             InvalidLength,
         };
 
-        /// The length of the bytes that `encoded_length` characters encode.
         pub fn decodedLength(encoded_length: usize) LengthError!usize {
             if (encoded_length % 4 == 1) return error.InvalidLength;
             return encoded_length / 4 * 3 + (encoded_length % 4) * 3 / 4;
         }
 
         /// Encodes `src` at the start of `dst`, which holds
-        /// `encodedLength(src.len)` bytes, and returns the encoding. `src`
-        /// may lie at the end of `dst`, as libolm's API places a raw message
-        /// before encoding it in place.
+        /// `encodedLength(src.len)` bytes, and returns the encoding. `src` may
+        /// lie at the end of `dst`, as libolm's API places it.
         pub inline fn encode(dst: []u8, src: []const u8) []u8 {
             const len = encodedLength(src.len);
             std.lang.assert(dst.len >= len);
@@ -63,8 +42,7 @@ pub fn With(comptime clearing: stack.Clearing) type {
             InvalidCharacter,
         };
 
-        /// Decodes `src` into the start of `dst`, which may be `src`, and
-        /// returns the bytes.
+        /// Decodes `src` into the start of `dst`, which may be `src`.
         pub inline fn decode(dst: []u8, src: []const u8) DecodeError![]u8 {
             const len = try decodedLength(src.len);
             std.lang.assert(dst.len >= len);
@@ -78,26 +56,21 @@ pub fn With(comptime clearing: stack.Clearing) type {
             InvalidPadding,
         };
 
-        /// `src` without the '=' that pad its last group to four characters,
-        /// for the decoders that take an encoding padded or not, as
-        /// vodozemac's do (the base64 crate's `DecodePaddingMode::Indifferent`):
-        /// it accepts the padding std's padded decoder writes, or less of it,
-        /// or none. `decode` then reads what is left.
+        /// `src` without the '=' that pad its last group, for input padded or
+        /// not, as the base64 crate's `DecodePaddingMode::Indifferent` that
+        /// vodozemac uses accepts it.
         pub fn trimPadding(src: []const u8) PaddingError![]const u8 {
             const unpadded = std.mem.trimEnd(u8, src, "=");
             const padding = src.len - unpadded.len;
             if (padding == 0) return src;
-            // The last group holds two or three characters, and the padding
-            // fills at most the rest of its four.
             const rest = unpadded.len % 4;
             if (rest < 2 or rest + padding > 4) return error.InvalidPadding;
             return unpadded;
         }
 
-        /// Decodes `src` into the start of `dst`, which may be `src`, exactly
-        /// as libolm's `decode_base64` does: a character outside the alphabet
-        /// counts as 0xff, ORed into the bits around it, and only a length
-        /// that leaves one character over is an error.
+        /// Decodes `src` into the start of `dst`, which may be `src`, as
+        /// libolm's `decode_base64` does: a character outside the alphabet
+        /// ORs 0xff into the bits around it, and only the length is checked.
         pub inline fn decodeLax(dst: []u8, src: []const u8) LengthError![]u8 {
             const len = try decodedLength(src.len);
             std.lang.assert(dst.len >= len);
@@ -107,7 +80,7 @@ pub fn With(comptime clearing: stack.Clearing) type {
     };
 }
 
-/// The codec as olm exports it, which the tests check.
+/// The codec as olm exports it.
 const exported = With(.callee);
 
 const testing = std.testing;
@@ -136,7 +109,6 @@ test "encode and decode round trip, in place both ways" {
         var expected: [exported.encodedLength(raw.len)]u8 = undefined;
         try testing.expectEqualStrings(std.base64.standard_no_pad.Encoder.encode(&expected, raw[0..n]), encoded);
         try testing.expectEqualSlices(u8, raw[0..n], try exported.decode(buffer[0..len], encoded));
-        // Lax decoding agrees on every valid encoding.
         _ = exported.encode(buffer[0..len], raw[0..n]);
         try testing.expectEqualSlices(u8, raw[0..n], try exported.decodeLax(buffer[0..len], buffer[0..len]));
     }
@@ -188,15 +160,14 @@ test "strict decoding refuses what lax decoding lets through" {
     try testing.expectError(error.InvalidCharacter, exported.decode(&out, "AB"));
     try testing.expectError(error.InvalidLength, exported.decode(&out, "ABCDE"));
     try testing.expectError(error.InvalidLength, exported.decodeLax(&out, "ABCDE"));
-    // libolm reads the 0xff of a bad character into the neighbouring bits:
     // "A*" gives (0 << 6 | 0xff) >> 4 = 0x0f.
     try testing.expectEqualSlices(u8, &.{0x0f}, try exported.decodeLax(&out, "A*"));
-    // A set top bit is masked off: 0xc1 reads as 'A'.
+    // A set top bit is masked off: 0xd1 reads as 'Q'.
     try testing.expectEqualSlices(u8, try exported.decodeLax(out[4..], "QUFB"), try exported.decodeLax(&out, "\xd1UFB"));
 }
 
 test "each call stays within the stack it overwrites" {
-    // Long enough for the widest vectors of every build of the kernel.
+    // Long enough for the widest vectors of every kernel build.
     const raw: [300]u8 = @splat(0xa5);
     var encoded: [exported.encodedLength(raw.len)]u8 = undefined;
     var decoded: [raw.len]u8 = undefined;

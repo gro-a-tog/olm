@@ -1,16 +1,8 @@
-//! The receiving side of a Megolm session: the ratchet at the earliest
-//! index it can decrypt, the ratchet at the latest it has reached, and the
-//! sender's public key, which checks each message's signature.
-//!
-//! It starts from a session key, which the sender signed, or from an
-//! exported key, which carries no signature. It decrypts a message at any
-//! index from the earliest on, and exports its key at any such index. The
-//! pickle is libolm's, version 2.
-//!
-//! Each call that handles the ratchets overwrites the stack after it
-//! (`crypto/stack.zig`): it is inline, and does its work in a function of
-//! the same name ending in `Inner`, which the other calls here call. The C
-//! functions call the forms in `With(.caller)`, which leave that to them.
+//! The receiving side of a Megolm session, from a signed session key or an
+//! unsigned exported key: the ratchets at the earliest index it can decrypt and
+//! at the latest it has reached, and the sender's key, which checks each
+//! message's signature. Each public call that handles a secret overwrites the
+//! stack after it; `With(.caller)` leaves that to the caller.
 
 const std = @import("std");
 const stack = @import("../crypto/stack.zig");
@@ -31,10 +23,10 @@ signing_key: [ed25519.public_length]u8,
 /// Whether the session has shown it is genuine: its key was signed, or a
 /// message it decrypted was.
 is_verified: bool,
-/// `signing_key` decoded, once its first signature is checked, so that
-/// each message's check skips the decoding. A pickle leaves it out.
+/// `signing_key` decoded, once its first signature is checked. A pickle
+/// leaves it out.
 verifying_key: ?ed25519.VerifyingKey,
-/// The version of Megolm the session speaks; libolm's is `v1`.
+/// libolm's version is `v1`.
 version: message.Version,
 
 /// The version byte of an exported key.
@@ -50,11 +42,9 @@ pub fn deinit(session: *InboundSession) void {
     std.crypto.secureZero(u8, std.mem.asBytes(session));
 }
 
-/// The calls of a session that libolm's C functions make, with `clearing`
-/// (`stack.Clearing`). `With(.callee)`'s are the calls here of the same
-/// names. A C function that holds a session or a key in its own frame
-/// (`c.zig`) calls `With(.caller)`'s, which leave the stack to it, and
-/// overwrites the stack once, below its own frame and theirs.
+/// The calls that libolm's C functions make, with `clearing`. A C function
+/// that holds a secret in its own frame calls `With(.caller)` and overwrites
+/// the stack itself.
 pub fn With(comptime clearing: stack.Clearing) type {
     return struct {
         pub inline fn init(session_key: *const [session_key_length]u8) InitError!InboundSession {
@@ -82,9 +72,8 @@ pub const InitError = error{
     SignatureVerificationFailed,
 };
 
-/// Starts a session from a session key that the sender shared, checking its
-/// signature, as libolm's `olm_init_inbound_group_session` does: of version
-/// `v1`.
+/// Starts a `v1` session from a signed session key, as libolm's
+/// `olm_init_inbound_group_session` does.
 pub inline fn init(session_key: *const [session_key_length]u8) InitError!InboundSession {
     return With(.callee).init(session_key);
 }
@@ -104,8 +93,8 @@ fn initWithVersionInner(session_key: *const [session_key_length]u8, version: mes
     return session;
 }
 
-/// Starts a session from a key that `exportAt` gave, which is not signed,
-/// as libolm's `olm_import_inbound_group_session` does: of version `v1`.
+/// Starts a `v1` session from an unsigned key that `exportAt` gave, as
+/// libolm's `olm_import_inbound_group_session` does.
 pub inline fn import(exported: *const [export_length]u8) error{BadSessionKey}!InboundSession {
     return With(.callee).import(exported);
 }
@@ -134,7 +123,6 @@ fn fromParts(parts: []const u8, version: message.Version) InboundSession {
     };
 }
 
-/// `signing_key` decoded, decoding it the first time.
 fn verifyingKey(session: *InboundSession) error{SignatureVerificationFailed}!*const ed25519.VerifyingKey {
     if (session.verifying_key == null) session.verifying_key = try .fromBytes(session.signing_key);
     return &session.verifying_key.?;
@@ -152,7 +140,7 @@ pub fn firstKnownIndex(session: *const InboundSession) u32 {
 
 /// The ratchet at `index`, from the latest one when it is at or past it,
 /// else from the initial one, as libolm's `_get_megolm` chooses. Indexes
-/// compare as libolm compares them, modulo 2^32.
+/// compare modulo 2^32, as in libolm.
 fn ratchetAt(session: *const InboundSession, index: u32) error{UnknownMessageIndex}!Ratchet {
     if (index -% session.latest_ratchet.counter < 1 << 31) {
         var ratchet = session.latest_ratchet;
@@ -175,8 +163,8 @@ pub const DecryptError = error{
     NoSpaceLeft,
 };
 
-/// The most bytes of plaintext `bytes`, a message before base64 of either
-/// version, can hold.
+/// The most bytes of plaintext that `bytes`, a message of either version
+/// before base64, can hold.
 pub fn maxPlaintextLength(bytes: []const u8) DecryptError!usize {
     const version = message.Version.of(bytes) orelse return error.BadMessageVersion;
     const m = message.GroupMessage.decode(bytes, version.macLength() + ed25519.signature_length);
@@ -193,12 +181,12 @@ pub const Decrypted = struct {
 const Parsed = struct {
     index: u32,
     ciphertext: []const u8,
-    /// What the signature covers: the message but its signature.
+    /// The message without its signature.
     signed: []const u8,
     signature: *const [ed25519.signature_length]u8,
 
-    /// Reads a message of `version`. One of the other version fails as a
-    /// bad version, as libolm fails one of a version it does not know.
+    /// Reads a message of `version`. A message of the other version fails as
+    /// a bad version, as in libolm.
     fn read(bytes: []const u8, version: message.Version) DecryptError!Parsed {
         const m = message.GroupMessage.decode(bytes, version.macLength() + ed25519.signature_length);
         if (m.version != version.toByte()) return error.BadMessageVersion;
@@ -210,17 +198,16 @@ const Parsed = struct {
 };
 
 /// Decrypts `bytes`, a message before base64, into `out`, which holds
-/// `maxPlaintextLength` bytes. The signature is checked, then the MAC.
-/// Remembers the furthest index decrypted, so that decrypting in order
-/// costs one step a message.
+/// `maxPlaintextLength` bytes. Checks the signature, then the MAC. Keeps the
+/// furthest index decrypted, so that decrypting in order costs one step a message.
 pub inline fn decrypt(session: *InboundSession, bytes: []const u8, out: []u8) DecryptError!Decrypted {
     return stack.callThenBurn(.curve, decryptInner, .{ session, bytes, out });
 }
 
 fn decryptInner(session: *InboundSession, bytes: []const u8, out: []u8) DecryptError!Decrypted {
     const parsed = try Parsed.read(bytes, session.version);
-    // libolm checks the signature after the version, so that a later
-    // version with another kind of signature reads as a bad version.
+    // The signature after the version, as in libolm, so that a later version
+    // with another kind of signature reads as a bad version.
     try (try session.verifyingKey()).verify(parsed.signed, parsed.signature.*);
     return session.open(parsed, out);
 }
@@ -241,8 +228,7 @@ fn open(session: *InboundSession, parsed: Parsed, out: []u8) DecryptError!Decryp
     if (!is_authentic) return error.AuthenticationFailed;
     const n = keys.decrypt(out, parsed.ciphertext) catch return error.AuthenticationFailed;
 
-    // libolm moves the latest ratchet before the MAC is checked; this moves
-    // it once the message has proved genuine.
+    // libolm moves the latest ratchet before checking the MAC; this waits.
     if (parsed.index -% session.latest_ratchet.counter < 1 << 31) session.latest_ratchet = ratchet;
     session.is_verified = true;
     return .{ .plaintext = out[0..n], .message_index = parsed.index };
@@ -254,18 +240,15 @@ pub const BatchItem = struct {
     message: []const u8,
     /// Where its plaintext goes: `maxPlaintextLength(message)` bytes.
     out: []u8,
-    /// What `decrypt` would have returned for the message; `decryptBatch`
-    /// sets it.
+    /// What `decrypt` would have returned. Set by `decryptBatch`.
     result: DecryptError!Decrypted = undefined,
 };
 
-/// Decrypts every message of `items` and sets each one's `result` to what
-/// `decrypt` would have returned had it been called on each in turn: the
-/// same plaintexts and the same errors, and the session left the same.
-/// The signatures are checked as a batch (`ed25519.BatchVerifier`), at a
-/// little under half the cost of each alone once there are a few of them,
-/// and a bad one fails its own message and no other. It allocates
-/// nothing: the batch's scratch, about 40 KiB, is on the stack.
+/// Decrypts every message of `items`, setting each `result` and leaving the
+/// session as `decrypt` called on each in turn would. The signatures are
+/// checked as a batch, at a little under half the cost of one by one, and a
+/// bad one fails only its own message. The batch's scratch, about 40 KiB, is
+/// on the stack.
 pub inline fn decryptBatch(session: *InboundSession, items: []BatchItem) void {
     const One = struct {
         session: *InboundSession,
@@ -277,20 +260,14 @@ pub inline fn decryptBatch(session: *InboundSession, items: []BatchItem) void {
     decryptItems(BatchItem, items, One{ .session = session });
 }
 
-/// The work of `decryptBatch` and `megolm.decryptBatch`, for items that
-/// have a `message`, an `out` and a `result`, and whose sessions
-/// `context.sessionOf(item)` gives: each message is read, then the
-/// signatures are checked session by session, each session's key
-/// prepared once, then each message is decrypted in the order given, so
-/// that each session's ratchets move as one call after another would move
-/// them.
+/// The work of `decryptBatch` and `megolm.decryptBatch`, for items with a
+/// `message`, an `out` and a `result`, whose session is
+/// `context.sessionOf(item)`.
 pub inline fn decryptItems(comptime Item: type, items: []Item, context: anytype) void {
     stack.callThenBurn(.deep, decryptItemsInner, .{ Item, items, context });
 }
 
 fn decryptItemsInner(comptime Item: type, items: []Item, context: anytype) void {
-    // A message that reads keeps an empty plaintext until it is decrypted,
-    // and one whose signature fails becomes that error.
     for (items) |*item| {
         const parsed = Parsed.read(item.message, context.sessionOf(item).version) catch |err| {
             item.result = err;
@@ -300,7 +277,6 @@ fn decryptItemsInner(comptime Item: type, items: []Item, context: anytype) void 
     }
     for (items, 0..) |*item, i| {
         const session = context.sessionOf(item);
-        // Each session's messages are checked when its first comes.
         const seen = for (0..i) |back| {
             if (context.sessionOf(&items[i - 1 - back]) == session) break true;
         } else false;
@@ -313,8 +289,8 @@ fn decryptItemsInner(comptime Item: type, items: []Item, context: anytype) void 
     }
 }
 
-/// Checks the signatures of the items of `items` that are this session's
-/// and have read, as a batch when there are enough of them.
+/// Checks the signatures of this session's items that have read, as a batch
+/// when there are enough of them.
 fn verifyItems(session: *InboundSession, comptime Item: type, items: []Item, context: anytype) void {
     var count: usize = 0;
     for (items) |*item| {
@@ -368,9 +344,8 @@ fn verifyItems(session: *InboundSession, comptime Item: type, items: []Item, con
     }
 }
 
-/// Moves the session on to `index` for good, so that it can no longer
-/// decrypt the messages before it. Does nothing when the session already
-/// starts at or after `index`.
+/// Moves the session on to `index` for good, so that it can no longer decrypt
+/// the messages before it. Does nothing when it already starts at or after it.
 pub inline fn advanceTo(session: *InboundSession, index: u32) void {
     stack.callThenBurn(.hash, advanceToInner, .{ session, index });
 }
@@ -381,38 +356,32 @@ fn advanceToInner(session: *InboundSession, index: u32) void {
     if (session.latest_ratchet.counter < index) session.latest_ratchet = session.initial_ratchet;
 }
 
-/// How two copies of one session compare, as `std.mem.Alignment.order`
-/// compares two alignments: by the first index each can decrypt, so that
-/// `.lt` means `lhs` decrypts more messages than `rhs`. Null when they are
-/// not copies of one session: of another version, another signing key, or
-/// a ratchet that the earlier one's does not reach. Neither changes, and
-/// the ratchets compare in constant time.
+/// Orders two copies of one session by the first index each can decrypt:
+/// `.lt` means `lhs` decrypts more than `rhs`. Null when they are not copies:
+/// another version, another signing key, or a ratchet the earlier one's does
+/// not reach. The ratchets compare in constant time.
 pub inline fn order(lhs: *const InboundSession, rhs: *const InboundSession) ?std.math.Order {
     return stack.callThenBurn(.hash, orderInner, .{ lhs, rhs });
 }
 
 fn orderInner(lhs: *const InboundSession, rhs: *const InboundSession) ?std.math.Order {
     if (lhs.version != rhs.version) return null;
-    // Public keys, so an ordinary comparison.
     if (!std.mem.eql(u8, &lhs.signing_key, &rhs.signing_key)) return null;
     const result = std.math.order(lhs.firstKnownIndex(), rhs.firstKnownIndex());
     const earlier, const later = if (result == .gt) .{ rhs, lhs } else .{ lhs, rhs };
     const index = later.firstKnownIndex();
-    // Move on from whichever of the earlier copy's ratchets is closer.
     var ratchet = if (earlier.latest_ratchet.counter <= index) earlier.latest_ratchet else earlier.initial_ratchet;
     defer ratchet.deinit();
     steps.advanceTo(&ratchet, index);
     var is_same = std.crypto.timing_safe.eql([Ratchet.length]u8, ratchet.bytes().*, later.initial_ratchet.bytes().*);
-    // Whether the copies connect is what the caller learns, so it is no
-    // secret.
+    // The caller learns whether the copies connect, so it is no secret.
     std.crypto.timing_safe.declassify(&is_same);
     if (!is_same) return null;
     return result;
 }
 
-/// The better of two copies of one session: the one that decrypts more,
-/// verified when either is. Null when `order` finds them no copies of one
-/// session.
+/// The copy that decrypts more, verified when either is. Null when `order`
+/// is null.
 pub inline fn merge(lhs: *const InboundSession, rhs: *const InboundSession) ?InboundSession {
     return stack.callThenBurn(.hash, mergeInner, .{ lhs, rhs });
 }
@@ -428,9 +397,8 @@ fn mergeInner(lhs: *const InboundSession, rhs: *const InboundSession) ?InboundSe
     return merged;
 }
 
-/// The key of the session from `index` on, which must not come before
-/// `firstKnownIndex`: the version, the index, the ratchet and the public
-/// key, unsigned.
+/// The unsigned key of the session from `index` on: the version, the index,
+/// the ratchet and the public key.
 pub inline fn exportAt(session: *const InboundSession, index: u32) error{UnknownMessageIndex}![export_length]u8 {
     return With(.callee).exportAt(session, index);
 }
@@ -452,7 +420,7 @@ const pickle_version = 2;
 
 pub const raw_pickle_length = 4 + 2 * (Ratchet.length + 4) + ed25519.public_length + 1;
 
-/// Writes the session's fields into a pickle in libolm's format.
+/// Writes the session's fields in libolm's pickle format.
 pub inline fn writePickle(session: *const InboundSession, w: *pickling.Writer) void {
     stack.callThenBurn(.shallow, writePickleInner, .{ session, w });
 }
@@ -467,8 +435,8 @@ fn writePickleInner(session: *const InboundSession, w: *pickling.Writer) void {
     w.writeBool(session.is_verified);
 }
 
-/// Reads versions 1 and 2; version 1 had no flag, as every key it took was
-/// signed.
+/// Reads pickle versions 1 and 2. Version 1 has no verified flag, as every
+/// key it took was signed.
 pub inline fn readPickle(r: *pickling.Reader) pickling.Error!InboundSession {
     return stack.callThenBurn(.shallow, readPickleInner, .{r});
 }
@@ -489,13 +457,12 @@ pub const pickled_length = pickling.encodedLength(raw_pickle_length);
 
 pub const PickleError = error{
     NoSpaceLeft,
-    /// libolm's pickle has no room for a version, so it holds only `v1`
-    /// sessions.
+    /// libolm's pickle holds only `v1` sessions.
     UnsupportedVersion,
 };
 
-/// Writes the session's pickle in libolm's format, sealed under `key`,
-/// into `out`, which holds `pickled_length` bytes.
+/// Writes the session's libolm pickle, sealed under `key`, into `out`, which
+/// holds `pickled_length` bytes.
 pub inline fn pickle(session: *const InboundSession, key: []const u8, out: []u8) PickleError![]u8 {
     return stack.callThenBurn(.symmetric, pickleInner, .{ session, key, out });
 }
@@ -510,8 +477,8 @@ fn pickleInner(session: *const InboundSession, key: []const u8, out: []u8) Pickl
 
 pub const UnpickleError = pickling.Error || pickling.DecryptError;
 
-/// Reads a session from a pickle in libolm's format, sealed under `key`,
-/// decrypting `pickled` in place.
+/// Reads a session from a libolm pickle sealed under `key`, decrypting
+/// `pickled` in place.
 pub inline fn unpickle(key: []const u8, pickled: []u8) UnpickleError!InboundSession {
     return With(.callee).unpickleMode(key, pickled, .strict);
 }
@@ -534,7 +501,7 @@ fn unpickleModeInner(key: []const u8, pickled: []u8, mode: pickling.Base64Mode) 
 // Pickling, in vodozemac's format.
 
 /// The session as vodozemac's `InboundGroupSessionPickle` writes it, which
-/// keeps the ratchet at the first known index and not the latest.
+/// keeps only the ratchet at the first known index.
 const JsonPickle = struct {
     initial_ratchet: Ratchet.JsonPickle,
     signing_key: json.Bytes(ed25519.public_length),
@@ -551,8 +518,7 @@ fn jsonPickle(session: *const InboundSession) JsonPickle {
     };
 }
 
-/// The length of the session's pickle in vodozemac's format, which
-/// depends on its secrets.
+/// The length of the session's vodozemac pickle, which depends on its secrets.
 pub inline fn pickledJsonLength(session: *const InboundSession) usize {
     return stack.callThenBurn(.hash, pickledJsonLengthInner, .{session});
 }
@@ -563,10 +529,9 @@ fn pickledJsonLengthInner(session: *const InboundSession) usize {
     return json.pickledLength(pickled);
 }
 
-/// Writes the session's pickle in vodozemac's format, sealed under `key`,
-/// into `out`. A session of either version fits. As in vodozemac, the
-/// pickle keeps the ratchet at the first known index, so a session read
-/// back starts its search for each message's key from there.
+/// Writes the session's vodozemac pickle, sealed under `key`, into `out`.
+/// Either version fits. The pickle drops the latest ratchet, so a session
+/// read back advances from the first known index.
 pub inline fn pickleJson(session: *const InboundSession, key: *const [json.key_length]u8, out: []u8) error{NoSpaceLeft}![]u8 {
     return stack.callThenBurn(.symmetric, pickleJsonInner, .{ session, key, out });
 }
@@ -579,8 +544,8 @@ fn pickleJsonInner(session: *const InboundSession, key: *const [json.key_length]
 
 pub const UnpickleJsonError = json.UnpickleError;
 
-/// Reads a session from a pickle in vodozemac's format, sealed under
-/// `key`, decrypting `pickled` in place.
+/// Reads a session from a vodozemac pickle sealed under `key`, decrypting
+/// `pickled` in place.
 pub inline fn unpickleJson(key: *const [json.key_length]u8, pickled: []u8) UnpickleJsonError!InboundSession {
     return stack.callThenBurn(.symmetric, unpickleJsonInner, .{ key, pickled });
 }
@@ -611,8 +576,8 @@ test "each call that handles the ratchets stays within the stack it overwrites" 
     defer signed.deinit();
     const exported = try signed.exportAt(0);
     try stack.expectWithin(.shallow, importWithVersionInner, .{ &exported, .v1 });
-    // Imported, so that its first decryption decodes the signing key, and
-    // at index zero, so that a message far along advances every part.
+    // Unverified, so that decrypting decodes the signing key, and at index
+    // zero, so that a far message advances every part.
     var session: InboundSession = try .import(&exported);
     defer session.deinit();
 
@@ -623,7 +588,6 @@ test "each call that handles the ratchets stays within the stack it overwrites" 
     var out: [256]u8 = undefined;
     try stack.expectWithinRestoring(.curve, decryptInner, .{ &session, sent_message, &out }, &session);
 
-    // A whole chunk of messages, whose signatures are checked together.
     const count = 64;
     var buffers: [count][256]u8 = undefined;
     var outs: [count][256]u8 = undefined;
@@ -667,21 +631,18 @@ test "each call that handles the ratchets stays within the stack it overwrites" 
     try stack.expectWithinRestoring(.symmetric, unpickleJsonInner, .{ &json_key, sealed }, &pickled_json);
 }
 
-/// Decrypts through `decrypt`, in a frame of its own, as a caller of
-/// olm's does.
+/// Calls `decrypt` from a frame of its own, as a caller of olm does.
 fn decryptFromCaller(session: *InboundSession, bytes: []const u8, out: []u8) DecryptError!Decrypted {
     return session.decrypt(bytes, out);
 }
 
-/// Exports through `exportAt`, in a frame of its own, as a caller of
-/// olm's does.
+/// Calls `exportAt` from a frame of its own, as a caller of olm does.
 fn exportFromCaller(session: *const InboundSession, index: u32) error{UnknownMessageIndex}![export_length]u8 {
     return session.exportAt(index);
 }
 
 test "decrypting and exporting leave no copy of a ratchet below their caller" {
-    // A seed of no repeated piece, so that each part searched for is its
-    // own.
+    // A seed with no repeated piece, so that each secret searched for is unique.
     var prng = std.Random.DefaultPrng.init(0x6d65676f6c6d);
     var seed: [OutboundSession.seed_length]u8 = undefined;
     prng.random().bytes(&seed);
@@ -691,8 +652,8 @@ test "decrypting and exporting leave no copy of a ratchet below their caller" {
     var session: InboundSession = try .init(&session_key);
     defer session.deinit();
 
-    // The third message, so that the ratchet its decryption derives is
-    // one the session does not hold, and R(3) on the way to it too.
+    // The third message, so that its ratchet and the R(3) before it are ones
+    // the session does not hold.
     const plaintext = "a plaintext of a few blocks, so that AES decrypts it in a group";
     var sent: [3][256]u8 = undefined;
     var sent_message: []const u8 = undefined;
@@ -705,14 +666,11 @@ test "decrypting and exporting leave no copy of a ratchet below their caller" {
     const decrypting = [_][]const u8{ &at_one.data[3], at_two.bytes(), &keys.aes_key, &keys.mac_key, &keys.iv, plaintext };
     var out: [256]u8 = undefined;
     try stack.expectNoCopyLeft(&decrypting, decryptFromCaller, .{ &session, sent_message, &out });
-    // The call did its work: the plaintext is out, and the session holds
-    // the ratchet it derived.
     try std.testing.expectEqualStrings(plaintext, out[0..plaintext.len]);
     try std.testing.expectEqualSlices(u8, at_two.bytes(), session.latest_ratchet.bytes());
 
-    // Exporting at 2^20 rehashes R(1) sixteen times and makes R(2) and
-    // R(3) anew from it, so that the key it returns holds none of R(1) to
-    // R(3) before it, nor any R(1) on the way.
+    // Exporting at 2^20 rehashes R(1) sixteen times and makes R(2) and R(3)
+    // anew, passing every secret below.
     const index = 1 << 20;
     var exporting: [4 + 15][]const u8 = undefined;
     for (exporting[0..3], session.initial_ratchet.data[1..]) |*secret, *part| secret.* = part;

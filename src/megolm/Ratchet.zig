@@ -1,23 +1,8 @@
-//! The Megolm ratchet: four values of 32 bytes, R(0) to R(3), and a counter
-//! i of 32 bits whose bytes, from the top, say how many times each value has
-//! been rehashed.
-//!
-//! Advancing by one rehashes R(3) at each step, R(2) every 2^8 steps, R(1)
-//! every 2^16 and R(0) every 2^24, and a value rehashed resets those after
-//! it from itself. Advancing to any index therefore costs at most 4 × 255
-//! rehashes, as the specification's `megolm.md` says and libolm's
-//! `megolm.c` does.
-//!
-//! Each rehash is HMAC-SHA-256 of one byte, the target part's number, under
-//! the value. When one value resets several, they share a key, so this
-//! hashes its padded key once for all of them, where libolm hashes it again
-//! for each.
-//!
-//! `advance` and `advanceTo` overwrite the stack after them, as each public
-//! call of olm does (`crypto/stack.zig`). The sessions advance their
-//! ratchets by `steps.zig`, which leaves that to the session's own call.
-//! The calls that only copy a ratchet are inline, so that they have no
-//! frame to leave a copy in.
+//! The Megolm ratchet: R(0) to R(3), 32 bytes each, and a 32-bit counter.
+//! Advancing rehashes R(3) at each step, R(2) every 2^8, R(1) every 2^16 and
+//! R(0) every 2^24, and a rehashed value resets those after it (`megolm.md`).
+//! `advance` and `advanceTo` overwrite the stack after them; the calls that
+//! only copy a ratchet are inline, so that no frame of theirs keeps a copy.
 
 const std = @import("std");
 const stack = @import("../crypto/stack.zig");
@@ -34,9 +19,8 @@ pub const part_length = 32;
 pub const length = part_count * part_length;
 
 pub inline fn init(data: *const [length]u8, counter: u32) Ratchet {
-    // A copy through a pointer, as `std.mem.bytesToValue` makes one: a
-    // `@bitCast` of the array compiles to a shift for each byte, which cost
-    // nineteen thousand instructions where a copy costs a dozen.
+    // A `@bitCast` of the array compiles to a shift for each byte: nineteen
+    // thousand instructions where this copy costs a dozen.
     return .{ .data = std.mem.bytesToValue([part_count][part_length]u8, data), .counter = counter };
 }
 
@@ -68,8 +52,8 @@ pub inline fn advance(ratchet: *Ratchet) void {
     stack.callThenBurn(.hash, steps.advance, .{ratchet});
 }
 
-/// Advances the ratchet to `index`, which wraps around past 2^32 as the
-/// counter does, as libolm's `megolm_advance_to` does.
+/// Advances the ratchet to `index`, wrapping past 2^32 as the counter does,
+/// as libolm's `megolm_advance_to` does.
 pub inline fn advanceTo(ratchet: *Ratchet, index: u32) void {
     stack.callThenBurn(.hash, steps.advanceTo, .{ ratchet, index });
 }
@@ -128,9 +112,8 @@ test "advanceTo agrees with single steps across each byte's rollover" {
 }
 
 test "advancing stays within the stack it overwrites" {
-    // A step from the index before every byte of the counter rolls over
-    // rehashes all four parts, the most a step does, and advancing from
-    // zero to the last index rehashes each part 255 times.
+    // The deepest cases: a step that rehashes all four parts, and an advance
+    // that rehashes each part 255 times.
     var ratchet: Ratchet = .init(libolm_seed, 0xffff_ffff);
     try stack.expectWithinRestoring(.hash, steps.advance, .{&ratchet}, &ratchet);
     ratchet = .init(libolm_seed, 0);
