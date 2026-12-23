@@ -31,7 +31,7 @@ pub fn With(comptime clearing: stack.Clearing) type {
         /// lie at the end of `dst`, as libolm's API places it.
         pub inline fn encode(dst: []u8, src: []const u8) []u8 {
             const len = encodedLength(src.len);
-            std.lang.assert(dst.len >= len);
+            std.safety.assert(dst.len >= len);
             stack.call(clearing, .shallow, dispatch.base64Encode, .{ dst[0..len], src });
             return dst[0..len];
         }
@@ -45,7 +45,7 @@ pub fn With(comptime clearing: stack.Clearing) type {
         /// Decodes `src` into the start of `dst`, which may be `src`.
         pub inline fn decode(dst: []u8, src: []const u8) DecodeError![]u8 {
             const len = try decodedLength(src.len);
-            std.lang.assert(dst.len >= len);
+            std.safety.assert(dst.len >= len);
             try stack.call(clearing, .shallow, dispatch.base64Decode, .{ dst[0..len], src });
             return dst[0..len];
         }
@@ -73,7 +73,7 @@ pub fn With(comptime clearing: stack.Clearing) type {
         /// ORs 0xff into the bits around it, and only the length is checked.
         pub inline fn decodeLax(dst: []u8, src: []const u8) LengthError![]u8 {
             const len = try decodedLength(src.len);
-            std.lang.assert(dst.len >= len);
+            std.safety.assert(dst.len >= len);
             stack.call(clearing, .shallow, dispatch.base64DecodeLax, .{ dst[0..len], src });
             return dst[0..len];
         }

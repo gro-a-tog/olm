@@ -44,7 +44,7 @@ pub const Block = struct {
 };
 
 fn KeySchedule(comptime Aes: type) type {
-    comptime std.lang.assert(Aes.rounds == 14);
+    comptime std.safety.assert(Aes.rounds == 14);
     const key_length = Aes.key_bits / 8;
     const rounds = Aes.rounds;
 
@@ -128,7 +128,7 @@ fn bitslicedOperation(
 
 /// A context to perform encryption using the standard AES key schedule.
 pub fn AesEncryptCtx(comptime Aes: type) type {
-    comptime std.lang.assert(Aes == Aes256);
+    comptime std.safety.assert(Aes == Aes256);
     const rounds = Aes.rounds;
 
     return struct {
@@ -157,7 +157,7 @@ pub fn AesEncryptCtx(comptime Aes: type) type {
 
 /// A context to perform decryption using the standard AES key schedule.
 pub fn AesDecryptCtx(comptime Aes: type) type {
-    comptime std.lang.assert(Aes == Aes256);
+    comptime std.safety.assert(Aes == Aes256);
     const rounds = Aes.rounds;
 
     return struct {

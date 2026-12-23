@@ -240,7 +240,7 @@ const aesni = struct {
 
     /// A context to perform encryption using the standard AES key schedule.
     pub fn AesEncryptCtx(comptime Aes: type) type {
-        comptime std.lang.assert(Aes == aesni.Aes256);
+        comptime std.safety.assert(Aes == aesni.Aes256);
         const rounds = Aes.rounds;
 
         return struct {
@@ -269,7 +269,7 @@ const aesni = struct {
 
     /// A context to perform decryption using the standard AES key schedule.
     pub fn AesDecryptCtx(comptime Aes: type) type {
-        comptime std.lang.assert(Aes == aesni.Aes256);
+        comptime std.safety.assert(Aes == aesni.Aes256);
         const rounds = Aes.rounds;
 
         return struct {

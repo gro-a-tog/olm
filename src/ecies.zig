@@ -281,7 +281,7 @@ const Info = struct {
     /// most one block. The info goes to the MAC in parts, so the caller's
     /// prefix needs no buffer.
     fn derive(info: Info, comptime length: usize, label: []const u8, prk: *const [HkdfSha512.prk_length]u8) [length]u8 {
-        comptime std.lang.assert(length <= HmacSha512.mac_length);
+        comptime std.safety.assert(length <= HmacSha512.mac_length);
         var state: HmacSha512 = .init(prk);
         defer std.crypto.secureZero(u8, std.mem.asBytes(&state));
         for ([_][]const u8{ info.prefix, label, "|", info.g_public_key, "|", info.s_public_key, &.{1} }) |part| state.update(part);

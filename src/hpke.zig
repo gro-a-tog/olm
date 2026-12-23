@@ -106,7 +106,7 @@ fn labeledExtract(salt: []const u8, suite: []const u8, label: []const u8, ikm: [
 /// The parts of `info` go to the MAC one by one, so the caller's info prefix
 /// has no bound.
 fn labeledExpand(comptime length: usize, prk: *const [prk_length]u8, suite: []const u8, label: []const u8, info: []const []const u8) [length]u8 {
-    comptime std.lang.assert(length <= HmacSha256.mac_length);
+    comptime std.safety.assert(length <= HmacSha256.mac_length);
     var state: HmacSha256 = .init(prk);
     defer state.deinit();
     var length_bytes: [2]u8 = undefined;
@@ -203,7 +203,7 @@ const Context = struct {
     /// Seals `plaintext` into `ciphertext`, which holds
     /// `ciphertextLength(plaintext.len)` bytes.
     fn seal(context: *Context, ciphertext: []u8, plaintext: []const u8, aad: []const u8) error{MessageLimitReached}!void {
-        std.lang.assert(ciphertext.len == ciphertextLength(plaintext.len));
+        std.safety.assert(ciphertext.len == ciphertextLength(plaintext.len));
         if (context.is_exhausted) return error.MessageLimitReached;
         Aead.encrypt(ciphertext[0..plaintext.len], ciphertext[plaintext.len..][0..tag_length], plaintext, aad, context.computeNonce(), context.key);
         context.incrementSequence();
@@ -216,7 +216,7 @@ const Context = struct {
         if (context.is_exhausted) return error.MessageLimitReached;
         if (ciphertext.len < tag_length) return error.AuthenticationFailed;
         const n = ciphertext.len - tag_length;
-        std.lang.assert(plaintext.len == n);
+        std.safety.assert(plaintext.len == n);
         try Aead.decrypt(plaintext, ciphertext[0..n], ciphertext[n..][0..tag_length].*, aad, context.computeNonce(), context.key);
         context.incrementSequence();
     }

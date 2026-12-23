@@ -2,7 +2,7 @@
     .name = .olm,
     .version = "0.1.0",
     .fingerprint = 0x46816c41e980c880, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.18.0-dev.1375+c37d733de",
+    .minimum_zig_version = "0.18.0-dev.2031+82a9aa7f7",
     .dependencies = .{
         .libolm = .{
             .url = "https://gitlab.matrix.org/matrix-org/olm/-/archive/3.2.16/olm-3.2.16.tar.gz",

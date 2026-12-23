@@ -35,7 +35,7 @@ pub fn decodedLength(encoded_length: usize) usize {
 /// `src` may lie at the end of `dst`: a step writes only bytes whose
 /// source it has read, and reads no further than a step ahead.
 pub fn encode(dst: []u8, src: []const u8) void {
-    std.lang.assert(dst.len == encodedLength(src.len));
+    std.safety.assert(dst.len == encodedLength(src.len));
     var i: usize = 0;
     var o: usize = 0;
     while (i + lanes <= src.len) : ({
@@ -125,9 +125,9 @@ const Mode = enum { strict, lax };
 /// Decodes and returns a mask that is not zero when strict decoding
 /// fails.
 fn decodeAny(dst: []u8, src: []const u8, comptime mode: Mode) u8 {
-    std.lang.assert(src.len % 4 != 1);
+    std.safety.assert(src.len % 4 != 1);
     const len = decodedLength(src.len);
-    std.lang.assert(dst.len >= len);
+    std.safety.assert(dst.len >= len);
     var bad = splat(0);
     var i: usize = 0;
     var o: usize = 0;
