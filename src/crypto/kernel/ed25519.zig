@@ -147,8 +147,8 @@ const chunk_length = 64;
 /// as `verifyWithKey` decides it. Unlike std's `Ed25519.verifyBatch`, it says
 /// which signature failed and refuses an R moved by a point of small order.
 pub fn verifyBatchWithKey(key: *const BatchKey, msgs: []const []const u8, signatures: []const *const [64]u8, valid: []bool) void {
-    std.lang.assert(msgs.len == signatures.len);
-    std.lang.assert(msgs.len == valid.len);
+    std.safety.assert(msgs.len == signatures.len);
+    std.safety.assert(msgs.len == valid.len);
     var start: usize = 0;
     while (start < msgs.len) : (start += chunk_length) {
         const end = @min(msgs.len, start + chunk_length);

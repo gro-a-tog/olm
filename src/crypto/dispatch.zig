@@ -219,11 +219,11 @@ pub const batch_key_alignment = portable.ed25519.batch_key_bytes.alignment;
 
 comptime {
     for ([_]type{ x86_64_v2_aes, x86_64_v3, x86_64_v3_sha }) |kernel| {
-        std.lang.assert(kernel.ed25519.PublicKey.decoded_length == decoded_key_length);
-        std.lang.assert(kernel.hmac.state_bytes.length == hmac_state_length);
-        std.lang.assert(kernel.hmac.state_bytes.alignment == hmac_state_alignment);
-        std.lang.assert(kernel.ed25519.batch_key_bytes.length == batch_key_length);
-        std.lang.assert(kernel.ed25519.batch_key_bytes.alignment == batch_key_alignment);
+        std.safety.assert(kernel.ed25519.PublicKey.decoded_length == decoded_key_length);
+        std.safety.assert(kernel.hmac.state_bytes.length == hmac_state_length);
+        std.safety.assert(kernel.hmac.state_bytes.alignment == hmac_state_alignment);
+        std.safety.assert(kernel.ed25519.batch_key_bytes.length == batch_key_length);
+        std.safety.assert(kernel.ed25519.batch_key_bytes.alignment == batch_key_alignment);
     }
 }
 

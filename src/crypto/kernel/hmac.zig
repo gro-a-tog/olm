@@ -124,7 +124,7 @@ pub const HkdfSha256 = struct {
 
     /// `expand` into a slice, as std's `Hkdf.expand` takes one.
     fn expandSlice(out: []u8, ctx: []const u8, prk: [prk_length]u8) void {
-        std.lang.assert(out.len <= max_length);
+        std.safety.assert(out.len <= max_length);
         var keyed: HmacSha256 = .init(&prk);
         defer keyed.deinit();
         var block: [prk_length]u8 = undefined;

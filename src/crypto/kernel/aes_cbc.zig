@@ -26,8 +26,8 @@ pub fn encrypt(
     src: []const u8,
     iv: [block_length]u8,
 ) void {
-    comptime std.lang.assert(BlockCipher.block_length == block_length);
-    std.lang.assert(dst.len == paddedLength(src.len));
+    comptime std.safety.assert(BlockCipher.block_length == block_length);
+    std.safety.assert(dst.len == paddedLength(src.len));
     var chain = iv;
     var block: [block_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &block);
@@ -65,9 +65,9 @@ pub fn decrypt(
     src: []const u8,
     iv: [block_length]u8,
 ) DecryptError!usize {
-    comptime std.lang.assert(BlockCipher.block_length == block_length);
+    comptime std.safety.assert(BlockCipher.block_length == block_length);
     if (src.len == 0 or src.len % block_length != 0) return error.InvalidPadding;
-    std.lang.assert(dst.len >= src.len);
+    std.safety.assert(dst.len >= src.len);
 
     const wide_count = BlockCipher.block.parallel.optimal_parallel_blocks;
     const wide_length = wide_count * block_length;

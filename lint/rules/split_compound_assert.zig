@@ -3,7 +3,7 @@
 //!
 //! `assert(a or b)` is not two asserts, and a call of an `assert` that std
 //! did not make may mean something else, so the rule leaves both alone. It
-//! knows std's assert as `std.lang.assert`, as `std.debug.assert`, which is
+//! knows std's assert as `std.safety.assert`, as `std.debug.assert`, which is
 //! the same function under its old name, and as a name the file gives
 //! either at its top level. ziglint knew only `std.debug.assert`, so it
 //! passed every assert of zui since std renamed it.
@@ -71,7 +71,7 @@ fn byStart(_: void, a: zlinter.results.LintProblem, b: zlinter.results.LintProbl
     return a.start.byte_offset < b.start.byte_offset;
 }
 
-/// Whether `node` names std's assert: `std.lang.assert`, `std.debug.assert`,
+/// Whether `node` names std's assert: `std.safety.assert`, `std.debug.assert`,
 /// either through `@import("std")`, or a name the file declares at its top
 /// level for one of them.
 fn isStdAssert(tree: Ast, node: Ast.Node.Index) bool {
@@ -88,7 +88,7 @@ fn isStdAssertField(tree: Ast, node: Ast.Node.Index) bool {
     if (tree.nodeTag(assert_node) != .field_access) return false;
     const std_node, const namespace_token = tree.nodeData(assert_node).node_and_token;
     const namespace = tree.tokenSlice(namespace_token);
-    if (!std.mem.eql(u8, namespace, "lang") and !std.mem.eql(u8, namespace, "debug")) return false;
+    if (!std.mem.eql(u8, namespace, "safety") and !std.mem.eql(u8, namespace, "debug")) return false;
     if (tree.nodeTag(std_node) == .identifier) {
         const init_node = topLevelInit(tree, tree.tokenSlice(tree.nodeMainToken(std_node))) orelse return false;
         return isStdImport(tree, init_node);
@@ -132,20 +132,20 @@ test "flags std's assert of an and, under each of its names" {
     try expectFlagged(
         \\const std = @import("std");
         \\const assert = @import("std").debug.assert;
-        \\const lang_assert = std.lang.assert;
+        \\const safety_assert = std.safety.assert;
         \\fn check(a: bool, b: bool, c: bool) void {
         \\    std.debug.assert(a and b);
-        \\    std.lang.assert(a and b and c);
+        \\    std.safety.assert(a and b and c);
         \\    assert(a and b);
-        \\    lang_assert(a and b);
-        \\    @import("std").lang.assert(a and b);
+        \\    safety_assert(a and b);
+        \\    @import("std").safety.assert(a and b);
         \\}
     , &.{
         "std.debug.assert(a and b)",
-        "std.lang.assert(a and b and c)",
+        "std.safety.assert(a and b and c)",
         "assert(a and b)",
-        "lang_assert(a and b)",
-        "@import(\"std\").lang.assert(a and b)",
+        "safety_assert(a and b)",
+        "@import(\"std\").safety.assert(a and b)",
     });
 }
 
@@ -157,10 +157,10 @@ test "passes an or, a single condition, and a condition in parentheses or negate
         \\const assert = @import("std").debug.assert;
         \\fn check(a: bool, b: bool, c: bool) void {
         \\    assert(a or b);
-        \\    std.lang.assert(a);
-        \\    std.lang.assert(a or (b and c));
-        \\    std.lang.assert((a and b));
-        \\    std.lang.assert(!(a and b));
+        \\    std.safety.assert(a);
+        \\    std.safety.assert(a or (b and c));
+        \\    std.safety.assert((a and b));
+        \\    std.safety.assert(!(a and b));
         \\}
     , &.{});
 }
