@@ -442,11 +442,9 @@ pub fn List(comptime T: type, comptime capacity: usize) type {
 /// account from vodozemac, which may hold more one-time keys than ours,
 /// keeps its newest.
 ///
-/// It keeps its entries in a buffer, as a `List` keeps its items, and for
-/// the same reason: the caller's (`initBuffer`) or, in a parsed map, the
-/// parse's allocator's, which gives it room for `capacity` entries. An
-/// account's two maps of one-time keys, 8 KiB, made the parse 92 KiB deep
-/// when they held their entries.
+/// It keeps its entries in a buffer, as a `List` keeps its items: the
+/// caller's (`initBuffer`) or, in a parsed map, one of `capacity` entries
+/// from the parse's allocator.
 pub fn IdMap(comptime V: type, comptime capacity: usize) type {
     return struct {
         entries: std.ArrayList(Entry),
@@ -462,7 +460,7 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
         /// than `capacity`, as `std.ArrayList.initBuffer` makes a list.
         /// The map is full when `buffer` is.
         pub fn initBuffer(buffer: []Entry) Self {
-            std.lang.assert(buffer.len <= capacity);
+            std.safety.assert(buffer.len <= capacity);
             return .{ .entries = .initBuffer(buffer) };
         }
 
