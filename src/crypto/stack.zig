@@ -49,14 +49,12 @@ pub const Depth = enum {
     curve,
     /// A call whose frames hold whole copies of an `Account` or a
     /// `Session`, 7.5 and 3 KiB, or of the JSON of their pickles, as
-    /// making, reading or writing one does, or the 9 KiB in which the parse
-    /// of a session's pickle in vodozemac's format keeps its lists:
-    /// 235,153, 35,972, 35,888 and 32,456.
+    /// making, reading or writing one does, or the 9 KiB at most in which
+    /// the parse of a session's or an account's pickle in vodozemac's
+    /// format keeps its lists and maps: 235,153, 35,972, 35,888 and 32,456.
     large,
     /// `megolm.InboundSession.decryptBatch`, which keeps its batch's
-    /// scratch on the stack, and the parse of an account's pickle in
-    /// vodozemac's format, whose one-time keys std's parser copies whole
-    /// from frame to frame: 414,289, 91,688, 91,512 and 92,176.
+    /// scratch on the stack: 259,377, 48,544, 49,200 and 48,720.
     deep,
 
     /// The bytes that `burn` overwrites after a call of `depth`.
