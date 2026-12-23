@@ -1,23 +1,8 @@
-//! libolm's pickle format, so that an account or a session that a program
-//! stored with libolm opens here, and the reverse.
-//!
-//! A pickle is a version number and the object's fields, written as libolm
-//! writes them: integers of 32 bits big-endian, booleans and small counts as
-//! one byte, keys as their raw bytes, lists as a count of 32 bits and their
-//! items. It is then encrypted with the cipher in `cipher.zig` under keys
-//! derived from the caller's pickle key with the info "Pickle", followed by
-//! the MAC, and encoded in base64.
-//!
-//! `Writer` and `Reader` work over caller buffers, as `std.Io.Writer.fixed`
-//! and `std.Io.Reader.fixed` do, and never allocate. They only move bytes
-//! between an object and its pickle, and leave the stack to the call that
-//! seals or opens the pickle.
-//!
-//! `seal` and `open` are generic over who overwrites the stack after them
-//! (`crypto/stack.zig`'s `Clearing`), as `cipher.zig` is: olm exports
-//! `With(.callee)`, whose calls each overwrite it, and its own pickles
-//! call `With(.caller)`, whose calls leave that to the public call that
-//! makes them.
+//! libolm's pickle format: a version number and the object's fields, with
+//! integers as 32 bits big-endian, booleans and small counts as one byte, keys
+//! as raw bytes, and lists as a 32-bit count and their items. It is encrypted
+//! with `cipher.zig` under keys derived from the pickle key with the info
+//! "Pickle", followed by the MAC, and encoded in base64.
 
 const std = @import("std");
 const stack = @import("crypto/stack.zig");
@@ -28,10 +13,9 @@ const json = @import("pickle/json.zig");
 // zlinter-disable-next-line declaration_naming - a namespace naming itself, as std/mem.zig does with `const mem = @This();`
 const pickling = @This();
 
-/// The format with `clearing`. Its calls are inline, so that with
-/// `.callee` no frame of theirs holds a key above the stack they clear.
-/// Every instance shares one `Writer` and one `Reader`, so that an
-/// object's `writePickle` takes the writer of any.
+/// The format with `clearing`. The calls are inline so that with `.callee` no
+/// frame of theirs holds a key above the stack they clear. Every instance
+/// shares one `Writer` and one `Reader`.
 pub fn With(comptime clearing: stack.Clearing) type {
     return struct {
         pub const Error = pickling.Error;
@@ -42,24 +26,21 @@ pub fn With(comptime clearing: stack.Clearing) type {
         pub const encodedLength = pickling.encodedLength;
         pub const rawOffset = pickling.rawOffset;
 
-        /// vodozemac's pickle format: JSON, sealed as libolm's is, which
-        /// each object's `pickleJson` writes and `unpickleJson` reads.
+        /// vodozemac's pickle format: JSON, sealed as libolm's is.
         pub const json = struct {
-            /// The length of the key that seals a pickle in vodozemac's
-            /// format.
+            /// The length of the key that seals a JSON pickle.
             pub const key_length = pickling.json.key_length;
         };
 
-        /// Encrypts the `raw_length` bytes of pickle at
-        /// `rawOffset(raw_length)` in `buffer`, MACs them and encodes the
-        /// result in place. Returns the pickle, which fills
-        /// `encodedLength(raw_length)` bytes from the start of `buffer`.
+        /// Encrypts, MACs and encodes in place the `raw_length` bytes at
+        /// `rawOffset(raw_length)` in `buffer`. Returns the pickle, the first
+        /// `encodedLength(raw_length)` bytes of `buffer`.
         pub inline fn seal(key: []const u8, buffer: []u8, raw_length: usize) []u8 {
             return stack.call(clearing, .symmetric, sealInner, .{ key, buffer, raw_length });
         }
 
-        /// Decodes, authenticates and decrypts a pickle in place, and
-        /// returns the raw pickle, which starts at the start of `buffer`.
+        /// Decodes, authenticates and decrypts a pickle in place. Returns the
+        /// raw pickle, at the start of `buffer`.
         pub inline fn open(key: []const u8, buffer: []u8, mode: pickling.Base64Mode) pickling.DecryptError![]u8 {
             return stack.call(clearing, .symmetric, openInner, .{ key, buffer, mode });
         }
@@ -164,8 +145,7 @@ fn encodedLength(raw_length: usize) usize {
 }
 
 /// Where in a buffer of `encodedLength(raw_length)` bytes to write the raw
-/// pickle, so that `encrypt` can then work in place, as libolm's
-/// `_olm_enc_output_pos` says.
+/// pickle so that `seal` works in place, as libolm's `_olm_enc_output_pos`.
 fn rawOffset(raw_length: usize) usize {
     const sealed = cipher.ciphertextLength(raw_length) + cipher.mac_length;
     return base64.encodedLength(sealed) - sealed;
@@ -183,8 +163,7 @@ fn sealInner(key: []const u8, buffer: []u8, raw_length: usize) []u8 {
     return base64.encode(buffer, sealed);
 }
 
-/// How a pickle's base64 is decoded: strictly for Zig callers, or as
-/// libolm decodes it, for the C API.
+/// How a pickle's base64 is decoded: strictly, or as libolm does for the C API.
 const Base64Mode = enum { strict, lax };
 
 fn openInner(key: []const u8, buffer: []u8, mode: Base64Mode) DecryptError![]u8 {
@@ -192,8 +171,7 @@ fn openInner(key: []const u8, buffer: []u8, mode: Base64Mode) DecryptError![]u8 
         .strict => base64.decode(buffer, buffer) catch return error.InvalidBase64,
         .lax => base64.decodeLax(buffer, buffer) catch return error.InvalidBase64,
     };
-    // libolm subtracts the MAC's length from whatever decoded, so a pickle
-    // shorter than a MAC cannot open; nor can one that fills no block.
+    // As in libolm, a pickle shorter than a MAC fails to authenticate.
     if (sealed.len < cipher.mac_length) return error.AuthenticationFailed;
     const ciphertext = sealed[0 .. sealed.len - cipher.mac_length];
     var keys: cipher.Keys = .derive(key, cipher.info.pickle);
@@ -210,7 +188,7 @@ test {
     _ = json;
 }
 
-/// The calls as olm exports them, which the tests check.
+/// The calls as olm exports them.
 const exported = With(.callee);
 
 test "a pickle seals and opens in place" {

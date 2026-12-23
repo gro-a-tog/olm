@@ -1,37 +1,8 @@
-//! libolm's C API, as its last release, 3.2.16, has it: the same function
-//! names, arguments, errors and formats, over this library, so that a
-//! program built on libolm runs on this one unchanged. The headers are in
-//! `include/olm/`. This file is the root of the shared and static
-//! libraries; Zig programs use `root.zig` and see none of it.
-//!
-//! Each object lives in memory its caller provides, `olm_account_size()`
-//! bytes for an account, and keeps the error of its last failed call. A
-//! function that fails returns `olm_error()`, the largest `size_t`. Keys,
-//! messages and pickles cross the API in base64: input is decoded in place
-//! and as laxly as libolm decodes it, and output is written raw at the end
-//! of the caller's buffer and encoded in place from its start, as libolm
-//! does.
-//!
-//! The exports are written as Zig's own libc writes its functions
-//! (lib/c/string.zig): Zig types for C's, a pointer and a length made into
-//! a slice at the edge, and the library's errors turned into libolm's codes
-//! in one switch for each kind of call. `sas.h` and `pk.h` are here too:
-//! the short authentication string, and PK encryption and signing.
-//!
-//! A call that holds a secret by value, a key pair or a session that it
-//! makes or the random bytes it copies, holds it in its own frame, above
-//! the stack that the library's calls overwrite after them. So each such
-//! call does its work in a frame of its own and overwrites the stack after
-//! it (`crypto/stack.zig`), as the library's public calls do. The calls of
-//! the library that it makes there are the forms that leave the stack to
-//! it, each type's `With(.caller)`, so that it overwrites the stack once,
-//! after all of its work. A test searches the stack below each call that
-//! handles a secret for any copy of it.
-//!
-//! base64 here leaves the stack to the call that runs it. It handles a
-//! secret, a session key or an exported key, only within a call that
-//! overwrites the stack after it; elsewhere it decodes messages,
-//! signatures and public keys, and encodes what the call returns.
+//! libolm 3.2.16's C API over this library, with libolm's names, arguments,
+//! errors and formats, and headers in `include/olm/`. Objects live in memory
+//! their caller provides, and a failed call returns `olm_error()`. Keys,
+//! messages and pickles cross in base64, decoded in place as laxly as libolm
+//! decodes. A call that holds a secret overwrites the stack after it.
 
 // zlinter-disable function_naming no_name_prefix no_c_outside_ffi - libolm's C ABI, whose names are libolm's and whose objects are memory the caller passes untyped
 
@@ -296,7 +267,7 @@ export fn olm_create_account(account: *OlmAccount, random: ?[*]u8, random_length
     return stack.callThenBurn(.curve, createAccount, .{ account, random, random_length });
 }
 
-/// The work of `olm_create_account`, which overwrites the stack after it.
+/// The work of `olm_create_account`.
 fn createAccount(account: *OlmAccount, random: ?[*]u8, random_length: usize) usize {
     const seed = bytes(random, random_length);
     defer std.crypto.secureZero(u8, seed);
@@ -379,7 +350,7 @@ export fn olm_account_generate_fallback_key(account: *OlmAccount, random: ?[*]u8
     return stack.callThenBurn(.curve, generateFallbackKey, .{ account, random, random_length });
 }
 
-/// The work of `olm_account_generate_fallback_key`, which overwrites the stack after it.
+/// The work of `olm_account_generate_fallback_key`.
 fn generateFallbackKey(account: *OlmAccount, random: ?[*]u8, random_length: usize) usize {
     const seed = bytes(random, random_length);
     defer std.crypto.secureZero(u8, seed);
@@ -458,9 +429,8 @@ export fn olm_create_outbound_session_random_length(_: *const OlmSession) usize 
     return Session.outbound_seed_length;
 }
 
-/// Starts a session. A key of small order, which libolm accepts and which
-/// leaves the shared secret known to anyone, fails with
-/// `OLM_BAD_MESSAGE_KEY_ID`.
+/// Starts a session. A key of small order, which makes the shared secret
+/// known to anyone, fails with `OLM_BAD_MESSAGE_KEY_ID`; libolm accepts it.
 export fn olm_create_outbound_session(
     session: *OlmSession,
     account: *const OlmAccount,
@@ -474,7 +444,7 @@ export fn olm_create_outbound_session(
     return stack.callThenBurn(.curve, createOutboundSession, .{ session, account, their_identity_key, their_identity_key_length, their_one_time_key, their_one_time_key_length, random, random_length });
 }
 
-/// The work of `olm_create_outbound_session`, which overwrites the stack after it.
+/// The work of `olm_create_outbound_session`.
 fn createOutboundSession(
     session: *OlmSession,
     account: *const OlmAccount,
@@ -645,7 +615,7 @@ export fn olm_encrypt(
     return stack.callThenBurn(.curve, encrypt, .{ session, plaintext, plaintext_length, random, random_length, msg, message_length });
 }
 
-/// The work of `olm_encrypt`, which overwrites the stack after it.
+/// The work of `olm_encrypt`.
 fn encrypt(
     session: *OlmSession,
     plaintext: ?[*]const u8,
@@ -814,7 +784,7 @@ export fn olm_init_outbound_group_session(session: *OlmOutboundGroupSession, ran
     return stack.callThenBurn(.curve, initOutboundGroupSession, .{ session, random, random_length });
 }
 
-/// The work of `olm_init_outbound_group_session`, which overwrites the stack after it.
+/// The work of `olm_init_outbound_group_session`.
 fn initOutboundGroupSession(session: *OlmOutboundGroupSession, random: ?[*]u8, random_length: usize) usize {
     const seed = bytes(random, random_length);
     // libolm leaves the random bytes as they were when there are too few.
@@ -866,7 +836,7 @@ export fn olm_outbound_group_session_key(session: *OlmOutboundGroupSession, key:
     return stack.callThenBurn(.curve, writeOutboundGroupSessionKey, .{ session, key, key_length });
 }
 
-/// The work of `olm_outbound_group_session_key`, which overwrites the stack after it.
+/// The work of `olm_outbound_group_session_key`.
 fn writeOutboundGroupSessionKey(session: *OlmOutboundGroupSession, key: ?[*]u8, key_length: usize) usize {
     const out = bytes(key, key_length);
     const raw_length = OutboundGroupSession.session_key_length;
@@ -935,7 +905,7 @@ export fn olm_init_inbound_group_session(session: *OlmInboundGroupSession, sessi
     return stack.callThenBurn(.curve, initInboundGroupSession, .{ session, session_key, session_key_length });
 }
 
-/// The work of `olm_init_inbound_group_session`, which overwrites the stack after it.
+/// The work of `olm_init_inbound_group_session`.
 fn initInboundGroupSession(session: *OlmInboundGroupSession, session_key: ?[*]const u8, session_key_length: usize) usize {
     var key = decodeGroupKey(InboundGroupSession.session_key_length, constBytes(session_key, session_key_length)) catch |err|
         return fail(session, switch (err) {
@@ -956,7 +926,7 @@ export fn olm_import_inbound_group_session(session: *OlmInboundGroupSession, ses
     return stack.callThenBurn(.hash, importInboundGroupSession, .{ session, session_key, session_key_length });
 }
 
-/// The work of `olm_import_inbound_group_session`, which overwrites the stack after it.
+/// The work of `olm_import_inbound_group_session`.
 fn importInboundGroupSession(session: *OlmInboundGroupSession, session_key: ?[*]const u8, session_key_length: usize) usize {
     var key = decodeGroupKey(InboundGroupSession.export_length, constBytes(session_key, session_key_length)) catch |err|
         return fail(session, switch (err) {
@@ -983,8 +953,8 @@ fn groupDecryptErrorCode(err: InboundGroupSession.DecryptError) ErrorCode {
 
 export fn olm_group_decrypt_max_plaintext_length(session: *OlmInboundGroupSession, msg: ?[*]u8, message_length: usize) usize {
     const raw = decodeInPlace(bytes(msg, message_length)) orelse return fail(session, .invalid_base64);
-    // A session of the C API is libolm's, of version 1, and libolm refuses
-    // a message of another version here.
+    // A session of the C API is of version 1, and libolm refuses a message
+    // of another version here.
     if (Version.of(raw) != .v1) return fail(session, .bad_message_version);
     return InboundGroupSession.maxPlaintextLength(raw) catch |err| fail(session, groupDecryptErrorCode(err));
 }
@@ -1031,16 +1001,14 @@ const GroupBatch = struct {
     }
 };
 
-/// How many messages a batch takes into the Zig call at a time, so that
-/// their items stay on the stack, 9 KiB of it: a session with more pays
-/// for its comb once in each 128, about 5,000 instructions a message.
+/// How many messages go to `megolm.decryptBatch` at a time, so that their
+/// items fit in 9 KiB of stack. A session builds its comb once per chunk,
+/// about 5,000 instructions a message.
 const group_batch_chunk = 128;
 
-/// The work of both batch calls: each message is decoded in place, and
-/// its index read, as `olm_group_decrypt` does, then those that decoded go
-/// to `megolm.decryptBatch` in chunks, in order. The results are recorded
-/// in the order of the messages, so that each session's last error is
-/// that of its last message to fail, as the calls one by one leave it.
+/// The work of both batch calls. Results are recorded in the order of the
+/// messages, so that each session's last error is that of its last message
+/// to fail, as with one `olm_group_decrypt` per message.
 fn groupDecryptBatch(batch: GroupBatch, sessions: anytype) usize {
     if (batch.count == 0) return 0;
     var items: [group_batch_chunk]olm.megolm.BatchItem = undefined;
@@ -1179,7 +1147,7 @@ export fn olm_export_inbound_group_session(
     return stack.callThenBurn(.hash, exportInboundGroupSession, .{ session, key, key_length, message_index });
 }
 
-/// The work of `olm_export_inbound_group_session`, which overwrites the stack after it.
+/// The work of `olm_export_inbound_group_session`.
 fn exportInboundGroupSession(
     session: *OlmInboundGroupSession,
     key: ?[*]u8,
@@ -1228,7 +1196,7 @@ export fn olm_create_sas(sas_object: *OlmSAS, random: ?[*]u8, random_length: usi
     return stack.callThenBurn(.curve, createSas, .{ sas_object, random, random_length });
 }
 
-/// The work of `olm_create_sas`, which overwrites the stack after it.
+/// The work of `olm_create_sas`.
 fn createSas(sas_object: *OlmSAS, random: ?[*]u8, random_length: usize) usize {
     const seed = bytes(random, random_length);
     if (seed.len < sas.seed_length) return fail(sas_object, .not_enough_random);
@@ -1251,15 +1219,14 @@ export fn olm_sas_get_pubkey(sas_object: *OlmSAS, pubkey: ?[*]u8, pubkey_length:
     return 0;
 }
 
-/// Decodes their key in place, as libolm does, and agrees the secret from
-/// its first 32 bytes. A key of small order, which libolm accepts and
-/// which leaves the secret known to anyone, fails with
-/// `OLM_BAD_MESSAGE_KEY_ID`.
+/// Decodes their key in place and agrees the secret from its first 32 bytes,
+/// as libolm does. A key of small order, which makes the secret known to
+/// anyone, fails with `OLM_BAD_MESSAGE_KEY_ID`; libolm accepts it.
 export fn olm_sas_set_their_key(sas_object: *OlmSAS, their_key: ?[*]u8, their_key_length: usize) usize {
     return stack.callThenBurn(.curve, setTheirSasKey, .{ sas_object, their_key, their_key_length });
 }
 
-/// The work of `olm_sas_set_their_key`, which overwrites the stack after it.
+/// The work of `olm_sas_set_their_key`.
 fn setTheirSasKey(sas_object: *OlmSAS, their_key: ?[*]u8, their_key_length: usize) usize {
     const input = bytes(their_key, their_key_length);
     if (input.len < sas.public_base64_length) return fail(sas_object, .input_buffer_too_small);
@@ -1400,12 +1367,10 @@ export fn olm_pk_encrypt_random_length(_: *const OlmPkEncryption) usize {
     return pk.seed_length;
 }
 
-/// Encrypts to the recipient's key and writes the ciphertext, the MAC and
-/// the ephemeral key in base64. The random bytes are const, so they stay
-/// as they were. Returns 8, the length of the MAC before base64, as libolm
-/// does. libolm checks the MAC's buffer against that length and then
-/// writes 11 bytes into it; this checks it against the 11. A recipient key
-/// of small order fails with `OLM_BAD_MESSAGE_KEY_ID`.
+/// Writes the ciphertext, the MAC and the ephemeral key in base64, and leaves
+/// the random bytes as they were. Returns 8, the MAC's length before base64,
+/// as libolm does, but needs room for the 11 bytes libolm writes there. A
+/// recipient key of small order fails with `OLM_BAD_MESSAGE_KEY_ID`.
 export fn olm_pk_encrypt(
     encryption: *OlmPkEncryption,
     plaintext: ?[*]const u8,
@@ -1422,7 +1387,7 @@ export fn olm_pk_encrypt(
     return stack.callThenBurn(.curve, encryptPk, .{ encryption, plaintext, plaintext_length, ciphertext, ciphertext_length, mac, mac_length, ephemeral_key, ephemeral_key_size, random, random_length });
 }
 
-/// The work of `olm_pk_encrypt`, which overwrites the stack after it.
+/// The work of `olm_pk_encrypt`.
 fn encryptPk(
     encryption: *OlmPkEncryption,
     plaintext: ?[*]const u8,
@@ -1489,8 +1454,8 @@ export fn olm_pk_generate_key_random_length() usize {
     return pk.secret_length;
 }
 
-/// Takes the key pair of the private key, which is raw bytes and const,
-/// and writes its public key in base64.
+/// Takes the key pair of the raw private key and writes its public key in
+/// base64.
 export fn olm_pk_key_from_private(
     decryption: *OlmPkDecryption,
     pubkey: ?[*]u8,
@@ -1501,7 +1466,7 @@ export fn olm_pk_key_from_private(
     return stack.callThenBurn(.curve, setPkPrivateKey, .{ decryption, pubkey, pubkey_length, privkey, privkey_length });
 }
 
-/// The work of `olm_pk_key_from_private`, which overwrites the stack after it.
+/// The work of `olm_pk_key_from_private`.
 fn setPkPrivateKey(
     decryption: *OlmPkDecryption,
     pubkey: ?[*]u8,
@@ -1557,7 +1522,7 @@ export fn olm_unpickle_pk_decryption(
     return stack.callThenBurn(.symmetric, unpicklePkDecryption, .{ decryption, key, key_length, pickled, pickled_length, pubkey, pubkey_length });
 }
 
-/// The work of `olm_unpickle_pk_decryption`, which overwrites the stack after it.
+/// The work of `olm_unpickle_pk_decryption`.
 fn unpicklePkDecryption(
     decryption: *OlmPkDecryption,
     key: ?[*]const u8,
@@ -1617,7 +1582,7 @@ export fn olm_pk_get_private_key(decryption: *OlmPkDecryption, private_key: ?[*]
     return stack.callThenBurn(.shallow, writePkPrivateKey, .{ decryption, private_key, private_key_length });
 }
 
-/// The work of `olm_pk_get_private_key`, which overwrites the stack after it.
+/// The work of `olm_pk_get_private_key`.
 fn writePkPrivateKey(decryption: *OlmPkDecryption, private_key: ?[*]u8, private_key_length: usize) usize {
     const out = bytes(private_key, private_key_length);
     if (out.len < pk.secret_length) return fail(decryption, .output_buffer_too_small);
@@ -1656,8 +1621,7 @@ export fn olm_pk_signing_public_key_length() usize {
     return base64.encodedLength(pk.Signing.public_length);
 }
 
-/// Makes the key of the seed, which is const, and writes its public key in
-/// base64.
+/// Makes the key of the seed and writes its public key in base64.
 export fn olm_pk_signing_key_from_seed(
     signing: *OlmPkSigning,
     pubkey: ?[*]u8,
@@ -1668,7 +1632,7 @@ export fn olm_pk_signing_key_from_seed(
     return stack.callThenBurn(.curve, setPkSigningSeed, .{ signing, pubkey, pubkey_length, seed, seed_length });
 }
 
-/// The work of `olm_pk_signing_key_from_seed`, which overwrites the stack after it.
+/// The work of `olm_pk_signing_key_from_seed`.
 fn setPkSigningSeed(
     signing: *OlmPkSigning,
     pubkey: ?[*]u8,
@@ -1865,9 +1829,8 @@ const CBatchCase = struct {
         try testing.expectEqual(case.lengths[i], base64.encode(&case.encoded[i], decoded).len);
     }
 
-    /// Decrypts each message with `olm_group_decrypt` and all as one batch,
-    /// and expects the same lengths, plaintexts, indexes, errors and
-    /// sessions.
+    /// Expects `olm_group_decrypt` on each message and one batch of all to
+    /// give the same lengths, plaintexts, indexes, errors and sessions.
     fn expectBatchMatches(case: *CBatchCase, gpa: std.mem.Allocator, across_sessions: bool) !void {
         const n = case.encoded.len;
         const copies = try gpa.alloc([420]u8, n);
@@ -1995,8 +1958,8 @@ test "a SAS through the C API agrees between two objects and reports libolm's er
     var copy = bob_key;
     try testing.expectEqual(failure, olm_sas_set_their_key(alice, &copy, 42));
     try testing.expectEqual(.input_buffer_too_small, olm_sas_last_error_code(alice));
-    // Four characters more than a key decode to three bytes more, and
-    // libolm takes the first 32; one character more is no base64 length.
+    // libolm takes the first 32 bytes of a longer key; 45 characters are
+    // no base64 length.
     var long_key: [47]u8 = @splat('A');
     @memcpy(long_key[0..43], bob_key[0..43]);
     try testing.expectEqual(0, olm_sas_set_their_key(alice, &long_key, long_key.len));
@@ -2114,9 +2077,8 @@ test "a PK message, a pickle and a signature through the C API, and libolm's err
     try testing.expectEqual(0, olm_ed25519_verify(utility, &signing_key, 43, "msg", 3, &signature, 86));
 }
 
-/// The calls of a test that each leave no copy of a secret below their
-/// caller, and the count of those that left one, so that one run names
-/// every call that leaks.
+/// Counts the calls that leave a copy of a secret below their caller, so
+/// that one run names every call that leaks.
 const Leaks = struct {
     count: usize = 0,
 

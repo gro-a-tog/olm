@@ -1,7 +1,6 @@
-//! Megolm, the group ratchet that encrypts messages in a Matrix room: one
-//! sender's ratchet and signing key, shared with each recipient once, then
-//! one message after another, each decryptable from any later index the
-//! recipient was given.
+//! Megolm, the group ratchet that encrypts messages in a Matrix room. A sender
+//! shares its ratchet and signing key once; a recipient can then decrypt every
+//! message from the index it was given on.
 
 pub const Ratchet = @import("megolm/Ratchet.zig");
 pub const OutboundSession = @import("megolm/OutboundSession.zig");
@@ -15,19 +14,15 @@ pub const BatchItem = struct {
     session: *InboundSession,
     /// The message, before base64.
     message: []const u8,
-    /// Where its plaintext goes: `InboundSession.maxPlaintextLength(message)`
-    /// bytes.
+    /// Where its plaintext goes: `InboundSession.maxPlaintextLength(message)` bytes.
     out: []u8,
-    /// What `session.decrypt` would have returned for the message;
-    /// `decryptBatch` sets it.
+    /// What `session.decrypt` would have returned. Set by `decryptBatch`.
     result: InboundSession.DecryptError!InboundSession.Decrypted = undefined,
 };
 
-/// `InboundSession.decryptBatch` for messages of many sessions, as a sync
-/// brings them: each session's signatures are checked as one batch, and
-/// each message is decrypted in the order given, so that every result,
-/// and every session, is what one `decrypt` after another would leave.
-/// The messages of a session need not be next to each other.
+/// `InboundSession.decryptBatch` for messages of many sessions, in any order.
+/// Each session's signatures are checked as one batch. Every result and every
+/// session ends as one `decrypt` after another would leave it.
 pub inline fn decryptBatch(items: []BatchItem) void {
     const Each = struct {
         pub fn sessionOf(_: @This(), item: *const BatchItem) *InboundSession {
@@ -155,8 +150,6 @@ test "a session key or message that was changed is refused" {
 }
 
 test "a changed MAC under a valid signature is refused" {
-    // A sender who holds the signing key can sign a message whose MAC is
-    // wrong; the MAC must still be checked.
     var outbound: OutboundSession = .generateDeterministic(@splat(5));
     defer outbound.deinit();
     var inbound: InboundSession = try .init(&outbound.sessionKey());
@@ -197,7 +190,6 @@ test "group sessions survive their pickles" {
     @memcpy(copy[0..outbound_pickle.len], outbound_pickle);
     var outbound_restored = try OutboundSession.unpickle("key", copy[0..outbound_pickle.len]);
     defer outbound_restored.deinit();
-    // The pickle is deterministic, so equal sessions give equal pickles.
     var again: [1024]u8 = undefined;
     try testing.expectEqualStrings(outbound_pickle, try outbound_restored.pickle("key", &again));
 
@@ -218,11 +210,11 @@ test "group sessions survive their pickles" {
 /// decrypt them with, for the tests of batches.
 const BatchCase = struct {
     outbound: []OutboundSession,
-    /// Two inbound sessions for each outbound one: one that decrypts the
-    /// messages one by one, and one that decrypts them as a batch.
+    /// Per outbound session, one inbound session that decrypts one by one
+    /// and one that decrypts as a batch.
     singles: []InboundSession,
     batched: []InboundSession,
-    /// The messages, each in a buffer of its own, and the session of each.
+    /// The messages and the index of each one's session.
     buffers: [][300]u8,
     lengths: []usize,
     senders: []usize,
@@ -334,8 +326,6 @@ test "a batch of 1, 2, 64 and 1000 messages gives what decrypting each alone giv
 
 test "a batch that accepts a message whose signature has one bit changed fails this test" {
     const gpa = testing.allocator;
-    // Each of the 512 bits of a signature, in a batch of 64 messages of
-    // which the 33rd has it changed.
     for (0..512) |bit| {
         var case: BatchCase = try .init(gpa, 1, 64, @truncate(bit));
         defer case.deinit(gpa);
@@ -362,8 +352,8 @@ test "a batch reports each kind of failure as decrypt does, and moves the ratche
     const gpa = testing.allocator;
     var case: BatchCase = try .init(gpa, 2, 40, 0x51);
     defer case.deinit(gpa);
-    // A bad version, a message cut short, a MAC changed under a valid
-    // signature, an index the session never had, and a buffer too small.
+    // A bad version, a message cut short and a MAC changed under a valid
+    // signature.
     case.buffers[3][0] = 4;
     case.lengths[5] = 80;
     {
@@ -372,14 +362,12 @@ test "a batch reports each kind of failure as decrypt does, and moves the ratche
         case.buffers[7][signed_length - 1] ^= 1;
         case.buffers[7][signed_length..][0..ed25519.signature_length].* = case.outbound[sender].signing_key.sign(case.buffers[7][0..signed_length]);
     }
-    // Message 9 from a session key at a later index: the batched and the
-    // single sessions of its sender start after it.
+    // Message 9's sessions start after it.
     const late_sender = case.senders[9];
     const late_key = case.outbound[late_sender].sessionKey();
     case.singles[late_sender] = try .init(&late_key);
     case.batched[late_sender] = case.singles[late_sender];
     try case.expectBatchMatches(gpa, true);
-    // And a buffer too small, which only the batch's own items can say.
     var out: [8]u8 = undefined;
     var items = [_]BatchItem{.{ .session = &case.batched[case.senders[0]], .message = case.message(0), .out = &out }};
     decryptBatch(&items);
@@ -421,7 +409,7 @@ test "two copies of one session order by their first index, and merge into the b
     defer full.deinit();
     var sent: [5]Sent = undefined;
     for (&sent) |*s| s.* = try send(&outbound, "message");
-    // The full copy has moved its latest ratchet past the other's start.
+    // Move the full copy's latest ratchet past the other's start.
     try expectReceived(&full, &sent[4], 4, "message");
     var later: InboundSession = try .import(&(try full.exportAt(3)));
     defer later.deinit();
@@ -436,8 +424,7 @@ test "two copies of one session order by their first index, and merge into the b
     try testing.expect(merged.is_verified);
     try expectReceived(&merged, &sent[1], 1, "message");
 
-    // Another session, the same session under another version, and a copy
-    // whose ratchet is not the session's are no copies of it.
+    // Neither another session, another version nor a forged ratchet is a copy.
     var other_outbound: OutboundSession = .generateDeterministic(@splat(11));
     defer other_outbound.deinit();
     var other: InboundSession = try .init(&other_outbound.sessionKey());
@@ -472,6 +459,48 @@ test "a session advanced to an index no longer decrypts what came before it" {
     try expectReceived(&inbound, &sent[2], 2, "message");
 }
 
+test "a session whose index wraps past 2^32 still advances, orders and merges" {
+    var outbound: OutboundSession = .generateDeterministic(@splat(13));
+    defer outbound.deinit();
+    outbound.ratchet.counter = 0xffff_fffe;
+    var full: InboundSession = try .init(&outbound.sessionKey());
+    defer full.deinit();
+    var sent: [5]Sent = undefined;
+    for (&sent) |*s| s.* = try send(&outbound, "message");
+    var before_wrap: InboundSession = try .import(&(try full.exportAt(0xffff_ffff)));
+    defer before_wrap.deinit();
+    var after_wrap: InboundSession = try .import(&(try full.exportAt(1)));
+    defer after_wrap.deinit();
+
+    // With the latest ratchet at the start, then past the wrap.
+    for (0..2) |_| {
+        for ([_]*const InboundSession{ &before_wrap, &after_wrap }) |later| {
+            try testing.expectEqual(.lt, full.order(later));
+            try testing.expectEqual(.gt, later.order(&full));
+            var merged = later.merge(&full).?;
+            defer merged.deinit();
+            try testing.expectEqual(0xffff_fffe, merged.firstKnownIndex());
+        }
+        try testing.expectEqual(.eq, full.order(&full));
+        try expectReceived(&full, &sent[4], 2, "message");
+    }
+
+    // Before the wrap, the latest ratchet past it stays.
+    full.advanceTo(0xffff_ffff);
+    try testing.expectEqual(0xffff_ffff, full.firstKnownIndex());
+    try testing.expectEqual(2, full.latest_ratchet.counter);
+    // Past the wrap, the messages before it are out of reach.
+    full.advanceTo(1);
+    try testing.expectEqual(1, full.firstKnownIndex());
+    var out: [256]u8 = undefined;
+    for (sent[0..3]) |*s| try testing.expectError(error.UnknownMessageIndex, full.decrypt(s.bytes(), &out));
+    try expectReceived(&full, &sent[3], 1, "message");
+    // An index from before the wrap is an earlier one.
+    full.advanceTo(0xffff_ffff);
+    try testing.expectEqual(1, full.firstKnownIndex());
+    try expectReceived(&full, &sent[3], 1, "message");
+}
+
 test "group sessions pickle in vodozemac's format as vodozemac does, byte for byte, and read its pickles" {
     var seed: [OutboundSession.seed_length]u8 = undefined;
     for (&seed, 0..) |*byte, i| byte.* = @truncate(i * 7 + 3);
@@ -500,7 +529,6 @@ test "group sessions pickle in vodozemac's format as vodozemac does, byte for by
     defer imported.deinit();
     try expectPickleJson(InboundSession, &imported, vodozemac.inbound_imported);
 
-    // What vodozemac wrote back reads as the sessions it came from.
     var copy: [2048]u8 = undefined;
     @memcpy(copy[0..vodozemac.group_v1.len], vodozemac.group_v1);
     var outbound_restored = try OutboundSession.unpickleJson(&vodozemac.key, copy[0..vodozemac.group_v1.len]);
@@ -512,7 +540,6 @@ test "group sessions pickle in vodozemac's format as vodozemac does, byte for by
     const sent = try send(&outbound_restored, "after the pickles");
     try expectReceived(&inbound_restored, &sent, 3, "after the pickles");
 
-    // A session vodozemac made gives the session key it reported.
     @memcpy(copy[0..vodozemac.group_native.len], vodozemac.group_native);
     var native = try OutboundSession.unpickleJson(&vodozemac.key, copy[0..vodozemac.group_native.len]);
     defer native.deinit();

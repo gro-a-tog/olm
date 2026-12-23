@@ -1,24 +1,8 @@
-//! Ed25519 (RFC 8032) over the 64-byte expanded secret keys that libolm
-//! stores: public keys, signatures and their verification, on
-//! `edwards.zig`.
-//!
-//! Signing takes the steps of std's private `Signer`
-//! (std/crypto/25519/ed25519.zig) with `edwards.mulBase`'s table.
-//! Verification accepts what ed25519-dalek's `verify_strict`, which
-//! vodozemac calls, accepts, and refuses the rest: a scalar s that is not
-//! canonical, a public key that is not canonical, not on the curve or of
-//! small order, an R of small order, and an R that is not the encoding of
-//! [s]B − [k]A. Since R is compared with the encoding of a point that the
-//! multiplication computed, which is canonical and on the curve, it needs
-//! no decoding of its own, and it is of small order exactly when it is one
-//! of the eight canonical encodings of such points.
-//!
-//! std's `Signature.verifyStrict` refuses only the two of those eight
-//! whose x is zero, so it accepts what the owner of a key with a part of
-//! small order can sign with an R of order 4 or 8, which dalek refuses.
-//! dalek accepts a public key whose y is not canonical and that is not of
-//! small order, which this refuses, as std does; no one can sign for such
-//! a key, since no one knows its discrete logarithm.
+//! Ed25519 (RFC 8032) over the 64-byte expanded secret keys that libolm stores,
+//! on `edwards.zig`. Signing takes the steps of std's private `Signer`.
+//! Verification accepts what ed25519-dalek's `verify_strict`, which vodozemac
+//! calls, accepts: unlike std's `verifyStrict`, it refuses every R of small
+//! order, not only the two whose x is zero.
 
 const std = @import("std");
 const Sha512 = std.crypto.hash.sha2.Sha512;
@@ -29,7 +13,6 @@ const Edwards25519 = edwards.Edwards25519;
 const Fe = @import("field.zig").Fe;
 
 /// The public key of a clamped scalar, or of one reduced modulo the order.
-/// The scalar comes by pointer, as `sign`'s key does.
 pub fn publicKey(secret_scalar: *const [32]u8) [32]u8 {
     return edwards.mulBase(secret_scalar.*).toBytes();
 }
@@ -75,10 +58,8 @@ const small_order_encodings = [8][32]u8{
     .{ 0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x85 },
 };
 
-/// Whether `r`, an R that verification compares with the encoding of a
-/// point it computed, names a point of small order, which dalek's
-/// `verify_strict` refuses as R, as std's `rejectLowOrder` refuses such a
-/// point.
+/// Whether `r` is the canonical encoding of a point of small order. R needs
+/// no other check, since it is compared with the encoding of a computed point.
 fn isSmallOrder(r: *const [32]u8) bool {
     for (&small_order_encodings) |encoding| {
         if (std.mem.eql(u8, &encoding, r)) return true;
@@ -86,10 +67,9 @@ fn isSmallOrder(r: *const [32]u8) bool {
     return false;
 }
 
-/// A public key decoded for verification: −A, which the verification
-/// adds, after checking that A is canonical, on the curve and not of
-/// small order, as std's `Signature.verifyStrict` checks it. Its layout is
-/// fixed, so that a caller can keep it as `decoded_length` bytes.
+/// A public key decoded for verification: −A, after checking that A is
+/// canonical, on the curve and not of small order. Its layout is fixed so
+/// that a caller can keep it as `decoded_length` bytes.
 pub const PublicKey = extern struct {
     bytes: [32]u8,
     neg_a: Edwards25519,
@@ -99,15 +79,15 @@ pub const PublicKey = extern struct {
     pub fn fromBytes(bytes: [32]u8) VerifyError!PublicKey {
         StdEdwards25519.rejectNonCanonical(bytes) catch return error.SignatureVerificationFailed;
         const a = Edwards25519.fromBytes(bytes) catch return error.SignatureVerificationFailed;
-        // std refuses a key whose x is zero, then one whose fourfold has an
-        // x of zero, which with it are the eight points of small order.
+        // The eight points of small order are those whose x, or whose
+        // fourfold's x, is zero.
         if (a.x.isZero() or a.dbl().dbl().x.isZero()) return error.SignatureVerificationFailed;
         return .{ .bytes = bytes, .neg_a = a.neg() };
     }
 };
 
-/// Checks `signature` over `msg` under `public_key` *IN VARIABLE TIME*:
-/// everything it reads is public.
+/// Checks `signature` over `msg` under `public_key` *IN VARIABLE TIME*,
+/// since everything it reads is public.
 pub fn verify(public_key: [32]u8, msg: []const u8, signature: [64]u8) VerifyError!void {
     return verifyWithKey(try .fromBytes(public_key), msg, signature);
 }
@@ -144,12 +124,10 @@ fn challenge(r: *const [32]u8, public_key: *const [32]u8, msg: []const u8) [32]u
     return scalar.reduce64(hram64);
 }
 
-/// A public key prepared for checking a batch of signatures: its bytes,
-/// and the comb of −A that `edwards.mulDoubleBaseComb` reads, so that each
-/// signature costs additions and four doublings where `verifyWithKey`
-/// doubles 253 times. The comb costs about as much to build as two
-/// signatures cost to check one by one, so it pays from the third on. Its
-/// layout is fixed, so that a caller can keep it as `batch_key_bytes`.
+/// A public key prepared for checking a batch of signatures: its bytes and
+/// the comb of −A. The comb costs about two single checks to build, so it pays
+/// from the third signature on. Its layout is fixed so that a caller can keep
+/// it as `batch_key_bytes`.
 pub const BatchKey = extern struct {
     bytes: [32]u8,
     neg_a: edwards.Comb,
@@ -165,23 +143,12 @@ pub const BatchKey = extern struct {
 const chunk_length = 64;
 
 /// Checks each signature of a batch under one key *IN VARIABLE TIME*, and
-/// sets `valid[i]` to whether `signatures[i]` over `msgs[i]` holds. It
-/// accepts and refuses exactly what `verifyWithKey` does, one by one: it
-/// refuses an R of small order, computes the same point [s]B − [k]A for
-/// each signature, and compares its encoding with R. Only the way
-/// differs: the comb, and one inversion for each 64 points by Montgomery's
-/// trick.
-///
-/// std's `Ed25519.verifyBatch` (std/crypto/25519/ed25519.zig) checks one
-/// random combination of all the signatures' equations instead, which
-/// costs less but cannot say which signature failed, and accepts a
-/// signature whose R its signer moved by a point of small order, as the
-/// cofactored equation it checks allows; a strict check, as vodozemac's,
-/// refuses it. This one says which, and agrees with the strict check on
-/// every input.
+/// sets `valid[i]` to whether `signatures[i]` over `msgs[i]` holds, exactly
+/// as `verifyWithKey` decides it. Unlike std's `Ed25519.verifyBatch`, it says
+/// which signature failed and refuses an R moved by a point of small order.
 pub fn verifyBatchWithKey(key: *const BatchKey, msgs: []const []const u8, signatures: []const *const [64]u8, valid: []bool) void {
-    std.lang.assert(msgs.len == signatures.len);
-    std.lang.assert(msgs.len == valid.len);
+    std.safety.assert(msgs.len == signatures.len);
+    std.safety.assert(msgs.len == valid.len);
     var start: usize = 0;
     while (start < msgs.len) : (start += chunk_length) {
         const end = @min(msgs.len, start + chunk_length);
@@ -224,8 +191,7 @@ fn verifyChunk(key: *const BatchKey, msgs: []const []const u8, signatures: []con
     }
 }
 
-/// `BatchKey` as bytes, for callers outside the kernel, as
-/// `hmac.state_bytes` keeps a MAC's state.
+/// `BatchKey` as bytes, for callers outside the kernel.
 pub const batch_key_bytes = struct {
     pub const length = @sizeOf(BatchKey);
     pub const alignment = @alignOf(BatchKey);
@@ -249,9 +215,8 @@ fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
     return bytes;
 }
 
-/// std's `verifyStrict`, which gives the kernel's verdict on every input
-/// but a signature with an R of order 4 or 8 that holds, which only the
-/// owner of a key with a part of small order can make.
+/// std's `verifyStrict`, which agrees with `verify` on every input but a
+/// valid signature with an R of order 4 or 8.
 fn stdVerify(public_key: [32]u8, msg: []const u8, signature: [64]u8) bool {
     const pk = Ed25519.PublicKey.fromBytes(public_key) catch return false;
     Ed25519.Signature.fromBytes(signature).verifyStrict(msg, pk) catch return false;
@@ -284,8 +249,6 @@ test "signatures match std's, and verification agrees with std's verifyStrict" {
         try testing.expectEqualSlices(u8, &(try theirs.sign(msg[0..msg_len], null)).toBytes(), &signature);
         try verify(public_key, msg[0..msg_len], signature);
 
-        // Each bit of the signature changed, in the first rounds, and the
-        // message.
         if (round < 4) for (0..512) |bit| {
             var changed = signature;
             changed[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
@@ -306,7 +269,7 @@ test "signatures match std's, and verification agrees with std's verifyStrict" {
 }
 
 test "verification refuses what std's refuses: small orders and encodings out of range" {
-    // The eight points of small order, canonical and not, as keys and as R.
+    // Points of small order and encodings out of range, as keys and as R.
     const small_order = [_][32]u8{
         hexToBytes("0100000000000000000000000000000000000000000000000000000000000000"),
         hexToBytes("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
@@ -336,8 +299,6 @@ test "verification refuses what std's refuses: small orders and encodings out of
         with_r[32..64].* = @splat(0);
         try expectSameVerdict(point, "message", with_r);
     }
-    // Keys and Rs at random: almost none are on the curve, half of those
-    // that are have a sign bit the other way.
     for (0..200) |_| {
         var bytes: [32]u8 = undefined;
         random.bytes(&bytes);
@@ -352,8 +313,7 @@ test "verification refuses what std's refuses: small orders and encodings out of
 /// `verifyWithKey` one by one.
 fn expectBatchAgrees(public_key: [32]u8, msgs: []const []const u8, signatures: []const [64]u8) !void {
     const key = PublicKey.fromBytes(public_key) catch {
-        // A key that `verify` refuses fails every signature; a batch never
-        // gets one, since its caller decodes the key first.
+        // A batch never gets such a key, since its caller decodes it first.
         for (msgs, signatures) |msg, signature| try testing.expectError(error.SignatureVerificationFailed, verify(public_key, msg, signature));
         return;
     };
@@ -381,8 +341,7 @@ test "a batch accepts and refuses each signature as verifyWithKey and std's veri
     scalar.clamp(expanded[0..32]);
     const public_key = publicKey(expanded[0..32]);
 
-    // 150 messages, so that the batch spans three chunks, each signed, and
-    // then spoiled in one way or another at random.
+    // 150 messages, so that the batch spans three chunks.
     var texts: [150][40]u8 = undefined;
     var msgs: [150][]const u8 = undefined;
     var signatures: [150][64]u8 = undefined;
@@ -440,14 +399,8 @@ test "the encodings of small order are the eight canonical encodings of points w
 }
 
 test "an R of small order is refused, one by one and in a batch, as vodozemac refuses it" {
-    // Signatures that the owner of a key with a part of order 8, aB + T,
-    // can make, from `craft` in `.audit/probes/crypto-review/ed25519/probe.zig`,
-    // with vodozemac 0.12.0's verdict on each, which is ed25519-dalek's
-    // `verify_strict`: an R of small order, [S]B − [k]A = −[k]T, which
-    // vodozemac refuses and std's `verifyStrict` accepts unless x is zero;
-    // an R with a part of small order that the equation without the
-    // cofactor holds for; and an R of prime order, which holds only when
-    // [k]T is the identity.
+    // Signatures that the owner of a key aB + T, with T of order 8, can make,
+    // with vodozemac 0.12.0's verdict on each.
     const mixed_order_key = hexToBytes("70800703461b8dcbf9a4a6661ef74b8f946a38ccda26da8f3a8a8f5fcd945766");
     const mixed_order_cases = [_]struct { msg: []const u8, signature: [64]u8, is_valid: bool }{
         .{ .msg = "taming-2-2-1", .signature = hexToBytes("0000000000000000000000000000000000000000000000000000000000000000dada7190bfe9476adc8e57e688494821c317b0d59335e16eeaf0ffe8d2b02b02"), .is_valid = false },

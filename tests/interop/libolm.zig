@@ -1,10 +1,7 @@
 //! Olm and Megolm between this library's Zig API and libolm 3.2.16's C API,
 //! each way: messages, keys and pickles that one writes, the other reads.
-//! Where both take the same random bytes, they must also write the same
-//! bytes, which shows the formats agree byte for byte.
-//!
-//! `zig build interop-libolm` runs it. Tests are named for the side that
-//! writes and the side that reads.
+//! Given the same random bytes, both must write the same bytes.
+//! `zig build interop-libolm` runs it.
 
 // zlinter-disable no_c_outside_ffi - calls libolm's C API, whose objects are memory the caller passes untyped
 
@@ -312,7 +309,6 @@ test "olm: pickles move between ours and libolm, and the sessions go on" {
     _ = try check(c.olm_unpickle_session(restored.ptr, "key", 3, repickled.ptr, repickled.len), restored.lastError());
     try testing.expectEqualStrings("skipped", try restored.decrypt(0, sent[1], &out));
 
-    // Accounts both ways.
     var account_pickle: [16384]u8 = undefined;
     const m = try check(c.olm_pickle_account(bob.ptr, "key", 3, &account_pickle, account_pickle.len), bob.lastError());
     var bob_account = try olm.Account.unpickle("key", account_pickle[0..m]);

@@ -1,17 +1,8 @@
-//! The cipher that Olm messages, Megolm messages and pickles share:
-//! AES-256 in CBC mode with PKCS #7 padding, and HMAC-SHA-256 truncated to
-//! eight bytes, under keys that HKDF-SHA-256 derives from one secret, as
-//! the specification's "Olm Authenticated Encryption" says and libolm's
-//! `_olm_cipher_aes_sha_256` does.
-//!
-//! The MAC covers what the caller asks it to, since each format puts its
-//! own header before the ciphertext.
-//!
-//! The calls are generic over who overwrites the stack after them
-//! (`stack.Clearing`): olm exports `With(.callee)`, whose calls each
-//! overwrite it once for all their primitives, and its own code calls
-//! `With(.caller)`, whose calls leave that to the public call that makes
-//! them.
+//! The cipher that Olm messages, Megolm messages and pickles share, per the
+//! specification's "Olm Authenticated Encryption": AES-256-CBC with PKCS #7
+//! padding and HMAC-SHA-256 truncated to 8 bytes, under keys that HKDF-SHA-256
+//! derives from one secret. `With(.caller)` leaves clearing the stack to the
+//! public call of olm that makes it.
 
 const std = @import("std");
 const stack = @import("crypto/stack.zig");
@@ -19,18 +10,16 @@ const aes_cbc = @import("crypto/aes_cbc.zig").With(.caller);
 const HmacSha256 = @import("crypto/hmac.zig").Hmac(.caller);
 const HkdfSha256 = @import("crypto/hmac.zig").Hkdf(.caller);
 
-/// The cipher with `clearing`. Its calls are inline, so that with `.callee`
-/// no frame of theirs holds a key above the stack they clear.
+/// The cipher with `clearing`. The calls are inline so that with `.callee` no
+/// frame of theirs holds a key above the stack they clear.
 pub fn With(comptime clearing: stack.Clearing) type {
     return struct {
-        /// The length of the truncated MAC that ends each message and
-        /// pickle.
+        /// The length of the truncated MAC that ends each message and pickle.
         pub const mac_length = 8;
-        /// The length of the whole MAC, which ends a message of version
-        /// `v2` (`message.Version`).
+        /// The length of the whole MAC, which ends a `v2` message.
         pub const full_mac_length = HmacSha256.mac_length;
 
-        /// The HKDF info of each use of the cipher.
+        /// The HKDF info for each use of the cipher.
         pub const info = struct {
             pub const olm = "OLM_KEYS";
             pub const megolm = "MEGOLM_KEYS";
@@ -45,8 +34,8 @@ pub fn With(comptime clearing: stack.Clearing) type {
             mac_key: [32]u8,
             iv: [16]u8,
 
-            /// Derives the keys with HKDF-SHA-256, an empty salt and
-            /// `context` as its info.
+            /// Derives the keys with HKDF-SHA-256, an empty salt and `context`
+            /// as the info.
             pub inline fn derive(secret: []const u8, context: []const u8) Keys {
                 return stack.call(clearing, .hash, deriveInner, .{ secret, context });
             }
@@ -99,9 +88,8 @@ pub fn With(comptime clearing: stack.Clearing) type {
                 return std.crypto.timing_safe.eql([mac_length]u8, authenticateInner(keys, data), mac.*);
             }
 
-            /// Whether `mac`, `mac_length` or `full_mac_length` bytes, is
-            /// the MAC of `data` of its length, compared in constant time.
-            /// Its length is public: the message's version fixes it.
+            /// Whether `mac`, `mac_length` or `full_mac_length` bytes, is the
+            /// MAC of `data`, compared in constant time. Its length is public.
             pub inline fn isAuthenticOfLength(keys: *const Keys, data: []const u8, mac: []const u8) bool {
                 return stack.call(clearing, .hash, isAuthenticOfLengthInner, .{ keys, data, mac });
             }
@@ -115,8 +103,8 @@ pub fn With(comptime clearing: stack.Clearing) type {
                 };
             }
 
-            /// Decrypts `ciphertext` into `plaintext`, which holds at least
-            /// as many bytes and may start at `ciphertext`, and returns the
+            /// Decrypts `ciphertext` into `plaintext`, which holds at least as
+            /// many bytes and may start at `ciphertext`. Returns the
             /// plaintext's length. Check the MAC first.
             pub inline fn decrypt(keys: *const Keys, plaintext: []u8, ciphertext: []const u8) DecryptError!usize {
                 return stack.call(clearing, .symmetric, decryptInner, .{ keys, plaintext, ciphertext });
@@ -131,20 +119,18 @@ pub fn With(comptime clearing: stack.Clearing) type {
             }
         };
 
-        /// The length of the ciphertext of `plaintext_length` bytes.
         pub fn ciphertextLength(plaintext_length: usize) usize {
             return aes_cbc.paddedLength(plaintext_length);
         }
 
-        /// The most bytes of plaintext a ciphertext of this length can
-        /// hold.
+        /// The most bytes of plaintext a ciphertext of this length can hold.
         pub fn maxPlaintextLength(ciphertext_length: usize) usize {
             return ciphertext_length;
         }
     };
 }
 
-/// The cipher as olm exports it, which the tests check.
+/// The cipher as olm exports it.
 const exported = With(.callee);
 
 test "Keys" {
@@ -169,7 +155,7 @@ test "each call with the keys stays within the stack it overwrites" {
     try stack.expectWithin(.hash, Keys.deriveInner, .{ "a message key", exported.info.megolm });
     var keys: Keys = .derive("a message key", exported.info.megolm);
     defer keys.deinit();
-    // Long enough for the wide decryption of every build of the kernel.
+    // Long enough for the wide decryption of every kernel build.
     const plaintext: [300]u8 = @splat('p');
     var ciphertext: [exported.ciphertextLength(plaintext.len)]u8 = undefined;
     try stack.expectWithin(.symmetric, Keys.encryptInner, .{ &keys, &ciphertext, &plaintext });

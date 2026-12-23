@@ -1,28 +1,22 @@
-//! X25519's scalar multiplication (RFC 7748), the Montgomery ladder of
-//! std's `Curve25519` (std/crypto/25519/curve25519.zig) on `field.zig`'s
-//! arithmetic, where it costs half as many instructions.
-//!
-//! The ladder takes the same steps and swaps for every scalar, and swaps
-//! with masks, so neither the secret's bits nor the point steer a branch
-//! or an address.
+//! X25519's scalar multiplication (RFC 7748): the Montgomery ladder of std's
+//! `Curve25519` on `field.zig`'s arithmetic, at half the instructions. The
+//! ladder swaps with masks, so neither the secret's bits nor the point steer
+//! a branch or an address.
 
 const std = @import("std");
 const Fe = @import("field.zig").Fe;
 const edwards = @import("edwards.zig");
 const IdentityElementError = std.crypto.errors.IdentityElementError;
 
-/// Multiplies the point whose u coordinate `public_key` encodes by the
-/// clamped `secret_key`, as std's `X25519.scalarmult` does, top bit of
-/// the point ignored and all.
+/// Same as std's `X25519.scalarmult`, including ignoring the top bit of
+/// `public_key`.
 pub fn scalarmult(secret_key: [32]u8, public_key: [32]u8) IdentityElementError![32]u8 {
     return ladder(Fe.fromBytes(public_key), &secret_key, 255);
 }
 
-/// Takes the secret key by pointer, as std's `scalar.clamp` takes the
-/// scalar, and clamps it into its own frame, which it zeroes on return, so
-/// that no copy of the scalar outlives the call. The loop reads the scalar
-/// from that frame: read through a pointer instead, it cost 8 instructions
-/// a step more in a release-fast build for a baseline processor.
+/// Clamps the secret key into its own frame, which it zeroes on return, so
+/// that no copy of the scalar outlives the call. Reading the scalar through
+/// the pointer in the loop costs 8 more instructions a step.
 fn ladder(x1: Fe, secret_key: *const [32]u8, comptime bits: usize) IdentityElementError![32]u8 {
     var s = secret_key.*;
     defer std.crypto.secureZero(u8, &s);
@@ -53,18 +47,15 @@ fn ladder(x1: Fe, secret_key: *const [32]u8, comptime bits: usize) IdentityEleme
     }
     Fe.cSwap2(&x2, &x3, &z2, &z3, swap);
     const x = x2.mul(z2.invert());
-    // Whether the result is the identity depends on the point alone, which
-    // then has a small order, and the caller learns it from the error.
+    // Whether the result is the identity depends on the public point alone.
     var is_identity = x.isZero();
     std.crypto.timing_safe.declassify(&is_identity);
     if (is_identity) return error.IdentityElement;
     return x.toBytes();
 }
 
-/// The X25519 public key of `secret_key`, as std's
-/// `X25519.recoverPublicKey` makes it, by way of Edwards25519: the clamped
-/// scalar times B from `edwards.mulBase`'s table, mapped to its Montgomery
-/// u = (1 + y) / (1 − y).
+/// Same as std's `X25519.recoverPublicKey`, by way of Edwards25519's
+/// `mulBase` and the map u = (1 + y) / (1 − y).
 pub fn recoverPublicKey(secret_key: [32]u8) [32]u8 {
     var s = secret_key;
     defer std.crypto.secureZero(u8, &s);
@@ -85,7 +76,7 @@ test "scalarmult gives std's shared secrets, for keys off the curve too" {
         var public: [32]u8 = undefined;
         random.bytes(&secret);
         random.bytes(&public);
-        // A u of p or more, and a set top bit, now and then.
+        // A u of p or more, and a set top bit.
         if (round % 8 == 1) public[31] |= 0x80;
         if (round % 8 == 2) public = @splat(0xff);
         const theirs = X25519.scalarmult(secret, public);
@@ -96,7 +87,7 @@ test "scalarmult gives std's shared secrets, for keys off the curve too" {
             try testing.expectError(err, ours);
         }
     }
-    // A point of small order gives the identity: u = 0 and u = 1.
+    // Points of small order: u = 0 and u = 1.
     var zero: [32]u8 = @splat(0);
     try testing.expectError(error.IdentityElement, scalarmult(@splat(0x42), zero));
     zero[0] = 1;
@@ -118,7 +109,6 @@ test "RFC 7748, section 6.1: both shared secrets" {
 }
 
 test "RFC 7748, section 5.2: both vectors, the second with u's top bit set, and one iteration" {
-    // std/crypto/25519/x25519.zig tests the same three.
     const vectors = [_][3][]const u8{
         .{
             "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",

@@ -1,31 +1,8 @@
-//! AES-256 in software and in constant time, for a build of the kernel
-//! whose processor has no AES instructions: std's software AES
-//! (std/crypto/aes/soft.zig) as it runs when std protects it, cut to
-//! AES-256 and to its bitsliced blocks (`aes_bitsliced.zig`).
-//!
-//! std chooses that protection by the root module's
-//! `std.options.side_channels_mitigations`, which a program that imports
-//! olm sets for itself. Even under the default, `.medium`, std reads a
-//! table at an address made from the key while it sets a key up: its key
-//! expansion takes the S-box from `sbox_lookup`, which, with the 128-byte
-//! cache line std assumes on x86-64 and AArch64, is one read of the whole
-//! S-box at the key's index, and `AesDecryptCtx.initFromEnc` inverts the
-//! expanded key with the S-box and the decryption tables, although the
-//! protected decryption reads only the packed forward keys.
-//!
-//! So this copy departs from std in these places, and nowhere else:
-//!
-//! - It is always protected, whatever the root module's options: blocks go
-//!   through the bitsliced rounds, and std's table rounds and unprotected
-//!   paths are left out.
-//! - `KeySchedule.expandKey` takes SubWord from `subWord`, which runs the
-//!   bitsliced S-box's circuit over the four bytes of the word, where std
-//!   reads `sbox_key_schedule` through `sbox_lookup`.
-//! - The contexts hold only the packed keys, which is all the bitsliced
-//!   rounds read, and `AesDecryptCtx.initFromEnc` copies them, where std
-//!   also keeps the expanded key and inverts it.
-//! - AES-128, `BlockVec`, `xor` and `xorWide` are left out, since nothing
-//!   in the kernel uses them.
+//! AES-256 in constant time for a kernel build without AES instructions: std's
+//! software AES cut to AES-256 and its bitsliced rounds. Unlike std, whose key
+//! setup reads the S-box at an index made from the key, `expandKey` computes
+//! SubWord with the bitsliced S-box, and blocks always take the bitsliced
+//! rounds, whatever the root module's options.
 
 const std = @import("std");
 const mem = std.mem;
@@ -67,7 +44,7 @@ pub const Block = struct {
 };
 
 fn KeySchedule(comptime Aes: type) type {
-    comptime std.lang.assert(Aes.rounds == 14);
+    comptime std.safety.assert(Aes.rounds == 14);
     const key_length = Aes.key_bits / 8;
     const rounds = Aes.rounds;
 
@@ -102,11 +79,9 @@ fn KeySchedule(comptime Aes: type) type {
     };
 }
 
-/// The S-box applied to each byte of `w`, what std's `subw` takes from
-/// `sbox_lookup`, computed by the circuit of the bitsliced S-box, so that
-/// no address depends on `w`. The circuit works on each bit of its eight
-/// bit planes alike, so plane `j` holds bit `j` of each of the four bytes
-/// at that byte's lowest bit, and the four go through it at once.
+/// The S-box applied to each byte of `w`, by the bitsliced S-box's circuit so
+/// that no address depends on `w`. Plane `j` holds bit `j` of each byte, at
+/// that byte's lowest bit.
 fn subWord(w: u32) u32 {
     const Batch = bitsliced.Batch(1);
     const low_bits: u32 = 0x01010101;
@@ -153,7 +128,7 @@ fn bitslicedOperation(
 
 /// A context to perform encryption using the standard AES key schedule.
 pub fn AesEncryptCtx(comptime Aes: type) type {
-    comptime std.lang.assert(Aes == Aes256);
+    comptime std.safety.assert(Aes == Aes256);
     const rounds = Aes.rounds;
 
     return struct {
@@ -182,7 +157,7 @@ pub fn AesEncryptCtx(comptime Aes: type) type {
 
 /// A context to perform decryption using the standard AES key schedule.
 pub fn AesDecryptCtx(comptime Aes: type) type {
-    comptime std.lang.assert(Aes == Aes256);
+    comptime std.safety.assert(Aes == Aes256);
     const rounds = Aes.rounds;
 
     return struct {
@@ -250,8 +225,8 @@ const powx = init: {
     break :init array;
 };
 
-// Multiply a and b as GF(2) polynomials modulo poly. Only `powx` and the
-// tests call it, while compiling: it branches on its operands.
+// Multiply a and b as GF(2) polynomials modulo poly. It branches on its
+// operands, so only comptime code calls it.
 fn mul(a: u8, b: u8) u8 {
     @setEvalBranchQuota(30000);
 
@@ -301,8 +276,7 @@ test "subWord is FIPS 197's S-box on every byte of the word" {
     for (0..256) |x| {
         const b: u8 = @intCast(x);
         const s: u32 = reference_sbox[b];
-        // The byte at each place of the word, with a different byte beside
-        // it, so that a mix-up of the places shows.
+        // Other bytes beside it, so that a mix-up of places shows.
         const others: u32 = 0x5a_3c_f0_0f;
         inline for (0..4) |place| {
             const shift: u5 = 8 * place;
@@ -334,8 +308,7 @@ test "AES-256 encrypts and decrypts as FIPS 197, appendix C.3, says, and as std'
     Aes256.initDec(key).decrypt(&decrypted, &ciphertext);
     try testing.expectEqualSlices(u8, &plaintext, &decrypted);
 
-    // More blocks than a batch holds, under keys whose schedules reach
-    // every byte of the S-box, against std's AES.
+    // More blocks than a batch holds, under random keys.
     var prng: std.Random.DefaultPrng = .init(0xae5);
     const random = prng.random();
     for (0..64) |_| {

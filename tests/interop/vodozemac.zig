@@ -1,29 +1,12 @@
-//! The parts of olm's Zig API that libolm's C API lacks, exported for the
-//! test against vodozemac (`bench/vodozemac/src/bin/interop/`), which drives
-//! libolm's C API (`src/c.zig`) and these side by side. `zig build
-//! interop-vodozemac` builds this file as a static library beside the C
-//! library and links both into the test. Nothing installs it, and it is no
-//! part of olm's API: the owner said on 2026-12-15 that the new parts need
-//! no C API yet.
-//!
-//! The exports are written as `src/c.zig` writes libolm's, after Zig's own
-//! libc (lib/c/string.zig): Zig types for C's, and a pointer and a length
-//! made into a slice at the edge. Each value is one of olm's, in memory the
-//! caller provides: `interop_<value>_size()` bytes, aligned to
-//! `value_alignment`. A call writes it whole, as Zig assigns it. A call that
-//! can fail returns null, or the name of its error as `@errorName` gives it,
-//! which the test compares with the error it expects. A version is passed as
-//! the number vodozemac's `SessionConfig::version()` gives, 1 or 2. Where a
-//! call takes its random bytes as an optional seed, null draws them from
-//! an `std.Io`, so that the test reaches both forms of the call.
-//!
-//! A part is added in two places: a section here that exports what its
-//! check needs, with each value it holds named in the `comptime` block that
-//! exports the calls every value has, and a module in
-//! `bench/vodozemac/src/bin/interop/` with its checks, which `main.rs`
-//! lists. `zig.rs` there declares these exports for Rust.
+//! The parts of olm's Zig API that libolm's C API lacks, exported for the test
+//! against vodozemac (`bench/vodozemac/src/bin/interop/`) and no part of olm's
+//! API. Each value lives in memory the caller provides,
+//! `interop_<value>_size()` bytes aligned to `value_alignment`. A call that can
+//! fail returns null or its error's `@errorName`. A version is 1 or 2, as
+//! vodozemac's `SessionConfig::version()` numbers it, and a null seed draws the
+//! random bytes from an `std.Io`.
 
-// zlinter-disable function_naming - exports for vodozemac's test, a Rust program, under C's names; each takes its values as typed pointers, so none of the raw C that no_c_outside_ffi flags is here
+// zlinter-disable function_naming - exports under C's names for vodozemac's test, a Rust program
 
 const std = @import("std");
 const olm = @import("olm");
@@ -50,8 +33,8 @@ comptime {
     exportValue("megolm_inbound", InboundSession);
 }
 
-/// Exports the calls every value has, with `@export`, as Zig's libc
-/// exports its functions (`symbol` in lib/c.zig).
+/// Exports the calls every value has, as Zig's libc exports its functions
+/// (`symbol` in lib/c.zig).
 fn exportValue(comptime name: []const u8, comptime T: type) void {
     if (@alignOf(T) > value_alignment) @compileError(name ++ " needs more alignment than the test gives it");
     const Exports = struct {
@@ -157,9 +140,8 @@ export fn interop_session_create_inbound(
     return null;
 }
 
-/// Sets the version a session speaks, as a Zig caller may set the field, so
-/// that the test can write a message of the other version under the same
-/// keys.
+/// Sets the version a session speaks, so that the test can write a message
+/// of the other version under the same keys.
 export fn interop_session_set_version(session: *Session, version_number: u8) void {
     session.version = version(version_number);
 }
@@ -369,10 +351,9 @@ comptime {
     exportJsonPickle("megolm_inbound", InboundSession);
 }
 
-/// Exports `pickledJsonLength`, `pickleJson` and `unpickleJson` of `T`, as
-/// `exportValue` exports the calls every value has. The key is the 32
-/// bytes vodozemac's `encrypt` takes, and `unpickle_json` decrypts the
-/// pickle in place, as `unpickleJson` does.
+/// Exports `pickledJsonLength`, `pickleJson` and `unpickleJson` of `T`. The
+/// key is the 32 bytes vodozemac's `encrypt` takes, and `unpickle_json`
+/// decrypts the pickle in place.
 fn exportJsonPickle(comptime name: []const u8, comptime T: type) void {
     const Exports = struct {
         fn pickledLength(value: *const T) callconv(.c) usize {

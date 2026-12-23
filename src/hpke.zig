@@ -1,52 +1,8 @@
-//! HPKE, RFC 9180's hybrid public key encryption, with which MSC4108,
-//! logging in with a QR code, builds its secure channel as MSC4388 has it,
-//! byte for byte as vodozemac's `hpke` module does: base mode with
-//! DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305, and a
-//! context for the answers.
-//!
-//! The device that shows the QR code, device G, is RFC 9180's recipient: it
-//! generates a `KeyPair`, whose public key the code holds. The device that
-//! scans it, device S, is the sender: `Channel.initSender` encapsulates a
-//! fresh ephemeral key to G's key, and the channel's first `seal` goes with
-//! its `encapsulated_key` in an `InitialMessage`. `Channel.initRecipient`
-//! decapsulates it with G's key pair, which it uses up, and G opens that
-//! first ciphertext, discarding the channel if it does not open.
-//!
-//! RFC 9180's context seals one way only, from S to G. The other way has a
-//! context of its own, which both derive as RFC 9458 §4.4 derives Oblivious
-//! HTTP's response keys: 32 bytes exported under "{prefix}_RESPONSE",
-//! HKDF-SHA256 salted with the encapsulated key and a random 32-byte
-//! response nonce, and its expansions "key" and "nonce". G draws the nonce
-//! when it opens its channel, which seals to S at once, and its first
-//! `seal` goes with its `response_nonce` in an `InitialResponse`. S's
-//! channel opens nothing until `acceptResponse` mixes that nonce in. Both
-//! export the two bytes of a `CheckCode` under "{prefix}_CHECKCODE"
-//! followed by G's public key and S's, which the user compares out of band.
-//!
-//! std has X25519, HKDF and ChaCha20-Poly1305 but no HPKE, so this file
-//! builds RFC 9180's labeled KDF, its DHKEM, its key schedule and its
-//! encryption context on them. The KEM is shaped as std's KEMs are
-//! (`encapsDeterministic`, `decaps` and `EncapsulatedSecret`,
-//! std/crypto/hybrid_kem.zig), and `initSender` and `initSenderDeterministic`
-//! draw or take the ephemeral key's random bytes as their `encaps` and
-//! `encapsDeterministic` do. The labeled expansion is std's
-//! `hkdfExpandLabel` (std/crypto/tls.zig). `KeyPair` is std's X25519 key
-//! pair (std/crypto/25519/x25519.zig) with its secret key optional, taken
-//! out once as `std.Io.Future` (std/Io.zig) takes out its future, so that
-//! a second channel from it fails. A context's nonce is its base nonce XOR
-//! its big-endian sequence number, a u64 as the `hpke` crate under
-//! vodozemac counts it: once the message of the last number has gone,
-//! sealing and opening fail.
-//!
-//! Nothing allocates: ciphertexts and plaintexts go into the caller's
-//! buffers, and the messages are plain values that the caller fills from
-//! the channel and encodes. The application's info prefix is read only
-//! while a channel is opened.
-//!
-//! Each call that handles a secret overwrites the stack after it
-//! (`crypto/stack.zig`), std's AEAD and HKDF frames with olm's own: it is
-//! inline, and does its work in a function of the same name ending in
-//! `Inner`, which the other calls here call.
+//! HPKE (RFC 9180) base mode with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and
+//! ChaCha20-Poly1305: the secure channel of QR code login in MSC4388, byte for
+//! byte as vodozemac's `hpke` module. Device S seals to the public key in
+//! device G's QR code, and G answers under a response context derived as RFC
+//! 9458 §4.4 derives Oblivious HTTP's.
 
 const std = @import("std");
 const stack = @import("crypto/stack.zig");
@@ -60,7 +16,7 @@ const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 pub const public_length = x25519.public_length;
 pub const secret_length = x25519.secret_length;
 /// The random bytes a key pair is derived from, as RFC 9180's
-/// `DeriveKeyPair` takes them and the `hpke` crate draws them.
+/// `DeriveKeyPair` takes them.
 pub const seed_length = 32;
 /// The length of an `InitialResponse`'s random nonce: the longer of the
 /// AEAD's key and nonce, as RFC 9458 §4.4 sets it.
@@ -71,11 +27,9 @@ pub const tag_length = Aead.tag_length;
 pub const default_info_prefix = "MATRIX_QR_CODE_LOGIN";
 
 pub const Options = struct {
-    /// The application's info, which separates its secrets from those of
-    /// any other use: HPKE's `info`, and the start of the info under which
-    /// the response's secret and the check code are exported, as
-    /// vodozemac's `with_info` takes it. Read only while the channel is
-    /// opened.
+    /// The application's info: HPKE's `info`, and the start of the info under
+    /// which the response's secret and the check code are exported, as
+    /// vodozemac's `with_info` takes it. Read only while the channel is opened.
     info_prefix: []const u8 = default_info_prefix,
 };
 
@@ -100,8 +54,8 @@ pub const DecodeError = base64.DecodeError || base64.PaddingError || error{
     NoSpaceLeft,
 };
 
-/// A check code, which both sides of a channel derive and the user
-/// compares out of band, as MSC4108 and MSC4388 confirm a channel.
+/// A code that both sides of a channel derive and the user compares out of
+/// band.
 pub const CheckCode = struct {
     bytes: [2]u8,
 
@@ -136,9 +90,8 @@ const mode_base = 0x00;
 
 const prk_length = HkdfSha256.prk_length;
 
-/// RFC 9180's `LabeledExtract`: HKDF-SHA256's extraction from the version,
-/// `suite`, `label` and `ikm` in turn, fed to the MAC as std's
-/// `Hkdf.extractInit` lets them come.
+/// RFC 9180's `LabeledExtract`, feeding the version, `suite`, `label` and
+/// `ikm` to the MAC in turn.
 fn labeledExtract(salt: []const u8, suite: []const u8, label: []const u8, ikm: []const u8) [prk_length]u8 {
     var state: HmacSha256 = .init(salt);
     defer state.deinit();
@@ -149,14 +102,11 @@ fn labeledExtract(salt: []const u8, suite: []const u8, label: []const u8, ikm: [
     return state.finalResult();
 }
 
-/// RFC 9180's `LabeledExpand` of one block, which is all this suite
-/// expands: HKDF-SHA256's expansion of `prk` under the length, the version,
-/// `suite`, `label` and the parts of `info` in turn, as std's
-/// `hkdfExpandLabel` labels its expansion, with the parts fed to the MAC
-/// one by one rather than copied into a buffer, so that the caller's info
-/// prefix has no bound.
+/// RFC 9180's `LabeledExpand` of at most one block, all this suite needs.
+/// The parts of `info` go to the MAC one by one, so the caller's info prefix
+/// has no bound.
 fn labeledExpand(comptime length: usize, prk: *const [prk_length]u8, suite: []const u8, label: []const u8, info: []const []const u8) [length]u8 {
-    comptime std.lang.assert(length <= HmacSha256.mac_length);
+    comptime std.safety.assert(length <= HmacSha256.mac_length);
     var state: HmacSha256 = .init(prk);
     defer state.deinit();
     var length_bytes: [2]u8 = undefined;
@@ -174,9 +124,9 @@ fn labeledExpand(comptime length: usize, prk: *const [prk_length]u8, suite: []co
 
 // RFC 9180's DHKEM(X25519, HKDF-SHA256) (§4.1).
 
-/// RFC 9180's `DeriveKeyPair` for X25519 (§7.1.3), by which the `hpke`
-/// crate makes every key pair from random bytes. The secret key is kept as
-/// derived; X25519 clamps it when it multiplies.
+/// RFC 9180's `DeriveKeyPair` for X25519 (§7.1.3), as the `hpke` crate
+/// makes every key pair. The secret key is kept as derived; X25519 clamps it
+/// when it multiplies.
 fn deriveKeyPair(seed: *const [seed_length]u8) x25519.KeyPair {
     var prk = labeledExtract("", kem_suite_id, "dkp_prk", seed);
     defer std.crypto.secureZero(u8, &prk);
@@ -202,8 +152,7 @@ const EncapsulatedSecret = struct {
 };
 
 /// RFC 9180's `Encap`, with the ephemeral key pair derived from `seed`.
-/// Fails for a recipient key of small order, which makes the
-/// Diffie-Hellman result zero.
+/// Fails for a recipient key of small order.
 fn encapsDeterministic(seed: *const [seed_length]u8, recipient_public_key: *const [public_length]u8) IdentityElementError!EncapsulatedSecret {
     var ephemeral = deriveKeyPair(seed);
     defer std.crypto.secureZero(u8, &ephemeral.secret_key);
@@ -224,9 +173,8 @@ fn decaps(secret_key: *const [secret_length]u8, public_key: *const [public_lengt
 
 // RFC 9180's key schedule (§5.1) and encryption context (§5.2).
 
-/// RFC 9180's encryption context in one direction, which seals or opens:
-/// the AEAD's key, the base nonce, and the sequence number of the next
-/// message.
+/// RFC 9180's encryption context in one direction: the AEAD's key, the base
+/// nonce, and the next message's sequence number.
 const Context = struct {
     key: [Aead.key_length]u8,
     base_nonce: [Aead.nonce_length]u8,
@@ -255,7 +203,7 @@ const Context = struct {
     /// Seals `plaintext` into `ciphertext`, which holds
     /// `ciphertextLength(plaintext.len)` bytes.
     fn seal(context: *Context, ciphertext: []u8, plaintext: []const u8, aad: []const u8) error{MessageLimitReached}!void {
-        std.lang.assert(ciphertext.len == ciphertextLength(plaintext.len));
+        std.safety.assert(ciphertext.len == ciphertextLength(plaintext.len));
         if (context.is_exhausted) return error.MessageLimitReached;
         Aead.encrypt(ciphertext[0..plaintext.len], ciphertext[plaintext.len..][0..tag_length], plaintext, aad, context.computeNonce(), context.key);
         context.incrementSequence();
@@ -268,7 +216,7 @@ const Context = struct {
         if (context.is_exhausted) return error.MessageLimitReached;
         if (ciphertext.len < tag_length) return error.AuthenticationFailed;
         const n = ciphertext.len - tag_length;
-        std.lang.assert(plaintext.len == n);
+        std.safety.assert(plaintext.len == n);
         try Aead.decrypt(plaintext, ciphertext[0..n], ciphertext[n..][0..tag_length].*, aad, context.computeNonce(), context.key);
         context.incrementSequence();
     }
@@ -315,9 +263,8 @@ fn exportResponseSecret(exporter_secret: *const [prk_length]u8, info_prefix: []c
 
 /// The context of the recipient's answers, as vodozemac's
 /// `create_response_context` derives it after RFC 9458 §4.4: HKDF-SHA256 of
-/// the response's secret, salted with the encapsulated key and the
-/// response nonce, and its expansions "key" and "nonce" as the AEAD's key
-/// and base nonce.
+/// the response's secret, salted with the encapsulated key and the response
+/// nonce, expanded under "key" and "nonce".
 fn deriveResponseContext(
     response_secret: *const [Aead.key_length]u8,
     encapsulated_key: *const [public_length]u8,
@@ -351,11 +298,10 @@ fn deriveCheckCode(
 pub const KeyPair = struct {
     public_key: [public_length]u8,
     /// The secret key, until `Channel.initRecipient` takes it out, and null
-    /// after, as `std.Io.Future`'s future is null once awaited.
+    /// after.
     secret_key: ?[secret_length]u8,
 
-    /// The key pair RFC 9180's `DeriveKeyPair` derives from `seed`, as the
-    /// `hpke` crate derives one from its random bytes.
+    /// The key pair RFC 9180's `DeriveKeyPair` derives from `seed`.
     ///
     /// Except in tests, applications should generally call `generate()`
     /// instead.
@@ -406,8 +352,7 @@ pub const Channel = struct {
     /// `InitialMessage` carries.
     encapsulated_key: [public_length]u8,
     /// The nonce of the response context, which the `InitialResponse`
-    /// carries: the recipient's, drawn when it opens its channel, and the
-    /// one the sender accepts. Zero at the sender until then.
+    /// carries. Zero at the sender until it accepts the response.
     response_nonce: [response_nonce_length]u8,
     /// The context that seals what this end sends: RFC 9180's at the
     /// sender, and the response context at the recipient.
@@ -421,13 +366,10 @@ pub const Channel = struct {
     response_secret: [Aead.key_length]u8,
     check_code: CheckCode,
 
-    /// Opens device S's end of a channel to device G, whose public key is
-    /// `their_public_key`: RFC 9180's `SetupBaseS`, which encapsulates a
-    /// shared secret to it under an ephemeral key derived from `io`'s
-    /// random bytes. Its first `seal` is the ciphertext of the
-    /// `InitialMessage`, which carries its `encapsulated_key`. Fails for a
-    /// key of small order, which would make the shared secret known to
-    /// anyone.
+    /// Opens device S's end of a channel to device G's `their_public_key`:
+    /// RFC 9180's `SetupBaseS`, with an ephemeral key drawn from `io`. The
+    /// first `seal` gives the `InitialMessage`'s ciphertext. Fails for a key
+    /// of small order.
     pub inline fn initSender(io: std.Io, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
         return stack.callThenBurn(.curve, initSenderInner, .{ io, their_public_key, options });
     }
@@ -439,8 +381,7 @@ pub const Channel = struct {
         return initSenderDeterministicInner(seed, their_public_key, options);
     }
 
-    /// `initSender` with the random bytes of the ephemeral key given, from
-    /// which it is derived as the `hpke` crate derives it.
+    /// `initSender` with the random bytes of the ephemeral key given.
     ///
     /// Except in tests, applications should generally call `initSender()`
     /// instead.
@@ -468,14 +409,12 @@ pub const Channel = struct {
         KeyPairAlreadyUsed,
     };
 
-    /// Opens device G's end of the channel that device S opened to `pair`'s
-    /// public key, from the `encapsulated_key` of S's `InitialMessage`:
-    /// RFC 9180's `SetupBaseR`, and the response context under a nonce
-    /// drawn from `io`. It takes `pair`'s secret key out, whether or not
-    /// the channel opens, so that the key pair makes no second channel.
-    /// Open the `InitialMessage`'s ciphertext next, and discard the channel
-    /// if that fails. Its first `seal` is the ciphertext of the
-    /// `InitialResponse`, which carries its `response_nonce`.
+    /// Opens device G's end of the channel from the `encapsulated_key` of S's
+    /// `InitialMessage`: RFC 9180's `SetupBaseR`, and the response context
+    /// under a nonce drawn from `io`. It takes `pair`'s secret key out whether
+    /// or not the channel opens. Open the `InitialMessage`'s ciphertext next,
+    /// and discard the channel if that fails. The first `seal` gives the
+    /// `InitialResponse`'s ciphertext.
     pub inline fn initRecipient(io: std.Io, pair: *KeyPair, encapsulated_key: [public_length]u8, options: Options) InitRecipientError!Channel {
         return stack.callThenBurn(.curve, initRecipientInner, .{ io, pair, encapsulated_key, options });
     }
@@ -641,9 +580,8 @@ pub const InitialMessage = struct {
     }
 };
 
-/// Device G's answer: the response nonce from which, with RFC 9180's
-/// context, both ends derive the response context, and the first
-/// ciphertext under it. As bytes, the nonce and then the ciphertext.
+/// Device G's answer: the response nonce and the first ciphertext under the
+/// response context. As bytes, the nonce and then the ciphertext.
 pub const InitialResponse = struct {
     response_nonce: [response_nonce_length]u8,
     ciphertext: []const u8,
@@ -890,15 +828,14 @@ test "messages decode and encode again as vodozemac's own tests have them" {
     try testing.expectEqualStrings(vodozemac_messages.message, try message.encode(&encoded));
     try testing.expectError(error.MessageIncomplete, Message.decode("", &buffer));
 
-    // As bytes, the key or nonce and then the ciphertext, and a message of
-    // just the 32 bytes has an empty ciphertext, as vodozemac's has.
+    // A message of just the 32 bytes has an empty ciphertext, as vodozemac's
+    // has.
     const bytes = try initial_message.toBytes(&encoded);
     try testing.expectEqualSlices(u8, &initial_message.encapsulated_key, bytes[0..32]);
     try testing.expectEqualSlices(u8, initial_message.ciphertext, bytes[32..]);
     try testing.expectEqual(0, (try InitialResponse.fromBytes(bytes[0..32])).ciphertext.len);
     try testing.expectError(error.MessageIncomplete, InitialResponse.fromBytes(bytes[0..31]));
 
-    // Padded base64 is read as well; a wrong character or length is not.
     const padded = vodozemac_messages.initial_message ++ "=";
     try testing.expectEqualDeep(initial_message.ciphertext, (try InitialMessage.decode(padded, &buffer)).ciphertext);
     try testing.expectError(error.InvalidCharacter, Message.decode("ZmtS*dzM", &buffer));
@@ -1004,8 +941,6 @@ test "a key pair opens one channel, and a second from it fails" {
     try testing.expectEqual(null, bob.secret_key);
     try testing.expectError(error.KeyPairAlreadyUsed, Channel.initRecipient(io, &bob, alice.encapsulated_key, .{}));
 
-    // A key pair whose channel failed to open is used up too, and so is one
-    // that is deinitialized.
     var carol: KeyPair = .generate(io);
     defer carol.deinit();
     try testing.expectError(error.IdentityElement, Channel.initRecipient(io, &carol, @splat(0), .{}));
@@ -1139,17 +1074,13 @@ test "a context ends after the last sequence number, as the hpke crate's does" {
     try testing.expectError(error.MessageLimitReached, pair.alice.seal("more", "", &ciphertext));
     try testing.expectEqualStrings("last", try pair.bob.open(sealed, "", &out));
     try testing.expectError(error.MessageLimitReached, pair.bob.open(sealed, "", &out));
-    // The other direction goes on.
     const back = try pair.bob.seal("back", "", &ciphertext);
     try testing.expectEqualStrings("back", try pair.alice.open(back, "", &out));
 }
 
 test "the check code and the response's keys are derived as vodozemac derives them" {
     // From std's HKDF-SHA256 and ChaCha20-Poly1305, with RFC 9180's labels
-    // written out: the check code is exported under the prefix,
-    // "_CHECKCODE", G's key and S's key, and the response is sealed under
-    // the key and nonce that HKDF expands from the secret exported under
-    // "{prefix}_RESPONSE", salted with the encapsulated key and the nonce.
+    // written out.
     const prefix = "foobar";
     const StdHkdf = std.crypto.kdf.hkdf.HkdfSha256;
     const seed: [seed_length]u8 = @splat(0x24);
@@ -1204,11 +1135,9 @@ test "both sides must use the same info prefix" {
     try testing.expectError(error.AuthenticationFailed, bob.open(sealed, "", &out));
 }
 
-/// An exchange with vodozemac 0.12.0, captured from a run of a program on
-/// it against a program on this library, each the other's peer: what
-/// vodozemac sent, and what this library sent with these seeds and nonce,
-/// each of which vodozemac opened to the plaintext the test names, with
-/// the check codes vodozemac showed. Each side is replayed here.
+/// An exchange with vodozemac 0.12.0: what it sent, and what this library
+/// sent with these seeds and nonce, which vodozemac opened, with the check
+/// codes vodozemac showed.
 const vodozemac_exchange = struct {
     /// vodozemac's sender to this library's recipient.
     const to_us = struct {

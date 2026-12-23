@@ -1,47 +1,8 @@
-//! ECIES, the integrated encryption scheme on which the first version of
-//! MSC4108, logging in with a QR code, builds its secure channel: X25519,
-//! HKDF-SHA-512 and ChaCha20-Poly1305, byte for byte as vodozemac's `ecies`
-//! module has it.
-//!
-//! The device that shows the QR code, device G, generates a `KeyPair` and
-//! shows its public key. The device that scans it, device S, opens a
-//! `Channel` to that key with `Channel.initOutbound`, which makes an
-//! ephemeral key for the one channel, and sends the channel's `publicKey`
-//! with its first ciphertext in an `InitialMessage`. Device G opens its
-//! side with `Channel.initInbound`, which uses its key pair up, and
-//! decrypts that ciphertext. If it does not decrypt, G discards the
-//! channel.
-//!
-//! HKDF-SHA-512 of the X25519 shared secret, with an empty salt, gives each
-//! direction its key, under the info "{prefix}_ENCKEY_S|{Gp}|{Sp}" for what
-//! S sends and "..._ENCKEY_G|..." for what G sends, with both public keys in
-//! base64, and the two bytes of the `CheckCode` under
-//! "{prefix}_CHECKCODE|{Gp}|{Sp}", which the user compares out of band. The
-//! `CheckCode` and `DigitMode` are `hpke`'s.
-//!
-//! Each direction counts its messages from 0, and a message's nonce is the
-//! first 12 bytes of its count in little-endian. `decrypt` takes the next
-//! nonce before it opens the message, as vodozemac's does, so that a
-//! message that fails to decrypt uses its nonce up, and the one sent after
-//! it is the one that decrypts.
-//!
-//! The shapes are std's. `KeyPair` is std's X25519 key pair
-//! (std/crypto/25519/x25519.zig) with its secret key optional, taken out
-//! once as `std.Io.Future` (std/Io.zig) takes out its future, so that a
-//! second channel from it fails. `initOutbound` and
-//! `initOutboundDeterministic` draw or take the ephemeral key as std's KEMs
-//! draw or take theirs in `encaps` and `encapsDeterministic`
-//! (std/crypto/hybrid_kem.zig), and zero it before they return. The cipher
-//! is std's ChaCha20-Poly1305 (std/crypto/chacha20.zig), and the
-//! derivations std's HKDF (std/crypto/hkdf.zig), whose expansion here
-//! takes its info in parts. Nothing allocates: ciphertexts and plaintexts
-//! go into the caller's buffers, and the messages are plain values that the
-//! caller fills from the channel and encodes.
-//!
-//! Each call that handles a secret overwrites the stack after it
-//! (`crypto/stack.zig`), std's AEAD and HKDF frames with olm's own: it is
-//! inline, and does its work in a function of the same name ending in
-//! `Inner`, which the other calls here call.
+//! ECIES, the secure channel of MSC4108's first version (QR code login):
+//! X25519, HKDF-SHA-512 and ChaCha20-Poly1305, byte for byte as vodozemac's
+//! `ecies` module. Device G shows its `KeyPair`'s public key in the QR code,
+//! device S opens a `Channel` to it with `initOutbound`, and G opens its side
+//! from S's `InitialMessage` with `initInbound`, which uses the key pair up.
 
 const std = @import("std");
 const stack = @import("crypto/stack.zig");
@@ -59,18 +20,16 @@ pub const public_length = x25519.public_length;
 pub const secret_length = x25519.secret_length;
 pub const seed_length = x25519.seed_length;
 pub const tag_length = Aead.tag_length;
-/// The length of a public key in base64, as it goes in an `InitialMessage`
-/// and in the info of each derivation.
+/// The length of a public key in base64.
 pub const public_base64_length = base64.encodedLength(public_length);
 
 /// The application info of vodozemac's `Ecies::new`, for MSC4108.
 pub const default_info_prefix = "MATRIX_QR_CODE_LOGIN";
 
 pub const Options = struct {
-    /// The application's info, which starts the info of each derivation
-    /// and so separates its secrets from those of any other use, as
-    /// vodozemac's `Ecies::with_info` takes it. Read only while the channel
-    /// is opened.
+    /// Starts the info of each derivation, separating this application's
+    /// secrets from any other's, as vodozemac's `Ecies::with_info` takes it.
+    /// Read only while the channel is opened.
     info_prefix: []const u8 = default_info_prefix,
 };
 
@@ -101,11 +60,10 @@ pub const DecodeError = base64.DecodeError || base64.PaddingError || error{
 pub const KeyPair = struct {
     public_key: [public_length]u8,
     /// The secret key, until `Channel.initInbound` takes it out, and null
-    /// after, as `std.Io.Future`'s future is null once awaited.
+    /// after.
     secret_key: ?[secret_length]u8,
 
-    /// The key pair whose secret key is `seed`, as vodozemac's
-    /// `EphemeralSecret` is its random bytes.
+    /// The key pair whose secret key is `seed`.
     ///
     /// Except in tests, applications should generally call `generate()`
     /// instead.
@@ -147,8 +105,8 @@ pub const KeyPair = struct {
     }
 };
 
-/// Which end of the channel a device is: the initiator, device S, which
-/// knew the other's public key, or the recipient, device G.
+/// Which end of the channel a device is: device S, the initiator, or device
+/// G, the recipient.
 const Role = enum { initiator, recipient };
 
 /// A channel both ways, with a key and a count of nonces for each
@@ -165,11 +123,9 @@ pub const Channel = struct {
     decryption_counter: u128 = 0,
     check_code: CheckCode,
 
-    /// Opens device S's side of a channel to device G, whose public key is
-    /// `their_public_key`, with an ephemeral key made for this channel from
-    /// `io`'s random bytes. Its first `encrypt` is the ciphertext of the
-    /// `InitialMessage`, which carries its `publicKey`. Fails for a key of
-    /// small order, which would make the shared secret known to anyone.
+    /// Opens device S's side of a channel to device G's `their_public_key`,
+    /// with an ephemeral key drawn from `io`. The first `encrypt` gives the
+    /// `InitialMessage`'s ciphertext. Fails for a key of small order.
     pub inline fn initOutbound(io: std.Io, their_public_key: [public_length]u8, options: Options) IdentityElementError!Channel {
         return stack.callThenBurn(.curve, initOutboundInner, .{ io, their_public_key, options });
     }
@@ -200,12 +156,10 @@ pub const Channel = struct {
         KeyPairAlreadyUsed,
     };
 
-    /// Opens device G's side of the channel that device S opened to
-    /// `pair`'s public key, from the public key in S's `InitialMessage`.
-    /// It takes `pair`'s secret key out, whether or not the channel opens,
-    /// so that the key pair makes no second channel. Decrypt the
-    /// `InitialMessage`'s ciphertext next, and discard the channel if that
-    /// fails.
+    /// Opens device G's side of the channel from the public key in S's
+    /// `InitialMessage`, taking `pair`'s secret key out whether or not the
+    /// channel opens. Decrypt the `InitialMessage`'s ciphertext next, and
+    /// discard the channel if that fails.
     pub inline fn initInbound(pair: *KeyPair, their_public_key: [public_length]u8, options: Options) InitInboundError!Channel {
         return stack.callThenBurn(.curve, initInboundInner, .{ pair, their_public_key, options });
     }
@@ -227,7 +181,6 @@ pub const Channel = struct {
         defer std.crypto.secureZero(u8, &shared);
         var prk = HkdfSha512.extract("", &shared);
         defer std.crypto.secureZero(u8, &prk);
-        // Device G is the recipient, and device S the initiator.
         const g_public_key, const s_public_key = switch (role) {
             .initiator => .{ their_public_key, our_public_key },
             .recipient => .{ our_public_key, their_public_key },
@@ -280,8 +233,8 @@ pub const Channel = struct {
 
     /// Decrypts the other side's next ciphertext into `out`, which holds
     /// `plaintextLength(ciphertext.len)` bytes, and returns the plaintext.
-    /// Once it has checked `out`, it takes the next nonce, whether or not
-    /// the ciphertext decrypts, as vodozemac's does.
+    /// Once `out` is checked, it takes the next nonce whether or not the
+    /// ciphertext decrypts, as vodozemac's does.
     pub inline fn decrypt(channel: *Channel, ciphertext: []const u8, out: []u8) DecryptError![]u8 {
         return stack.callThenBurn(.hash, decryptInner, .{ channel, ciphertext, out });
     }
@@ -325,11 +278,10 @@ const Info = struct {
     s_public_key: *const [public_base64_length]u8,
 
     /// HKDF-SHA-512's expansion of `prk` under the info of `label`, of at
-    /// most one block: std's `Hkdf.expand`, with the info fed to the MAC in
-    /// its parts, as std's `Hkdf.extractInit` takes the keying material, so
-    /// that the caller's prefix needs no buffer.
+    /// most one block. The info goes to the MAC in parts, so the caller's
+    /// prefix needs no buffer.
     fn derive(info: Info, comptime length: usize, label: []const u8, prk: *const [HkdfSha512.prk_length]u8) [length]u8 {
-        comptime std.lang.assert(length <= HmacSha512.mac_length);
+        comptime std.safety.assert(length <= HmacSha512.mac_length);
         var state: HmacSha512 = .init(prk);
         defer std.crypto.secureZero(u8, std.mem.asBytes(&state));
         for ([_][]const u8{ info.prefix, label, "|", info.g_public_key, "|", info.s_public_key, &.{1} }) |part| state.update(part);
@@ -343,8 +295,8 @@ const Info = struct {
 // padding, which they decode padded or not.
 
 /// Device S's first message: the channel's public key, unauthenticated
-/// until the check codes are compared, and its first ciphertext. Encoded,
-/// the ciphertext and the key in base64, with a '|' between them.
+/// until the check codes are compared, and its first ciphertext. Encoded as
+/// the ciphertext and the key in base64 with a '|' between them.
 pub const InitialMessage = struct {
     public_key: [public_length]u8,
     ciphertext: []const u8,
@@ -483,8 +435,7 @@ test "nonces count from zero, as vodozemac's EciesNonce does" {
     try testing.expectEqual([_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, takeNonce(&counter));
     try testing.expectEqual(2, counter);
     try testing.expectEqual([_]u8{ 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, nonceAt(0x0201));
-    // The top four bytes of the count are not in the nonce, and the count
-    // wraps.
+    // The top four bytes of the count are dropped, and the count wraps.
     try testing.expectEqual(@as([12]u8, @splat(0xff)), nonceAt(std.math.maxInt(u128)));
     counter = std.math.maxInt(u128);
     _ = takeNonce(&counter);
@@ -502,7 +453,6 @@ test "the keys and the check code are HKDF-SHA-512 of the info strings vodozemac
     const alice_seed: [seed_length]u8 = @splat(0xa1);
     var bob: KeyPair = .generateDeterministic(@splat(0xb0));
     defer bob.deinit();
-    // Alice opens the channel to Bob: she is device S and he device G.
     var initiator: Channel = try .initOutboundDeterministic(alice_seed, bob.public_key, .{ .info_prefix = prefix });
     defer initiator.deinit();
     var recipient: Channel = try .initInbound(&bob, initiator.publicKey(), .{ .info_prefix = prefix });
@@ -569,8 +519,6 @@ test "a key pair opens one channel, and a second from it fails" {
     try testing.expectEqual(null, bob.secret_key);
     try testing.expectError(error.KeyPairAlreadyUsed, Channel.initInbound(&bob, alice.publicKey(), .{}));
 
-    // A key pair whose channel failed to open is used up too, and so is one
-    // that is deinitialized.
     var carol: KeyPair = .generate(io);
     defer carol.deinit();
     try testing.expectError(error.IdentityElement, Channel.initInbound(&carol, @splat(0), .{}));
@@ -621,8 +569,6 @@ test "the same plaintext encrypted twice differs, and a message that fails uses 
     var changed = first;
     changed[0] ^= 1;
     try testing.expectError(error.AuthenticationFailed, bob_channel.decrypt(&changed, &out));
-    // The failed message took the first nonce, so the second message is
-    // the one that decrypts, and the first no longer does.
     try testing.expectEqualStrings("hello", try bob_channel.decrypt(two, &out));
     try testing.expectError(error.AuthenticationFailed, bob_channel.decrypt(one, &out));
     try testing.expectError(error.AuthenticationFailed, bob_channel.decrypt(first[0 .. tag_length - 1], &out));
@@ -670,11 +616,9 @@ test "both sides must use the same info prefix" {
     try testing.expectError(error.AuthenticationFailed, bob_channel.decrypt(sent, &out));
 }
 
-/// An exchange with vodozemac 0.12.0, captured from a run of a program on
-/// it against a program on this library, each the other's peer: what
-/// vodozemac sent, and what this library sent with these seeds, each of
-/// which vodozemac decrypted to the plaintext the test names, with the
-/// check codes vodozemac showed. Each side is replayed here.
+/// An exchange with vodozemac 0.12.0: what it sent, and what this library
+/// sent with these seeds, which vodozemac decrypted, with the check codes
+/// vodozemac showed.
 const vodozemac_exchange = struct {
     /// vodozemac's initiator to this library's recipient.
     const to_us = struct {

@@ -8,7 +8,6 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // The library, as a project that depends on olm imports it.
     const olm = b.addModule("olm", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -17,9 +16,8 @@ pub fn build(b: *std.Build) void {
     const kernels = addKernels(b, target, optimize, .{});
     kernels.importInto(olm);
 
-    // libolm's C API, as a shared and a static library with its headers
-    // and a pkg-config file. C programs call it, so it runs on their libc:
-    // without it, std would expect the start-up code of a Zig program.
+    // libolm's C API. C programs call it, so it links their libc: without
+    // it, std would expect the start-up code of a Zig program.
     const c_api = b.createModule(.{
         .root_source_file = b.path("src/c.zig"),
         .target = target,
@@ -34,8 +32,8 @@ pub fn build(b: *std.Build) void {
         .root_module = c_api,
         .version = libolm_version,
     });
-    // The library holds no C, so it needs no sanitizer runtime, and one it
-    // exported could clash with the program's own.
+    // The library holds no C, and a sanitizer runtime it exported could
+    // clash with the program's own.
     shared.bundle_ubsan_rt = false;
     shared.installHeadersDirectory(b.path("include/olm"), "olm", .{});
     b.installArtifact(shared);
@@ -46,7 +44,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(static);
     // The configurer does not know the install prefix, so the file finds
-    // it from where it lies, as pkg-config's `pcfiledir` allows.
+    // it from where it lies, with pkg-config's `pcfiledir`.
     const pkg_config = b.addWriteFiles().add("olm.pc", b.fmt(
         \\prefix=${{pcfiledir}}/../..
         \\exec_prefix=${{prefix}}
@@ -62,8 +60,7 @@ pub fn build(b: *std.Build) void {
     , .{libolm_version}));
     b.getInstallStep().dependOn(&b.addInstallFile(pkg_config, "lib/pkgconfig/olm.pc").step);
 
-    // The steps that build the rivals, and the linters, exist only in olm's
-    // own build, and each fetches what it needs only when it runs.
+    // Each of these steps fetches what it needs only when it runs.
     if (b.package.isRoot()) {
         addLibolmTests(b, target, optimize, shared);
         addLibolmInterop(b, target, optimize, olm);
@@ -81,8 +78,6 @@ pub fn build(b: *std.Build) void {
         run_tests.has_side_effects = true;
         test_step.dependOn(&run_tests.step);
     }
-    // The further builds of the kernel run their tests only on a processor
-    // that can run them.
     const host = b.graph.host.result.cpu.features;
     const has_v2_aes = std.Target.x86.featureSetHasAll(host, .{ .aes, .cx16, .pclmul, .popcnt, .sahf, .sse3, .sse4_1, .sse4_2, .ssse3 });
     const has_v3 = std.Target.x86.featureSetHasAll(host, .{ .aes, .avx2, .bmi2, .fma, .movbe });
@@ -100,14 +95,9 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-/// The kernel (`src/crypto/kernel/`), the code that costs, built for
-/// `target` as the module `kernel` and, when `target` is x86-64, three
-/// times more: for x86-64-v2 with AES-NI and PCLMUL as
-/// `kernel_x86_64_v2_aes`, for x86-64-v3 with AES-NI as
-/// `kernel_x86_64_v3`, and for that with the SHA extensions as
-/// `kernel_x86_64_v3_sha`, which `src/crypto/dispatch.zig` calls on a
-/// processor that has them. A file belongs to one module, so each further
-/// build reads a copy of the sources.
+/// The modules of `src/crypto/kernel/`: one for `target` and, on x86-64, one
+/// each for the further processors `src/crypto/dispatch.zig` picks at run
+/// time. A file belongs to one module, so each further build reads a copy.
 const Kernels = struct {
     portable: *std.Build.Module,
     x86_64_v2_aes: ?*std.Build.Module,
@@ -129,8 +119,7 @@ const KernelOptions = struct {
     valgrind: ?bool = null,
 };
 
-/// The features beyond its processor's level of each further build of
-/// the kernel.
+/// The features each further build of the kernel adds to its processor level.
 const v2_aes_features = [_]std.Target.x86.Feature{ .aes, .pclmul };
 const v3_features = [_]std.Target.x86.Feature{.aes};
 const v3_sha_features = [_]std.Target.x86.Feature{ .aes, .sha };
@@ -166,8 +155,7 @@ fn addKernelCopy(
     query.cpu_model = .{ .explicit = model };
     query.cpu_features_add = std.Target.x86.featureSet(features);
     query.cpu_features_sub = .empty;
-    // Each copy has its own name, since copies of the same files under the
-    // same name would be one directory.
+    // Copies of the same files under the same name would be one directory.
     const copy = b.addWriteFiles().addCopyDirectory(b.path("src/crypto/kernel"), name, .{});
     return b.createModule(.{
         .root_source_file = copy.path(b, "kernel.zig"),
@@ -178,19 +166,16 @@ fn addKernelCopy(
     });
 }
 
-/// `zig build lint`: the linters, which are a package of their own in
-/// `lint/` and run as a child build, so that this build never compiles
-/// their build scripts and a linter that lags Zig master fails `lint` and
-/// nothing else; then the checks on the repository that no linter makes.
-/// `lint/README.md` has each rule and check and why it is on. zui lints
-/// itself the same way.
+/// `zig build lint`: the linter of `lint/`, run as a child build so that this
+/// build never compiles its build script, then the checks on the repository
+/// that no linter makes. `lint/README.md` explains each.
 fn addLint(b: *std.Build) void {
     const step = b.step("lint", "Check the code against the conventions std follows, and the repository against its own rules");
-    const linters = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "lint", "--" });
-    linters.setCwd(b.path("lint"));
-    linters.addPassthruArgs();
-    linters.has_side_effects = true;
-    step.dependOn(&linters.step);
+    const linter = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "lint", "--" });
+    linter.setCwd(b.path("lint"));
+    linter.addPassthruArgs();
+    linter.has_side_effects = true;
+    step.dependOn(&linter.step);
 
     // Each check is a script that names the file to change when it fails.
     for ([_][]const u8{
@@ -213,14 +198,10 @@ fn addLint(b: *std.Build) void {
     }
 }
 
-/// The constant-time check (`tests/ctgrind.zig`), by the ctgrind method:
-/// valgrind's memcheck runs the code that handles secrets with the
-/// secrets marked undefined, and reports each branch and
-/// each address that depends on them. It builds the program as a release
-/// does, once for the baseline processor, which a distribution builds for
-/// and on which `src/crypto/dispatch.zig` chooses at run time, and once for
-/// x86-64-v3 with AES-NI, whose AES std computes in hardware. valgrind
-/// cannot run SHA-NI, so neither build has it.
+/// The constant-time check (`tests/ctgrind.zig`): valgrind's memcheck runs
+/// the code with its secrets marked undefined and reports each branch and
+/// address that depends on them. On x86-64 it builds for the baseline
+/// processor and for x86-64-v3 with AES-NI. valgrind cannot run SHA-NI.
 fn addCtgrind(b: *std.Build) void {
     const step = b.step("ctgrind", "Run the code that handles secrets under valgrind's memcheck, which reports a branch or address that depends on one");
     const host = b.graph.host.query;
@@ -263,8 +244,7 @@ fn addCtgrind(b: *std.Build) void {
 }
 
 /// libolm's tests that use only its public API. The others test its
-/// internal C++ classes and primitives through headers that are not part of
-/// the API (base64, crypto, list, megolm, message, ratchet, session).
+/// internal C++ classes through headers outside the API.
 const libolm_api_tests = [_][]const u8{
     "group_session",
     "olm",
@@ -281,8 +261,8 @@ const libolm_api_tests = [_][]const u8{
 fn addLibolmTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, shared: *std.Build.Step.Compile) void {
     const step = b.step("libolm-tests", "Run libolm 3.2.16's own API tests against this library");
     const libolm = b.dependencyStep(step, "libolm", .{}) orelse return;
-    // The tests of SAS and PK include libolm's internal `olm/crypto.h` and
-    // use nothing from it, so an empty one stands in.
+    // The tests of SAS and PK include libolm's internal `olm/crypto.h` but
+    // use nothing from it.
     const internal = b.addWriteFiles();
     _ = internal.add("olm/crypto.h", "/* Nothing of libolm's internal crypto.h is used by its API tests. */\n");
     for (libolm_api_tests) |name| {
@@ -322,11 +302,8 @@ fn addLibolmInterop(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
 
 /// Tests that messages, keys and pickles cross between this library and
 /// vodozemac each way, and match byte for byte where both hold the same
-/// state: through libolm's C API, in `static`, and through the parts of the
-/// Zig API that have no C API yet, which `tests/interop/vodozemac.zig`
-/// exports for this test alone, in a static library of its own that
-/// nothing installs. `bench/vodozemac/cargo.sh` builds vodozemac in its own
-/// harness and target directory, and passes cargo both libraries' paths.
+/// state. The test reaches olm through `static` and through the Zig calls
+/// that `tests/interop/vodozemac.zig` exports for it alone.
 fn addVodozemacInterop(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -334,8 +311,7 @@ fn addVodozemacInterop(
     static: *std.Build.Step.Compile,
 ) void {
     const step = b.step("interop-vodozemac", "Check that this library and vodozemac 0.12.0 read what each other writes");
-    // Built as `static` is, for the same program: position-independent,
-    // and on the program's libc.
+    // Built as `static` is, since both link into the same program.
     const olm = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -364,11 +340,9 @@ fn addVodozemacInterop(
     step.dependOn(&run.step);
 }
 
-/// The benchmark's programs, each built for speed: `bench-olm` on this
-/// library's Zig API, `bench-olm-c` and `bench-libolm` on the C API of this
-/// library and of libolm, and vodozemac's, which `bench/vodozemac/cargo.sh`
-/// builds in its harness.
-/// `bench/run.sh` builds them and runs them.
+/// The benchmark's programs: `bench-olm` on this library's Zig API,
+/// `bench-olm-c` and `bench-libolm` on the C API of this library and of
+/// libolm, and vodozemac's. `bench/run.sh` builds and runs them.
 fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
     const step = b.step("bench-programs", "Build the benchmark's programs for this library, libolm 3.2.16 and vodozemac 0.12.0");
     const libolm = addLibolm(b, step, target) orelse return;
@@ -399,7 +373,7 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
             .optimize = .fast,
             .imports = &.{.{ .name = "libolm", .module = libolmApi(b, target, .fast) }},
         });
-        // Only this library has the batch call that libolm's header lacks.
+        // libolm's header lacks the batch call.
         const options = b.addOptions();
         options.addOption(bool, "has_batch", library == ours);
         module.addOptions("options", options);
@@ -414,17 +388,15 @@ fn addBenchPrograms(b: *std.Build, target: std.Build.ResolvedTarget) void {
     step.dependOn(&vodozemac.step);
 }
 
-/// libolm 3.2.16, built from its sources as its CMake build lists them, with
-/// its release flags. Only the steps that measure against libolm or check
-/// against it use it.
+/// libolm 3.2.16, built from the sources its CMake build lists, with its
+/// release flags.
 const Libolm = struct {
-    /// The release's source tree.
     source: *std.Build.Dependency,
     library: *std.Build.Step.Compile,
 };
 
-/// libolm's C API for Zig (`tests/libolm_api.zig`), which the program that
-/// imports it links to libolm or to this library's C library.
+/// libolm's C API for Zig. The program that imports it links libolm or this
+/// library's C library.
 fn libolmApi(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
     return b.createModule(.{
         .root_source_file = b.path("tests/libolm_api.zig"),
@@ -450,8 +422,8 @@ fn addLibolm(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTar
             "src/memory.cpp",  "src/message.cpp", "src/pickle.cpp", "src/ratchet.cpp",
             "src/session.cpp", "src/utility.cpp", "src/pk.cpp",     "src/olm.cpp",
         },
-        // libolm's list.hh defines an assignment it never uses that today's
-        // clang rejects; delayed parsing leaves it unread, as it is unused.
+        // libolm's list.hh defines an unused assignment that current clang
+        // rejects; delayed parsing leaves it unread.
         .flags = &.{ "-std=c++11", "-O3", "-fdelayed-template-parsing" },
     });
     module.addCSourceFiles(.{

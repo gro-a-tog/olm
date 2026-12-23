@@ -1,21 +1,8 @@
-//! Cipher block chaining (NIST SP 800-38A, section 6.2) with the padding of
-//! PKCS #7 (RFC 5652, section 6.3), the one primitive of Olm that std lacks.
-//!
-//! It is in the kernel because std computes AES with AES-NI only when the
-//! build's processor has it, so the build for those processors must hold
-//! the cipher. `aes256` is Olm's, over keys rather than contexts, which
-//! callers outside the kernel cannot share with it.
-//!
-//! The functions take a block cipher's context and a destination, as
-//! `std.crypto.core.modes.ctr` does (std/crypto/modes.zig). Decryption
-//! inverts several blocks at once with the context's `decryptWide`, as
-//! counter mode in std encrypts several, since CBC chains only its
-//! encryption.
-//!
-//! The owner's forge has `src/cbc.zig` in zig-omemo, a binding for
-//! libomemo-c under the GPL; depending on that library for one file would put
-//! its licence on this one, and its padding check branches on the plaintext,
-//! so this file is written here.
+//! Cipher block chaining (NIST SP 800-38A, section 6.2) with PKCS #7 padding
+//! (RFC 5652, section 6.3), in the kernel so that the builds with AES-NI hold
+//! their own cipher. The functions take a block cipher's context and a
+//! destination, as `std.crypto.core.modes.ctr` does. Decryption inverts several
+//! blocks at once with the context's `decryptWide`.
 
 const std = @import("std");
 const aes = @import("aes.zig");
@@ -39,8 +26,8 @@ pub fn encrypt(
     src: []const u8,
     iv: [block_length]u8,
 ) void {
-    comptime std.lang.assert(BlockCipher.block_length == block_length);
-    std.lang.assert(dst.len == paddedLength(src.len));
+    comptime std.safety.assert(BlockCipher.block_length == block_length);
+    std.safety.assert(dst.len == paddedLength(src.len));
     var chain = iv;
     var block: [block_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &block);
@@ -78,17 +65,16 @@ pub fn decrypt(
     src: []const u8,
     iv: [block_length]u8,
 ) DecryptError!usize {
-    comptime std.lang.assert(BlockCipher.block_length == block_length);
+    comptime std.safety.assert(BlockCipher.block_length == block_length);
     if (src.len == 0 or src.len % block_length != 0) return error.InvalidPadding;
-    std.lang.assert(dst.len >= src.len);
+    std.safety.assert(dst.len >= src.len);
 
     const wide_count = BlockCipher.block.parallel.optimal_parallel_blocks;
     const wide_length = wide_count * block_length;
     var chain = iv;
     var i: usize = 0;
-    // The ciphertext of a group of blocks is kept before it is decrypted,
-    // since `dst` may be `src`, and each block's plaintext needs the
-    // ciphertext before it.
+    // `dst` may be `src`, and each block's plaintext needs the ciphertext
+    // block before it.
     var saved: [wide_length]u8 = undefined;
     while (i + wide_length <= src.len) : (i += wide_length) {
         saved = src[i..][0..wide_length].*;
@@ -128,8 +114,7 @@ pub fn decrypt(
 pub const aes256 = struct {
     pub const key_length = aes.Aes256.key_bits / 8;
     /// Whether this build computes AES with the processor's instructions.
-    /// Without them, it computes AES bitsliced (`aes_soft.zig`), in
-    /// constant time and more slowly.
+    /// Without them, AES is bitsliced: constant time and slower.
     pub const has_hardware_support = aes.has_hardware_support;
 
     /// `encrypt` under `key`.

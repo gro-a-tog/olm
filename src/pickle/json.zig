@@ -413,7 +413,7 @@ pub fn List(comptime T: type, comptime capacity: usize) type {
         /// An empty list whose items go in `buffer`, which holds no more
         /// than `capacity`, as `std.ArrayList.initBuffer` makes one.
         pub fn initBuffer(buffer: []T) Self {
-            std.lang.assert(buffer.len <= capacity);
+            std.safety.assert(buffer.len <= capacity);
             return .{ .list = .initBuffer(buffer) };
         }
 
